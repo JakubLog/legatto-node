@@ -132,23 +132,23 @@ Katalog `/var/lib/legatto/status/` (`0750 root:legatto-status`), pliki `<nazwa>.
 
 | Plik | Pisze (tor) | Pola poza kopertą |
 |---|---|---|
-| `update.json` | updater | `installed{version,sequence,manifest_sha256,installed_at}`, `channel`, `sig` (`ok\|bad\|none`), `upd` (enum jak w Kuma; `yanked` = zweryfikowany indeks oznacza zainstalowane wydanie jako wycofane — bez automatycznego rollbacku, serwer czeka na nowsze wydanie albo decyzję admina), `yanked` (bool), `yanked_reason` (tekst z podpisanego indeksu, jedna linia ≤ 500 znaków, `null` gdy nie dotyczy; nigdy nie trafia do Kuma), `auto_security{policy,admin_optout}`, `last_check{ts,ok_ts,ok,index_sequence,index_expires}` (`ts` — ostatnia próba, `ok_ts` — ostatni udany fetch+verify indeksu; z niego liczony `chk_age`), `pending[]{version,sequence,type,manifest_sha256,state,earliest_install_at,egress_widening,changelog_url}`; `state` ∈ `waiting-promotion\|waiting-delay\|waiting-approval\|waiting-window\|blocked-baseline\|ready\|rejected\|expired` |
+| `update.json` | updater | `installed{version,sequence,manifest_sha256,installed_at}`, `channel`, `sig` (`ok\|bad\|none`), `upd` (enum jak w payloadzie §4.5; `yanked` = zweryfikowany indeks oznacza zainstalowane wydanie jako wycofane — bez automatycznego rollbacku, serwer czeka na nowsze wydanie albo decyzję admina), `yanked` (bool), `yanked_reason` (tekst z podpisanego indeksu, jedna linia ≤ 500 znaków, `null` gdy nie dotyczy; nigdy nie trafia do centrali monitoringu), `auto_security{policy,admin_optout}`, `last_check{ts,ok_ts,ok,index_sequence,index_expires}` (`ts` — ostatnia próba, `ok_ts` — ostatni udany fetch+verify indeksu; z niego liczony `chk_age`), `pending[]{version,sequence,type,manifest_sha256,state,earliest_install_at,egress_widening,changelog_url}`; `state` ∈ `waiting-promotion\|waiting-delay\|waiting-approval\|waiting-window\|blocked-baseline\|ready\|rejected\|expired` |
 | `breakglass.json` | net | `active`, `window_id`, `actor`, `reason`, `started_at`, `expires_at` |
 | `audit.json` | net | `seq`, `head`, `verified_at`, `chain_ok` |
 | `tls.json` | platform | `not_after`, `days_left`, `last_renew_at`, `state` (`ok\|fail`) |
 | `egress.json` | egress | `mode` (`observe\|enforce`), `release`, `denied_5m`, `last_apply_at` |
 | `backup.json` | ops | `pgdump{state,last_ok_at,last_run_at,bytes,sha256}`, `hetzner_window` (okno z inwentarza — znacznik, że Owner projektu Hetzner włączył backup) |
 | `restore-test.json` | ops | `state` (`ok\|fail\|none`), `mode` (`local\|hetzner`), `last_run_at`, `hetzner_last_ok_at`, `duration_s`, `checks{<nazwa>:bool}` |
-| `health.json` | ops | `status` (`up\|down`), `msg` (dokładnie to, co poszło do Kuma), `fields{…}` |
+| `health.json` | ops | `status` (`up\|down`), `msg` (dokładnie to, co poszło do centrali monitoringu), `fields{…}` |
 | `intake.json` | publicsite | `last_ok_at`, `backlog`, `failed`, `quarantined` |
 | `publish.json` | publicsite | `state`, `last_ok_at`, `deployment_id` |
 | `worker.json` | publicsite | `state`, `release`, `version_id`, `deployed_at` |
 
 Szczegóły oczekujących wydań (changelog, różnica allowlisty egress) updater zapisuje w `/var/lib/legatto/update/pending/<wersja>.json` (`0640 root:legatto-console`).
 
-### 4.5 Payload Uptime Kuma (bez PII)
+### 4.5 Payload monitoringu (Uptime Kuma push, bez PII)
 
-`legatto-health` (ops) składa `msg` wyłącznie z kluczy `legatto_kuma_fields`; wartość niepasująca do wyrażenia zamieniana jest na `ERR`. Zbieranie działa jako root (`legatto-health collect` → `status/health.json`), wysyłka jako `legatto-mon` przez `127.0.0.1:4750` (`legatto-health push`), token z credstore `legatto-kuma-push-token`.
+`legatto-health` (ops) składa `msg` wyłącznie z kluczy `legatto_kuma_fields`; wartość niepasująca do wyrażenia zamieniana jest na `ERR`. Zbieranie działa jako root (`legatto-health collect` → `status/health.json`), wysyłka jako `legatto-mon` przez `127.0.0.1:4750` (`legatto-health push`) do centrali monitoringu dostawcy (`legatto_kuma_host`, protokół zgodny z Uptime Kuma push), token z credstore `legatto-kuma-push-token`.
 
 | Klucz | Źródło | Wyrażenie |
 |---|---|---|
@@ -232,7 +232,7 @@ Kody: 40 `diff` wykrył poszerzenie (updater wstrzymuje wydanie do zgody), 41 wy
 
 **`legatto-secrets`** (platform; root): `init` (tworzy brakujące sekrety w `/etc/legatto/secrets`, nigdy nie nadpisuje), `check --json` (prawa i obecność, bez wartości).
 
-**`legatto-health`** (ops): `collect` (root), `push` (`legatto-mon`), `--dry-run` drukuje payload Kuma (dowód „bez PII” dla verify). **`legatto-pgdump run`** (ops; root): `pg_dump -Fc` do `/var/backups/legatto/pg/`, rotacja, `backup.json`; uruchamiany `legatto_pgdump_lead_minutes` przed oknem backupu Hetzner. **`legatto-restore-test run [--report FILE]`** (ops; root): odtworzenie ostatniego dumpu do jednorazowego `supabase/postgres` w sieci `internal`, asercje, `restore-test.json`. **`legatto-recovery-pack generate|verify FILE`** (ops; root).
+**`legatto-health`** (ops): `collect` (root), `push` (`legatto-mon`), `--dry-run` drukuje payload monitoringu (dowód „bez PII” dla verify). **`legatto-pgdump run`** (ops; root): `pg_dump -Fc` do `/var/backups/legatto/pg/`, rotacja, `backup.json`; uruchamiany `legatto_pgdump_lead_minutes` przed oknem backupu Hetzner. **`legatto-restore-test run [--report FILE]`** (ops; root): odtworzenie ostatniego dumpu do jednorazowego `supabase/postgres` w sieci `internal`, asercje, `restore-test.json`. **`legatto-recovery-pack generate|verify FILE`** (ops; root).
 
 **`legatto-intake fetch|process|selftest`**, **`legatto-site-publish run`**, **`legatto-worker-deploy --release-dir D`** (publicsite; root, uruchamiają obraz aplikacji z paczki po digest). Intake ma dwa procesy: `fetch` — sieć `legatto-egress-intake`, token Queues, bez klucza i bez bazy, zapis szyfrogramów do `/var/lib/legatto/intake/inbox/`; `process` — sieć `legatto-int`, klucz X25519 i rola DB `legatto_intake`, bez sieci zewnętrznej, wynik do `acks/`; `fetch` potwierdza w kolejce tylko identyfikatory z `acks/`. `legatto-worker-deploy` wywołuje updater po zielonym health checku, gdy manifest ma artefakt `worker-bundle`; kod 60 = wdrożenie Workera nieudane i wycofane w Cloudflare (aplikacja na serwerze zostaje).
 
@@ -321,6 +321,6 @@ Każdy katalog `tests/<obszar>/` ma wykonywalny `run.sh` (kod 0 = PASS), działa
 - **updater:** zły podpis, zły namespace, klucz w KRL, za mało podpisów, zmieniony artefakt i digest, starsze wydanie, brak promocji, niespełnione opóźnienie, feature i poszerzenie egress bez zgody, wygasły indeks, skok zegara, nieudany health check → rollback, bootstrap z serwera wydań (promocja kanału, `--bundle` tylko w teście), ponowne użycie niezmienionych archiwów obrazów bez `docker load`, „zainstaluj teraz” (pomija tylko okno).
 - **console:** wektory RFC 6238, anty-replay TOTP, scrypt, walidacja żądań spoolu, sesje i CSRF panelu, enkoder QR.
 - **publicsite:** Worker (rozmiar koperty, Turnstile, podpis, selftest), strażnik „zero adresu", dwuprocesowy intake na atrapie kolejki.
-- **ops:** `legatto-health` (pola Kuma tylko z allowlisty, test negatywny z danymi osobowymi w logach), `legatto-recovery-pack`, `legatto-pgdump` i `legatto-restore-test`.
+- **ops:** `legatto-health` (pola payloadu tylko z allowlisty, test negatywny z danymi osobowymi w logach), `legatto-recovery-pack`, `legatto-pgdump` i `legatto-restore-test`.
 - **egress:** render ACL i nft, `diff` (poszerzenie vs zawężenie, wpisy przypięte, wpisy IP), Smokescreen allow/deny.
 - **release:** dobre i złe dokumenty każdego schematu z `release/schema/` (+ referencyjny `jsonschema`, gdy dostępny); `release/lib/relcore.py`: łańcuch `transparency.log`, semver, `allowed_signers`, magazyn plikowy i R2 (atrapa S3: `If-None-Match`/`If-Match`, HEAD z `x-amz-meta-sha256`, kopia po stronie serwera, blokada bucketu 409); `release/build.sh` na atrapie repozytorium: pełna paczka zgodna ze schematem, `manifest.source` = commit node + wydanie aplikacji, budowa jak w CI (bez pamięci obrazów) równa poza bajtami archiwów obrazów, ponowne użycie archiwów o niezmienionym digest z pamięci lokalnej i z opublikowanego wydania (sha256 z podpisanego manifestu, podmienione archiwum odrzucone), odmowy (brudne drzewo, istniejący katalog, brak specyfikacji).

@@ -1,20 +1,21 @@
 #!/usr/bin/python3
-"""legatto-health — status of one office server for Uptime Kuma (no PII).
+"""legatto-health — status of one office server for the vendor monitoring hub (no PII).
 
     legatto-health collect [--json]   root: build the payload, write status/health.json
-    legatto-health push               legatto-mon: send status/health.json to Kuma
-    legatto-health --dry-run          print the Kuma payload, write nothing
+    legatto-health push               legatto-mon: send status/health.json to the monitoring hub
+    legatto-health --dry-run          print the monitoring payload, write nothing
 
-The Kuma `msg` is assembled only from the fixed key allowlist below
-(contract: legatto_kuma_fields). Each value is read from a typed source and
-must fully match its expression; anything else becomes `ERR`. Log content is
+The push follows the Uptime Kuma push protocol. Its `msg` is assembled only
+from the fixed key allowlist below (contract: legatto_kuma_fields). Each value
+is read from a typed source and must fully match its expression; anything
+else becomes `ERR`. Log content is
 never read: the error counter asks journald for the number of entries only
 (`--output-fields` without MESSAGE). There is no free-text path from the
 server into the payload.
 
 Exit codes (CONTRACT §4.6): 0 ok, 1 unexpected error, 2 bad arguments,
 3 lock busy, 4 precondition (not root, missing configuration),
-10 push failed (network/HTTP/Kuma), 11 health.json missing, invalid or stale.
+10 push failed (network/HTTP/monitoring hub), 11 health.json missing, invalid or stale.
 """
 
 from __future__ import annotations
@@ -586,7 +587,7 @@ def cmd_push(args: argparse.Namespace) -> int:
             body = resp.read(4096)
             code = resp.status
     except urllib.error.HTTPError as exc:
-        raise Failure(10, f"Kuma answered HTTP {exc.code}") from None
+        raise Failure(10, f"monitoring hub answered HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         raise Failure(10, f"push failed: {type(reason).__name__}") from None
@@ -595,19 +596,19 @@ def cmd_push(args: argparse.Namespace) -> int:
     except (UnicodeDecodeError, ValueError):
         answer = None
     if code != 200 or not isinstance(answer, dict) or answer.get("ok") is not True:
-        raise Failure(10, f"Kuma rejected the push (HTTP {code})")
+        raise Failure(10, f"monitoring hub rejected the push (HTTP {code})")
     log(f"pushed status={status}")
     return 0
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="legatto-health", description=__doc__.split("\n")[0])
-    parser.add_argument("--dry-run", action="store_true", help="print the Kuma payload and write nothing")
+    parser.add_argument("--dry-run", action="store_true", help="print the monitoring payload and write nothing")
     sub = parser.add_subparsers(dest="command")
     p_collect = sub.add_parser("collect", help="build the payload and write status/health.json (root)")
     p_collect.add_argument("--json", action="store_true")
     p_collect.add_argument("--dry-run", action="store_true", dest="dry_run_sub")
-    sub.add_parser("push", help="send status/health.json to Uptime Kuma (legatto-mon)")
+    sub.add_parser("push", help="send status/health.json to the monitoring hub (legatto-mon)")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:

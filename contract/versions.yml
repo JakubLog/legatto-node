@@ -163,19 +163,6 @@ legatto_egress_proxy_source:
   tag: v0.1.0
   commit: 609eb8931420453daf5893509be0b25b21bd9edb
 
-# --- Vendor infrastructure (not on office servers) -----------------------------------------
-# Global Uptime Kuma on the vendor's monitoring VPS (vendor tooling, not in this repository).
-# Verified 2026-11-22: registry manifest (buildx imagetools) and Docker Hub tags API.
-legatto_vendor_images:
-  uptime_kuma:
-    ref: docker.io/louislam/uptime-kuma:2.5.12-rootless   # non-root process
-    digest: sha256:49d73d4b061c665adcf0e43c6a49c2fbb490b8fe6377b47ef8061bfd7d56ee2b
-    index_digest: sha256:e37da4d06fc3ac2c9f2a8a73304cca5d8efd2c539dad16e17b211646a15556c0
-  caddy:
-    ref: docker.io/library/caddy:2.11.9                     # same release as legatto_binaries.caddy
-    digest: sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    index_digest: sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
-
 # --- verify.sh test nodes (control machine only; multi-arch, pulled by index digest) --------
 # Throw-away tailnet nodes for the ACL matrix (staff / office-device) and the HTTP
 # client that runs in their network namespace. Verified 2026-11-22: registry

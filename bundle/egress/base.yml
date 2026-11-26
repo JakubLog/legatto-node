@@ -12,7 +12,7 @@
 #     at least three labels and is not a multi-tenant suffix; never an IP;
 #   - port: 443, or 80 for signed APT repositories only;
 #   - role: host | app | auth | functions | intake | publish.
-# Office-specific names (Uptime Kuma host, the MP's site) are not release
+# Office-specific names (monitoring hub host, the MP's site) are not release
 # data: Ansible writes them to pinned.json / config.json on the server.
 version: 1
 roles:

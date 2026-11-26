@@ -30,7 +30,7 @@ legatto_office_required_vars:
     - legatto_install_window         # {start: "HH:MM", end: "HH:MM"} local time
     - legatto_hetzner_backup_window  # "HH-HH" UTC as shown by Hetzner for the server
     - legatto_acme_email
-    - legatto_kuma_host              # global Uptime Kuma instance (U6)
+    - legatto_kuma_host              # vendor monitoring hub, Kuma-compatible push (U6)
     - legatto_egress_mode            # observe (F2-F5) | enforce (F6; required for prod by verify.sh)
     - legatto_vendor_engineers       # [{login: v-<name>, ssh_public_keys: [sk-ssh-ed25519 ...]}]
     - legatto_bootstrap_ssh_allow    # [<control machine IPv4>/32] (bootstrap only)
@@ -470,7 +470,7 @@ legatto_deb_allowlist: [headscale, tailscale]
 legatto_appliers: [sql-migrations, deb, binary, env-template, egress, systemd-unit, caddy-site, functions, compose,
                    worker]
 
-# --- Monitoring (Uptime Kuma push, no PII) ---------------------------------------
+# --- Monitoring (Kuma-compatible push to the vendor monitoring hub, no PII) ------
 legatto_kuma_interval: 5min
 legatto_kuma_fields: [v, ch, sig, chk_age, upd, disk, ram, bk, bk_age, rt, err, ct, ctbad, bg, aseq, ahead,
                       cert, egress, eg_deny, in_age, in_q, in_fail, pub_age]

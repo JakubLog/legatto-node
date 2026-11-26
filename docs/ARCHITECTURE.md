@@ -10,8 +10,7 @@ Oznaczenie **[VPS]** przy twierdzeniu znaczy: zachowanie sprawdzone tylko testam
 |---|---|---|
 | Hetzner Cloud, projekt biura | jeden VPS (Ubuntu 24.04, amd64): Headscale, Caddy, Supabase, aplikacja, panel biura, updater, proxy egress | biuro (Owner projektu; dostawca bez stałej roli) |
 | Cloudflare, konto biura | strefa DNS domeny posła, strona posła (Pages), Worker formularza, kolejka zgłoszeń (Queues), Turnstile | biuro |
-| Cloudflare, konto dostawcy | hosting wydań `updates.legatto.pl` (R2, tylko odczyt publicznie) | dostawca |
-| VPS dostawcy (Hetzner, `status.legatto.pl`) | globalna instancja Uptime Kuma (monitoring push, bez danych osobowych) i jej strażnik, który pinguje zewnętrzny heartbeat | dostawca |
+| Cloudflare, konto dostawcy | hosting wydań `updates.legatto.pl` (R2, tylko odczyt publicznie); centrala monitoringu `status.legatto.pl` (Worker z bazą D1: push statusu zgodny z Uptime Kuma, bez danych osobowych, alarmy dostawcy) | dostawca |
 | Maszyna kontrolna dostawcy | wdrożenie i prace serwisowe w oknie break-glass, podpis wydań kluczem sprzętowym | dostawca |
 | GitHub | `legatto-node` (to repozytorium, publiczne), `legatto` (aplikacja, publiczne); narzędzia wdrożeniowe i inwentarze biur dostawcy są prywatne | dostawca |
 
@@ -65,7 +64,7 @@ flowchart LR
 
   subgraph vendorinfra["Infrastruktura dostawcy"]
     updates["updates.legatto.pl<br/>R2, tylko odczyt"]
-    kuma["Uptime Kuma<br/>VPS Hetzner dostawcy (status.legatto.pl)"]
+    kuma["Centrala monitoringu<br/>Cloudflare Worker dostawcy (status.legatto.pl)"]
   end
 
   voter -->|"HTTPS"| pages
@@ -122,7 +121,7 @@ Z internetu na serwerze widać tylko Headscale: `443/tcp` (HTTPS i DERP), `3478/
 | Aktualizacje | `legatto-update` (timer: canary co 15 min, early i stable co 1 h, z rozrzutem) | §5 |
 | Monitoring | `legatto-health` (co 5 min) | §4.4 |
 | Backup | `legatto-pgdump` (przed oknem backupu Hetzner), `legatto-restore-test` (pierwsza niedziela miesiąca, 11:00 UTC) | §4.5 |
-| Audyt | `legatto-audit` — jedyny zapisujący `/var/log/legatto/audit.log` (JSONL z łańcuchem hashy, `chattr +a`) | weryfikacja co 5 min, kotwica łańcucha w Kuma |
+| Audyt | `legatto-audit` — jedyny zapisujący `/var/log/legatto/audit.log` (JSONL z łańcuchem hashy, `chattr +a`) | weryfikacja co 5 min, kotwica łańcucha w centrali monitoringu |
 
 ### 3.3 Sieci Dockera
 
@@ -235,14 +234,14 @@ flowchart LR
   hjson["status/health.json<br/>msg z allowlisty pól"]
   push["legatto-health push<br/>użytkownik legatto-mon"]
   proxy["Proxy hosta 127.0.0.1:4750"]
-  kuma["Uptime Kuma na VPS Hetzner dostawcy<br/>status.legatto.pl, publicznie tylko /api/push/token"]
+  kuma["Centrala monitoringu (Cloudflare Worker dostawcy)<br/>status.legatto.pl, publicznie tylko /api/push/token"]
 
   status --> collect --> hjson --> push --> proxy --> kuma
 ```
 
-- Payload Kuma składa się wyłącznie z pól `legatto_kuma_fields` (wersja, kanał, wynik podpisu, wiek sprawdzenia, stan aktualizacji, dysk, RAM, backup, test odtworzenia, liczba błędów, kontenery, break-glass, kotwica audytu, certyfikat, egress, liczniki formularza). Wartość niepasująca do wyrażenia z kontraktu zamienia się na `ERR`. Treść logów nie jest czytana, liczona jest tylko liczba wpisów o priorytecie 0–3.
+- Payload (format Uptime Kuma push) składa się wyłącznie z pól `legatto_kuma_fields` (wersja, kanał, wynik podpisu, wiek sprawdzenia, stan aktualizacji, dysk, RAM, backup, test odtworzenia, liczba błędów, kontenery, break-glass, kotwica audytu, certyfikat, egress, liczniki formularza). Wartość niepasująca do wyrażenia z kontraktu zamienia się na `ERR`. Treść logów nie jest czytana, liczona jest tylko liczba wpisów o priorytecie 0–3.
 - `status=down`, gdy m.in.: zły podpis wydania, nieudana instalacja lub rollback, brak udanego sprawdzenia wydań od ponad 24 h, kontener unhealthy, dump starszy niż 26 h, dysk > 90 %, kolejka formularza nieodebrana > 15 min, certyfikat < 14 dni, łańcuch audytu uszkodzony.
-- Kuma działa na VPS Hetzner dostawcy pod `status.legatto.pl` (publiczny IPv4, bo proxy hosta biura wychodzi tylko po IPv4), za Caddy, który przepuszcza publicznie tylko `/api/push/<token>`. Dashboard jest dostępny tylko przez tunel SSH. Strażnik na tym VPS co 5 min sprawdza Kumę pod jej publiczną nazwą i pinguje zewnętrzny heartbeat, który powiadamia dostawcę o awarii samej Kumy.
+- Centrala monitoringu to Cloudflare Worker dostawcy pod `status.legatto.pl`, zgodny z protokołem Uptime Kuma push: przyjmuje tylko klucze `legatto_kuma_fields`, token sprawdza po SHA-256, trzyma historię i kotwicę logu audytu (`aseq`/`ahead`) i alarmuje dostawcę przy zmianie stanu, ciszy dłuższej niż 15 min, zmianie wersji, break-glass i cofnięciu logu audytu. Podgląd floty jest tylko za Cloudflare Access. Codzienne podsumowanie o 06:00 UTC jest nadzorem samej centrali: jego brak oznacza jej awarię.
 
 ### 4.5 Backup
 
@@ -384,7 +383,7 @@ flowchart LR
 - DNS kontenerów wskazuje adres, pod którym nic nie odpowiada; Caddy i panel mają odcięty lokalny resolver (`IPAddressDeny`, `InaccessiblePaths`) **[VPS]**. Adres metadanych `169.254.169.254` jest zawsze odcięty.
 - Allowlista bazowa (`bundle/egress/base.yml`): host — `updates.legatto.pl`, `archive.ubuntu.com` i `security.ubuntu.com` (port 80), `download.docker.com`, `acme-v02.api.letsencrypt.org`, `api.cloudflare.com`; `app` — `api.resend.com` (e-maile Auth z domeny biura); `intake` i `publish` — `api.cloudflare.com`.
 - Funkcje opcjonalne (`bundle/egress/features.yml`) otwierają ruch dopiero po włączeniu w panelu: `ai` (`api.anthropic.com`), `email` (`api.resend.com`), `getresponse`, `push` (usługi push producentów przeglądarek), `ics` (hosty wpisane przez biuro), `hibp` (`api.pwnedpasswords.com`, domyślnie włączone). `mcp` nie otwiera żadnego hosta.
-- Wpisy przypięte (`pinned.json`, renderowane przez rolę `egress`, nigdy z paczki): serwer wydań, Kuma, repozytoria Ubuntu. Wydanie, które próbuje je usunąć, jest odrzucane (kod 41).
+- Wpisy przypięte (`pinned.json`, renderowane przez rolę `egress`, nigdy z paczki): serwer wydań, centrala monitoringu, repozytoria Ubuntu. Wydanie, które próbuje je usunąć, jest odrzucane (kod 41).
 - Tryby: `observe` (loguje, nie blokuje; F2–F5) i `enforce` (blokuje; wymagany na produkcji). Tryb jest parametrem biura `legatto_egress_mode`.
 - Ograniczenie: ACL Smokescreena nie filtruje portów, więc proxy hosta dopuszcza porty 80 i 443 dla wszystkich hostów roli host; zbiór portów ogranicza nft.
 
@@ -406,7 +405,7 @@ flowchart TB
     yubi["YubiKey wydań + zapasowy offline"]
     ctl["Maszyna kontrolna"]
     upd["updates.legatto.pl"]
-    kum["Uptime Kuma"]
+    kum["Centrala monitoringu"]
   end
   subgraph b4["Podmioty trzecie"]
     hz["Hetzner: dysk, pamięć, konsola, backup"]
