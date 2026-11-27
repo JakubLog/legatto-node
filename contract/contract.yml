@@ -171,6 +171,9 @@ legatto_egress_pinned:
   - {role: host, host: "{{ legatto_kuma_host }}", port: 443, purpose: monitoring}
   - {role: host, host: security.ubuntu.com, port: 80, purpose: os-security-updates}
   - {role: host, host: archive.ubuntu.com, port: 80, purpose: os-security-updates}
+  # apt reads every source on each refresh: without the Docker repository a
+  # server with no release yet (bootstrap, reruns) fails every apt-get update.
+  - {role: host, host: download.docker.com, port: 443, purpose: docker-engine-updates}
 legatto_egress_modes: [observe, enforce]
 legatto_egress_roles: [host, app, auth, functions, intake, publish]
 legatto_feature_names: [ai, mcp, email, getresponse, push, ics, hibp]

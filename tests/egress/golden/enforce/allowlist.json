@@ -142,6 +142,15 @@
       ]
     },
     {
+      "host": "download.docker.com",
+      "port": 443,
+      "purpose": "docker-engine-updates",
+      "role": "host",
+      "sources": [
+        "pinned"
+      ]
+    },
+    {
       "host": "security.ubuntu.com",
       "port": 80,
       "purpose": "Ubuntu security",

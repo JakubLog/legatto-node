@@ -23,6 +23,12 @@
       "port": 80,
       "purpose": "os-security-updates",
       "role": "host"
+    },
+    {
+      "host": "download.docker.com",
+      "port": 443,
+      "purpose": "docker-engine-updates",
+      "role": "host"
     }
   ],
   "v": 1

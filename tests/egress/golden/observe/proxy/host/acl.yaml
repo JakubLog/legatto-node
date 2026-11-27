@@ -16,6 +16,7 @@ default:
     - "acme-v02.api.letsencrypt.org"
     - "api.cloudflare.com"
     - "archive.ubuntu.com"
+    - "download.docker.com"
     - "security.ubuntu.com"
     - "status.legatto-example.example"
     - "updates.legatto.pl"
