@@ -253,8 +253,9 @@ class Engine:
             return self._rejected_at_stage(cand, params, exc)
 
         release = app.release_dir(version)
-        current_target = os.path.realpath(self.host.p(const.CURRENT))
-        if os.path.exists(release) and os.path.realpath(release) != current_target:
+        # A directory of this version that is not the installed release is left over from a
+        # failed attempt; after a failed first install `current` still points at it.
+        if os.path.exists(release) and not (previous and previous["version"] == version):
             rmtree(release)
         os.replace(stage, release)
         steps = []

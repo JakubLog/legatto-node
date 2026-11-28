@@ -226,6 +226,18 @@ class InstallTests(Base):
         self.ok(self.e.run("bootstrap", "--bundle", self.e.bundle_copy(), actor=BOOTSTRAP))
         self.assertEqual(self.e.installed(), "1.0.0")
 
+    def test_first_install_failing_health_is_retried(self):
+        # The failed attempt leaves releases/1.0.0 with `current` pointing at it.
+        Release("1.0.0", 1, "feature").build(self.m)
+        self.m.index(1)
+        self.e.fake("unhealthy.json", ["1.0.0"])
+        rc, _result, _err = self.e.run("bootstrap", "--bundle", self.e.bundle_copy(), actor=BOOTSTRAP)
+        self.assertNotEqual(rc, 0)
+        self.assertIsNone(self.e.installed())
+        self.e.fake("unhealthy.json", [])
+        self.ok(self.e.run("bootstrap", "--bundle", self.e.bundle_copy(), actor=BOOTSTRAP))
+        self.assertEqual((self.e.installed(), self.e.current()), ("1.0.0", "1.0.0"))
+
     def test_bootstrap_installs_stack(self):
         self.bootstrap()
         e = self.e
