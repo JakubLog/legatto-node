@@ -205,10 +205,11 @@ def setup(t, with_worker):
     sh(["bash", "scripts/release/build-images.sh", "--version", "2.0.0", "--out", app_out,
         "--platform", "linux/amd64"], cwd=e.app)
 
-    # legatto-node fixture: this repository's release tools, contract and egress validator
+    # legatto-node fixture: this repository's release tools, contract, egress validator and the
+    # updater's fixed values (unit names the builder accepts)
     e.node = os.path.join(t, "legatto-node")
     for rel in ("release/build.sh", "release/lib", "release/schema", "contract/contract.yml",
-                "egress/legatto-egress", "bundle/egress", ".gitignore"):
+                "egress/legatto-egress", "bundle/egress", "updater/legatto_update/const.py", ".gitignore"):
         src, dst = os.path.join(NODE, rel), os.path.join(e.node, rel)
         if os.path.isdir(src):
             shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))

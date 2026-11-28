@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import importlib.util
 import io
 import json
 import os
@@ -65,11 +66,22 @@ CONFIG_TREES = (  # (bundle subdirectory, path prefix in config.tar.gz, applier)
     ("systemd", "systemd", "systemd-unit"),
     ("env", "env", "env-template"),
 )
-CONFIG_PATH_RULES = {  # updater constraints per applier (CONTRACT §4.8)
+
+
+def _updater_const() -> Any:
+    """updater/legatto_update/const.py, loaded by path (no package import side effects)."""
+    path = os.path.join(rc.NODE, "updater", "legatto_update", "const.py")
+    spec = importlib.util.spec_from_file_location("legatto_update_const", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Updater constraints per applier (CONTRACT §4.8). Unit names come from the updater itself, so a
+# bundle the builder accepts is one the updater installs.
+CONFIG_PATH_RULES = {
     "caddy-site": re.compile(r"^caddy/sites\.d/[a-z0-9][a-z0-9._-]*\.caddy(\.tmpl)?$"),
-    "systemd-unit": re.compile(
-        r"^systemd/(legatto-stack\.service|legatto-cron@\.service|legatto-cron-[a-z0-9-]+\.(service|timer)"
-        r"|legatto-secrets-render\.service)(\.tmpl)?$"),
+    "systemd-unit": re.compile(r"^systemd/(%s)(\.tmpl)?$" % "|".join(_updater_const().UNIT_NAME_PATTERNS)),
     "env-template": re.compile(r"^env/[a-z0-9][a-z0-9._-]*\.env\.tmpl$"),
 }
 
