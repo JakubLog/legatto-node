@@ -242,6 +242,10 @@ class Engine:
             for img in manifest["images"]:
                 if img["artifact"] is None:
                     app.assert_images({"images": [img]})
+            # The validators run the release's own containers (migrator check, compose
+            # config): its images must be in the store first. Loading only adds images;
+            # the running stack is untouched until switch().
+            app.load_images(manifest, art_dir, to_load)
             app.validate(manifest, stage, bin_stage, bootstrap)
         except (ApplyError, bundle.BundleError, CommandError, OSError, UnicodeDecodeError) as exc:
             rmtree(stage)
@@ -255,7 +259,6 @@ class Engine:
         os.replace(stage, release)
         steps = []
         try:
-            app.load_images(manifest, art_dir, to_load)
             app.maintenance()
             app.switch(manifest, version, bin_stage, steps)
             failing = app.health(manifest)

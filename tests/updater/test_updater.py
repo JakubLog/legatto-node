@@ -806,6 +806,17 @@ class ImageReuseTests(Base):
     def loads(self):
         return [c for c in self.e.calls("docker") if c[:1] == ["load"]]
 
+    def test_images_are_loaded_before_the_release_is_validated(self):
+        # The migrator check runs the release's own images: on a fresh server they exist
+        # only after `docker load`.
+        self.bootstrap()
+        with open(self.e.p("/fake/calls.log")) as fh:
+            log = [json.loads(line) for line in fh]
+        load = next(i for i, c in enumerate(log) if c[:2] == ["docker", "load"])
+        check = next(i for i, c in enumerate(log) if c[:3] == ["legatto-stack", "migrate", "--compose-dir"]
+                     and "--check" in c)
+        self.assertLess(load, check)
+
     def test_unchanged_image_is_neither_downloaded_nor_loaded(self):
         self.bootstrap()
         loads = len(self.loads())
