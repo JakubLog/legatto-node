@@ -228,6 +228,7 @@ def setup(t, with_worker):
     write(os.path.join(b, "compose", ".env.example"), "NOT_SHIPPED=1\n")
     write(os.path.join(b, "caddy", "sites.d", "crm.caddy.tmpl"), "${LEGATTO_HOST_CRM} {\n\trespond 200\n}\n")
     write(os.path.join(b, "systemd", "legatto-stack.service"), "[Service]\nExecStart=/opt/legatto/bin/stack\n")
+    write(os.path.join(b, "systemd", "legatto-secrets-render.path"), "[Path]\nPathChanged=/etc/legatto/features.json\n")
     write(os.path.join(b, "env", "app.env.tmpl"), "LEGATTO_TZ=${LEGATTO_TZ}\n")
     dl = os.path.join(t, "downloads")
     os.makedirs(dl)
