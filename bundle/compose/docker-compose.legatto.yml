@@ -7,7 +7,7 @@
 #     --env-file /run/legatto/env/compose.env ...
 #
 # Rules (docs/CONTRACT.md §4.8, contract.yml):
-#   - every image is "@@LEGATTO_IMAGE:<name>@@" (legatto_image_names); release/build.sh
+#   - every image is a LEGATTO_IMAGE placeholder with its name from legatto_image_names; release/build.sh
 #     replaces it with <repository>@sha256:<digest> from manifest.images[]; servers never pull;
 #   - no published ports (Caddy on the host reaches app/api-gw on legatto-host);
 #   - networks, bridge names and fixed addresses: legatto_docker_networks, legatto_ip_host_net,
