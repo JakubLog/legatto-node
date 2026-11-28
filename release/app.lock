@@ -1,4 +1,15 @@
 {
-  "app": null,
+  "app": {
+    "ci_run": "https://github.com/JakubLog/legatto/actions/runs/46141939311",
+    "commit": "c9b61360fae6b4240dd744c818e9b2644b6ddb7c",
+    "images": {
+      "app": "sha256:b3d1216f34bd05c06814f56752471c029266ae94fbd65835f429105b63f51222",
+      "functions": "sha256:46d5790bd27a56622b7e15e4bac32363f4fca8c93a4b433370cf4ab3c218914d",
+      "migrator": "sha256:834eb4cc09a6f2e86a1dbbde37096b263ed62bbb65284f21a654fd2bca5f3f09"
+    },
+    "release_sha256": "2dac2dda2f30e61299e4e79bd159fdd91bb751220201dbf0b5bf6814b58c91d6",
+    "repo": "github.com/JakubLog/legatto",
+    "version": "0.1.0"
+  },
   "schema": "legatto-app-lock/1"
 }
