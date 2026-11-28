@@ -56,6 +56,8 @@ SECRETS_DIR = "/etc/legatto/secrets"
 OFFICE_ENV = "/etc/legatto/office.env"
 # contract: legatto_paths.sbin
 SBIN = "/opt/legatto/sbin"
+# contract: legatto_paths.caddy_cert
+CADDY_CERT = "/etc/caddy/certs/app.crt"
 # contract: legatto_ip_host_net.app + legatto_ports.local.app_http
 APP_HTTP = ("172.30.0.10", 3000)
 # contract: legatto_compose_services
@@ -429,7 +431,13 @@ def cmd_probe(args):
     office = parse_env_file(OFFICE_ENV)
     host, ip = {"crm": (office["LEGATTO_HOST_CRM"], office["LEGATTO_TS_IP4"]),
                 "admin": (office["LEGATTO_HOST_ADMIN"], office["LEGATTO_TS_IP6"])}[args.surface]
-    conn = PinnedHTTPSConnection(host, ip, timeout=30, context=ssl.create_default_context())
+    # Until handover (P7) Caddy serves a short-lived self-signed certificate (proxy role) and
+    # the first release is health-checked against it: the probe also trusts the server's own
+    # certificate file (root-owned). Host name verification stays on.
+    context = ssl.create_default_context()
+    if os.path.isfile(CADDY_CERT):
+        context.load_verify_locations(cafile=CADDY_CERT)
+    conn = PinnedHTTPSConnection(host, ip, timeout=30, context=context)
     try:
         conn.request("GET", args.path, headers={"User-Agent": "legatto-probe"})
         status = conn.getresponse().status
