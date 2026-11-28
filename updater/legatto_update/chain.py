@@ -403,9 +403,12 @@ class Chain:
                                 "type": entry["type"], "signers": res["principals"]}, "verified:%s" % sha)
         if parse_ts(manifest["expires"]) <= self.now:
             return self._reject(cand, "expired", "manifest expired", state="expired", alert=False)
+        inst = self.installed()
         failed = self.store.state["failed_releases"].get(sha)
         approval = self.store.admin["approvals"].get(sha)
-        if failed and not (approval and approval["ts"] > failed["ts"]):
+        # Before the first install there is no office admin who could approve a retry: a failed
+        # attempt is not sticky then (the next one validates and health-checks again).
+        if failed and inst is not None and not (approval and approval["ts"] > failed["ts"]):
             if failed.get("reason") == "validation":
                 ev["rejected"] = True
                 return self._reject(cand, "validation", "rejected by a validator before installation")
@@ -414,7 +417,6 @@ class Chain:
         if rejection:
             cand["rejection"] = rejection
             return self._reject(cand, "declined", "declined by the office admin", alert=False)
-        inst = self.installed()
         inst_version = inst["version"] if inst else "0.0.0"
         contract = int(self.office_env.get("LEGATTO_CONTRACT_VERSION", "0") or 0)
         if semver_gt(manifest["min_installed"], inst_version) or manifest["min_contract_version"] > contract:

@@ -213,6 +213,19 @@ class Base(unittest.TestCase):
 
 # --- installation path ------------------------------------------------------------------------
 class InstallTests(Base):
+    def test_failed_first_install_is_retried_without_an_admin(self):
+        # No office admin exists before the first install: a rejected bootstrap must not
+        # block the next attempt with the same release.
+        Release("1.0.0", 1, "feature").build(self.m)
+        self.m.index(1)
+        self.e.fake("migrate_check_fail", True)
+        rc, _result, _err = self.e.run("bootstrap", "--bundle", self.e.bundle_copy(), actor=BOOTSTRAP)
+        self.assertEqual(rc, 10)
+        self.assertIsNone(self.e.installed())
+        os.remove(self.e.p("/fake/migrate_check_fail"))
+        self.ok(self.e.run("bootstrap", "--bundle", self.e.bundle_copy(), actor=BOOTSTRAP))
+        self.assertEqual(self.e.installed(), "1.0.0")
+
     def test_bootstrap_installs_stack(self):
         self.bootstrap()
         e = self.e
