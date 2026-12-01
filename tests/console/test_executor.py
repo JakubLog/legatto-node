@@ -523,6 +523,21 @@ class SetupAndEmergency(unittest.TestCase):
                                "--init-groups", cli, "prune"], capture_output=True, text=True, env=env, check=False)
         self.assertEqual(proc.returncode, executor.EXIT_PRECOND)
 
+    def test_emergency_credentials_under_the_lock_of_its_ancestor(self):
+        # recovery.generate: `process` holds the lock, legatto-recovery-pack calls back.
+        env = dict(os.environ, LEGATTO_CONSOLE_PREFIX=self.tree.root)
+        cli = os.path.join(harness.CONSOLE_SRC, "bin", "legatto-console-exec")
+        args = [cli, "emergency-credentials", "--json"]
+        with executor.FileLock(self.tree.ex.p(contract.EXEC_LOCK)):
+            nested = subprocess.run(args, capture_output=True, text=True, check=False,
+                                    env=dict(env, **{executor.LOCK_HOLDER_ENV: str(os.getpid())}))
+            self.assertEqual(nested.returncode, 0, nested.stderr)
+            self.assertEqual(json.loads(nested.stdout)["login"], contract.EMERGENCY_LOGIN)
+            # Naming a process that is not an ancestor does not bypass the lock.
+            stranger = subprocess.run(args, capture_output=True, text=True, check=False,
+                                      env=dict(env, **{executor.LOCK_HOLDER_ENV: "1"}))
+            self.assertEqual(stranger.returncode, executor.EXIT_LOCK)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -181,6 +181,35 @@ class FileLock:
         os.close(self.fd)
 
 
+# `process` holds the lock while recovery.generate runs legatto-recovery-pack, which calls
+# `emergency-credentials` back: that call must not wait for the lock its own ancestor holds
+# (it timed out with exit 3 and no pack could be generated). The parent names itself here.
+LOCK_HOLDER_ENV = "LEGATTO_CONSOLE_EXEC_LOCK_PID"
+
+
+def _parent_pid(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as fh:
+            return int(fh.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def lock_held_by_ancestor() -> bool:
+    """True when LOCK_HOLDER_ENV names a process this one descends from."""
+    holder = os.environ.get(LOCK_HOLDER_ENV, "")
+    if not holder.isdigit():
+        return False
+    pid = os.getppid()
+    for _ in range(32):
+        if pid <= 1:
+            return False
+        if pid == int(holder):
+            return True
+        pid = _parent_pid(pid)
+    return False
+
+
 # --- Executor ----------------------------------------------------------------------------
 class Executor:
     def __init__(self, clock: Callable[[], float] = time.time):
@@ -229,14 +258,17 @@ class Executor:
     def write_root_file(self, location: str, data: bytes, mode: int = 0o600) -> None:
         store.atomic_write(location, data, mode=mode, uid=0, gid=0)
 
-    def run_tool(self, name: str, args: list[str], timeout: int = TOOL_TIMEOUT) -> tuple[int, Any, str]:
-        """Run a host tool; returns (exit code, parsed JSON stdout or None, stderr tail)."""
+    def run_tool(self, name: str, args: list[str], timeout: int = TOOL_TIMEOUT,
+                 holds_lock: bool = False) -> tuple[int, Any, str]:
+        """Run a host tool; returns (exit code, parsed JSON stdout or None, stderr tail).
+        holds_lock: the tool calls legatto-console-exec back while this process holds the lock."""
         executable = name if name.startswith("/") else contract.tool(name)
         if not os.access(executable, os.X_OK):
             raise Rejected("tool_missing", f"Narzędzie {os.path.basename(executable)} nie jest zainstalowane na serwerze.",
                            status="error")
+        env = {**TOOL_ENV, LOCK_HOLDER_ENV: str(os.getpid())} if holds_lock else TOOL_ENV
         try:
-            proc = subprocess.run([executable, *args], capture_output=True, timeout=timeout, env=TOOL_ENV,
+            proc = subprocess.run([executable, *args], capture_output=True, timeout=timeout, env=env,
                                   stdin=subprocess.DEVNULL, check=False)
         except subprocess.TimeoutExpired:
             log(f"{os.path.basename(executable)} {args[:1]} timed out after {timeout}s")
@@ -773,7 +805,7 @@ class Executor:
     # --- handlers: recovery pack -----------------------------------------------------------------------
     def h_recovery_generate(self, ctx: Context) -> Outcome:
         rc, out, _ = self.run_tool(contract.CLI_RECOVERY_PACK, ["generate", "--json", "--actor", ctx.actor_json],
-                                   timeout=LONG_TOOL_TIMEOUT)
+                                   timeout=LONG_TOOL_TIMEOUT, holds_lock=True)
         if rc != 0:
             return self.generic_failure(rc, out, "Generowanie pakietu odzyskiwania")
         if not isinstance(out, dict) or not isinstance(out.get("password"), str):
@@ -1125,8 +1157,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise Fatal("emergency-credentials prints secrets only with --json (for legatto-recovery-pack)",
                             EXIT_ARGS)
             actor = _actor_arg(args.actor, {"kind": "system", "id": contract.CLI_RECOVERY_PACK})
-            with FileLock(executor.p(contract.EXEC_LOCK)):
+            if lock_held_by_ancestor():
                 print(json.dumps(executor.emergency_credentials(actor)))
+            else:
+                with FileLock(executor.p(contract.EXEC_LOCK)):
+                    print(json.dumps(executor.emergency_credentials(actor)))
             return EXIT_OK
     except Fatal as exc:
         log(str(exc))
