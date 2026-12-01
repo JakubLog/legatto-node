@@ -152,6 +152,8 @@ class EntryChecks(PanelCase):
             self.assertIn(name, headers)
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertEqual(headers["Cache-Control"], "no-store")
+        # no-referrer makes browsers send `Origin: null` on form POSTs: every action would be refused.
+        self.assertEqual(headers["Referrer-Policy"], "same-origin")
         self.assertEqual(b.request("PUT", "/console/")[0], 405)
         self.assertEqual(b.request("POST", "/console/logowanie", raw_body=b"x" * (web.MAX_BODY + 1),
                                    headers={"Content-Type": "application/x-www-form-urlencoded"})[0], 413)

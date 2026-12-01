@@ -49,7 +49,10 @@ SECURITY_HEADERS = (
                                 "frame-ancestors 'none'; base-uri 'none'"),
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
-    ("Referrer-Policy", "no-referrer"),
+    # Not no-referrer: with it browsers send `Origin: null` on every form POST (Fetch spec,
+    # serialized origin for non-CORS requests) and same_origin() refuses all of them.
+    # same-origin sends nothing to other sites either.
+    ("Referrer-Policy", "same-origin"),
     ("Cache-Control", "no-store"),
     ("Pragma", "no-cache"),
     ("Cross-Origin-Opener-Policy", "same-origin"),
