@@ -125,18 +125,38 @@ def _widget(client: CfClient, account: str, site: str, need_secret: bool) -> tup
         return sitekey, rotated["secret"]
 
 
-def _pages(client: CfClient, account: str, project: str, site: str) -> str:
+def _pages(client: CfClient, account: str, zone: str, project: str, site: str) -> str:
     with Step("pages project"):
         try:
-            client.call("GET", f"/accounts/{account}/pages/projects/{project}")
+            info = client.call("GET", f"/accounts/{account}/pages/projects/{project}")
         except CfError as err:
             if err.status != 404:
                 raise
-            client.call("POST", f"/accounts/{account}/pages/projects", {"name": project, "production_branch": "main"})
+            info = client.call("POST", f"/accounts/{account}/pages/projects", {"name": project, "production_branch": "main"})
         domains = client.call("GET", f"/accounts/{account}/pages/projects/{project}/domains") or []
         if not any(d.get("name") == site for d in domains):
             client.call("POST", f"/accounts/{account}/pages/projects/{project}/domains", {"name": site})
+    _site_record(client, zone, site, (info or {}).get("subdomain") or f"{project}.pages.dev")
     return project
+
+
+def _site_record(client: CfClient, zone: str, site: str, target: str) -> None:
+    """A custom domain added through the API stays pending until its DNS record exists
+    (the dashboard creates it, the API does not): proxied CNAME site -> <project>.pages.dev.
+    The proxy also carries the Worker route <site>/api/*."""
+    with Step("site dns record"):
+        records = client.call("GET", f"/zones/{zone}/dns_records?name={site}") or []
+        ours = [r for r in records if r.get("type") == "CNAME" and r.get("content") == target]
+        if ours:
+            if not ours[0].get("proxied"):
+                client.call("PATCH", f"/zones/{zone}/dns_records/{ours[0]['id']}", {"proxied": True})
+            return
+        if records:
+            fail(f"{site} already has DNS records ({', '.join(sorted({str(r.get('type')) for r in records}))}); "
+                 f"remove them so the site can point at {target}", common.EXIT_PRECONDITION)
+        client.call("POST", f"/zones/{zone}/dns_records",
+                    {"type": "CNAME", "name": site, "content": target, "proxied": True, "ttl": 1,
+                     "comment": "legatto: public site (Cloudflare Pages)"})
 
 
 def _permission_ids(client: CfClient, account: str) -> dict[str, str]:
@@ -209,7 +229,7 @@ def run(args: argparse.Namespace, token: str) -> dict[str, Any]:
     stage_secrets = signer_missing or args.rotate_worker_keys
     sitekey, turnstile_secret = _widget(client, account, site, stage_secrets)
     project = previous.get("pages", {}).get("project") or args.pages_project or f"legatto-{slug}-{secrets.token_hex(3)}"
-    _pages(client, account, project, site)
+    _pages(client, account, zone, project, site)
 
     created: list[str] = []
     if args.rotate_tokens or not all((path(common.P_CREDSTORE) / c).is_file() for c in CREDENTIAL_FOR.values()):

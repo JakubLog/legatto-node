@@ -27,6 +27,7 @@ class FakeCf:
         self.consumers: dict[str, list] = {}
         self.widgets: list[dict] = []
         self.projects: dict[str, list] = {}
+        self.dns: list[dict] = []
         self.tokens: list[dict] = []
         self.deleted: list[str] = []
         self.requests: list[tuple[str, str, dict | None]] = []
@@ -69,7 +70,7 @@ class FakeCf:
             parts = p[len(f"{a}/pages/projects"):].strip("/").split("/")
             if parts == [""] and method == "POST":
                 self.projects[body["name"]] = []
-                return 200, {"name": body["name"]}
+                return 200, {"name": body["name"], "subdomain": f"{body['name']}.pages.dev"}
             name = parts[0]
             if name not in self.projects:
                 return 404, None
@@ -77,7 +78,12 @@ class FakeCf:
                 if method == "POST":
                     self.projects[name].append(body)
                 return 200, self.projects[name]
-            return 200, {"name": name}
+            return 200, {"name": name, "subdomain": f"{name}.pages.dev"}
+        if p == f"/client/v4/zones/{ZONE}/dns_records" and method == "GET":
+            return 200, [r for r in self.dns if f"name={r['name']}" in path]
+        if p == f"/client/v4/zones/{ZONE}/dns_records" and method == "POST":
+            self.dns.append({**body, "id": self.next_id()})
+            return 200, self.dns[-1]
         if p == f"{a}/tokens/permission_groups":
             names = ["Queues Write", "Pages Write", "Workers Scripts Write", "Workers Routes Write", "DNS Write", "Zone Read"]
             return 200, [{"id": f"pg-{i}", "name": n} for i, n in enumerate(names)]
@@ -218,6 +224,9 @@ class CfBootstrapTest(Harness):
         self.assertEqual((forms_consumer["type"], forms_consumer["dead_letter_queue"]), ("http_pull", "forms-dlq"))
         self.assertEqual(self.cf.widgets[0]["domains"], ["posel-kowalski.pl"])
         self.assertEqual(self.cf.projects[out["pages_project"]], [{"name": "posel-kowalski.pl"}])
+        # The API, unlike the dashboard, does not create the record of a custom domain.
+        self.assertEqual([(r["type"], r["name"], r["content"], r["proxied"]) for r in self.cf.dns],
+                         [("CNAME", "posel-kowalski.pl", f"{out['pages_project']}.pages.dev", True)])
 
         tokens = {t["name"]: t for t in self.cf.tokens}
         self.assertEqual(set(tokens), {"legatto-kowalski-queues", "legatto-kowalski-pages", "legatto-kowalski-dns"})
@@ -255,9 +264,18 @@ class CfBootstrapTest(Harness):
         self.assertEqual(len(self.cf.queues), 2)
         self.assertEqual(len(self.cf.widgets), 1)
         self.assertEqual(len(self.cf.projects), 1)
+        self.assertEqual(len(self.cf.dns), 1)
         self.assertEqual([t["id"] for t in self.cf.tokens], tokens_before)
         self.assertEqual(out["credentials_created"], [])
         self.assertIsNone(out["worker_signer_kid"])
+
+    def test_foreign_site_record_stops_before_tokens(self) -> None:
+        # An old A record of the office's previous site must not be overwritten silently.
+        self.cf.dns.append({"id": "old", "type": "A", "name": "posel-kowalski.pl", "content": "192.0.2.1"})
+        code, _, err = self.bootstrap()
+        self.assertNotEqual(code, 0)
+        self.assertIn("already has DNS records (A)", err)
+        self.assertEqual(self.cf.tokens, [])
 
     def test_rotate_tokens_replaces_them(self) -> None:
         self.assertEqual(self.bootstrap()[0], 0)
