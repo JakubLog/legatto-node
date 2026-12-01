@@ -443,7 +443,12 @@ def cmd_probe(args):
         proc = compose.run("exec", "--no-TTY", "app", "/nodejs/bin/node", "/app/server/healthcheck.mjs", args.path,
                            check=False, capture=True)
         ok = proc.returncode == 0
-        log("probe internal %s: %s" % (args.path, "ok" if ok else "fail"))
+        detail = ""
+        if not ok:
+            # The app's healthcheck prints which component failed (status JSON, no personal data).
+            out = (proc.stdout or "") + (proc.stderr or "")
+            detail = " (exit %d: %s)" % (proc.returncode, " ".join(out.split())[-300:])
+        log("probe internal %s: %s%s" % (args.path, "ok" if ok else "fail", detail))
         return 0 if ok else 43
     office = parse_env_file(OFFICE_ENV)
     host, ip = {"crm": (office["LEGATTO_HOST_CRM"], office["LEGATTO_TS_IP4"]),

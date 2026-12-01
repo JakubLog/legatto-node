@@ -178,6 +178,15 @@ for f in "${dockerfiles[@]+"${dockerfiles[@]}"}"; do
 		report "$f" "$ln" "$msg"
 	done < <(awk '
 		BEGIN { n = 0 }
+		# `ARG NAME=default` before or between stages: `FROM ${NAME}` / `FROM $NAME` is checked
+		# against the default (a build may override it, but CI builds with the defaults).
+		/^[ \t]*[Aa][Rr][Gg][ \t]+[A-Za-z_][A-Za-z0-9_]*=/ {
+			a = $0
+			sub(/^[ \t]*[Aa][Rr][Gg][ \t]+/, "", a)
+			name = a; sub(/=.*/, "", name)
+			val = a; sub(/^[^=]*=/, "", val); gsub(/^["'"'"']|["'"'"']$/, "", val)
+			args[name] = val
+		}
 		{
 			line = $0
 			if (line !~ /^[ \t]*[Ff][Rr][Oo][Mm][ \t]/) next
@@ -185,11 +194,16 @@ for f in "${dockerfiles[@]+"${dockerfiles[@]}"}"; do
 			while (line ~ /^--[A-Za-z-]+=[^ \t]*[ \t]+/) sub(/^--[A-Za-z-]+=[^ \t]*[ \t]+/, "", line)
 			split(line, w, /[ \t]+/)
 			image = w[1]
+			ref = image
+			if (match(ref, /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/)) {
+				var = ref; gsub(/[${}]/, "", var)
+				if (var in args) image = args[var]
+			}
 			alias = (tolower(w[2]) == "as") ? tolower(w[3]) : ""
 			if (image == "scratch" || (tolower(image) in stages)) {
 				# base without registry or an earlier build stage
 			} else if (!(match(image, /@sha256:[0-9a-f]+$/) && RLENGTH == 72)) {
-				printf "%d\t%s\n", NR, "FROM without digest: " image
+				printf "%d\t%s\n", NR, "FROM without digest: " ref (ref != image ? " (= " image ")" : "")
 			}
 			if (alias != "") stages[alias] = 1
 		}' "$f")
