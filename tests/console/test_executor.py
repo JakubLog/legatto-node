@@ -376,6 +376,78 @@ class Handlers(TreeCase):
             "file": "/etc/shadow", "password": "x", "sha256": "0" * 64, "bytes": 1}}})
         self.assertEqual(self.call("recovery.generate", {})["code"], "tool_output")
 
+    def test_recovery_pack_is_one_time_after_confirmation(self):
+        res = self.call("recovery.generate", {})
+        sha = res["data"]["sha256"]
+        recovery = self.tree.p(contract.RECOVERY_DIR)
+        self.assertEqual(self.call("recovery.confirm", {"sha256": "f" * 64})["code"], "recovery_unknown")
+        self.assertTrue(os.listdir(recovery))  # a wrong hash confirms nothing and keeps the files
+        ok = self.call("recovery.confirm", {"sha256": sha})
+        self.assertEqual(ok["status"], "ok", ok)
+        self.assertEqual(os.listdir(recovery), [])  # files and the passphrase result are gone at once
+        self.assertIsNone(self.tree.result(res["id"]))
+        state = store.read_json(self.tree.p(contract.RECOVERY_STATE_FILE))
+        self.assertEqual((state["state"], state["confirmed_by"]), ("confirmed", "szef"))
+        calls = len(self.tree.calls(contract.CLI_RECOVERY_PACK))
+        again = self.call("recovery.generate", {})
+        self.assertEqual((again["status"], again["code"]), ("rejected", "recovery_confirmed"))
+        self.assertEqual(len(self.tree.calls(contract.CLI_RECOVERY_PACK)), calls)  # the tool never ran
+        self.assertEqual(self.call("recovery.confirm", {"sha256": sha})["code"], "recovery_confirmed")
+        self.tree.ex.recovery_reset({"kind": "vendor", "id": "v-jan"})
+        self.assertEqual(self.call("recovery.generate", {})["status"], "ok")
+        events = [e["event"] for e in self.tree.audit_entries()]
+        self.assertIn("console.recovery.confirm", events)
+        self.assertIn("console.recovery.reset", events)
+
+    def test_lockdown_and_black_box(self):
+        self.tree.fake(contract.CLI_LOCKDOWN, {"enable": {"rc": 0, "stdout": {
+            "mode": "lockdown", "since": "2026-12-01T10:00:00Z", "sessions_revoked": 4, "breakglass_closed": True,
+            "message": "Blokada włączona."}}, "disable": {"rc": 21, "stdout": None},
+            "blackbox": {"rc": 22, "stdout": None}})
+        res = self.call("lockdown.enable", {"reason": "Podejrzenie phishingu"})
+        self.assertEqual((res["status"], res["data"]["sessions_revoked"]), ("ok", 4))
+        argv = self.last_argv(contract.CLI_LOCKDOWN)
+        self.assertEqual(argv[:3], ["enable", "--reason", "Podejrzenie phishingu"])
+        self.assertEqual(argv[-1], "--json")
+        self.assertEqual(self.call("lockdown.disable", {})["code"], "blackbox")
+        self.assertEqual(self.last_argv(contract.CLI_LOCKDOWN)[:2], ["disable", "--actor"])
+        calls = len(self.tree.calls(contract.CLI_LOCKDOWN))
+        wrong = self.call("lockdown.blackbox", {"office": "inne-biuro", "reason": "Atak w toku na serwer"})
+        self.assertEqual(wrong["code"], "bad_confirmation")
+        self.assertEqual(len(self.tree.calls(contract.CLI_LOCKDOWN)), calls)  # the slug is checked before the tool
+        res = self.call("lockdown.blackbox", {"office": "example", "reason": "Atak w toku na serwer"})
+        self.assertEqual(res["code"], "blackbox_unavailable")
+        self.assertEqual(self.last_argv(contract.CLI_LOCKDOWN)[:5],
+                         ["blackbox", "--office", "example", "--reason", "Atak w toku na serwer"])
+        audit = [e for e in self.tree.audit_entries() if e["event"] == "console.request"][-1]
+        self.assertEqual((audit["params"]["office"], audit["params"]["reason"]), ("example", "Atak w toku na serwer"))
+
+    def test_black_box_stops_every_request_without_using_the_code(self):
+        self.tree.write_json(contract.STATUS_DIR + "/lockdown.json", {
+            "v": 1, "component": "lockdown", "ts": "2026-12-01T10:00:00Z", "ok": False, "mode": "blackbox"})
+        code = self.tree.totp("szef")
+        for rtype, params in (("console.login", {}), ("lockdown.disable", {}), ("export.start", {})):
+            with self.subTest(rtype=rtype):
+                res = self.tree.run(self.tree.request(rtype, params, totp=code))
+                self.assertEqual((res["status"], res["code"]), ("rejected", "blackbox"))
+        self.assertEqual(self.tree.calls(contract.CLI_LOCKDOWN), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tree.p(contract.CONSOLE_AUTH), "szef.step")))
+
+    def test_export_start_uses_the_request_id(self):
+        self.tree.fake(contract.CLI_EXPORT, {"start": {"rc": 20, "stdout": None}})
+        self.assertEqual(self.call("export.start", {})["code"], "export_running")
+        self.tree.fake(contract.CLI_EXPORT, {"start": {"rc": 0, "stdout": {"id": "x", "state": "running"}}})
+        res = self.call("export.start", {})
+        self.assertEqual((res["status"], res["data"]["export_id"]), ("ok", res["id"]))
+        self.assertEqual(self.last_argv(contract.CLI_EXPORT)[:3], ["start", "--id", res["id"]])
+
+    def test_onboarding_marks_the_guide_done(self):
+        self.assertFalse(os.path.exists(self.tree.p(contract.ONBOARDING_FILE)))
+        self.assertEqual(self.call("console.onboarding", {})["status"], "ok")
+        st = os.stat(self.tree.p(contract.ONBOARDING_FILE))
+        self.assertEqual((st.st_gid, st.st_mode & 0o777), (self.tree.gid, 0o640))
+        self.assertEqual(store.read_json(self.tree.p(contract.ONBOARDING_FILE))["completed_by"], "szef")
+
     def test_tool_failures_map_to_codes(self):
         for rc, status, code in ((2, "rejected", "bad_args"), (3, "error", "busy"), (4, "error", "precondition"),
                                  (1, "error", "tool_failed")):

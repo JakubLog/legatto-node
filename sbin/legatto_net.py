@@ -36,6 +36,7 @@ POLICY_DIR = ROOT + "/etc/legatto/policy"  # contract: legatto_paths.acl_policy_
 HEADSCALE_POLICY = ROOT + "/etc/headscale/policy.hujson"  # contract: legatto_paths.headscale_policy
 STATUS_DIR = ROOT + "/var/lib/legatto/status"  # contract: legatto_paths.status
 BREAKGLASS_DIR = ROOT + "/var/lib/legatto/breakglass"  # contract: legatto_paths.breakglass
+LOCKDOWN_DIR = ROOT + "/var/lib/legatto/lockdown"  # contract: legatto_paths.lockdown
 TAILNET_DIR = ROOT + "/var/lib/legatto/tailnet"  # contract: legatto_paths.tailnet
 AUDIT_LOG = ROOT + "/var/log/legatto/audit.log"  # contract: legatto_paths.audit_log
 AUDIT_STATE = ROOT + "/var/lib/legatto/audit"  # contract: legatto_paths.audit_state
@@ -168,6 +169,26 @@ def read_office_env() -> dict:
     except FileNotFoundError:
         pass
     return values
+
+
+LOCKDOWN_MODES = ("normal", "lockdown", "blackbox")
+
+
+def lockdown_mode(path: str | None = None) -> str:
+    """Mode from legatto-lockdown's state.json (authoritative); absent file = normal.
+
+    A present but unreadable state raises: callers keep what is installed
+    instead of silently falling back to the open (normal) policy.
+    """
+    path = path or os.path.join(LOCKDOWN_DIR, "state.json")
+    try:
+        state = read_json(path, default={"mode": "normal"})
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"{path}: unreadable lockdown state ({exc})", EXIT_PRECOND) from exc
+    mode = state.get("mode") if isinstance(state, dict) else None
+    if mode not in LOCKDOWN_MODES:
+        raise ToolError(f"{path}: invalid lockdown mode {mode!r}", EXIT_PRECOND)
+    return mode
 
 
 class FileLock:

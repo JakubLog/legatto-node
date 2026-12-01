@@ -2,8 +2,9 @@
   Headscale policy of one office (grants syntax, Headscale >= 0.29).
 
   Rendered ON THE SERVER by `legatto-policy render` (jinja2 SandboxedEnvironment,
-  StrictUndefined) into /etc/legatto/policy/{normal,breakglass}.hujson; the
-  active variant is copied atomically to /etc/headscale/policy.hujson. Ansible
+  StrictUndefined) into /etc/legatto/policy/<variant>.hujson for every variant
+  (normal, breakglass, lockdown, lockdown-breakglass, blackbox); the active
+  variant is copied atomically to /etc/headscale/policy.hujson. Ansible
   installs this file unchanged to /etc/legatto/policy/acl.hujson.j2.
 
   Context (validated by legatto-policy before rendering):
@@ -14,19 +15,24 @@
     tags       {server, office_device}
     groups     {staff, vendor}
     ports      {ssh, https}
-    breakglass true only in the break-glass variant
+    variant    name of the variant being rendered
+    mode       normal | lockdown | blackbox (legatto-lockdown state)
+    breakglass true only in the break-glass variants (never with blackbox)
     window     {window_id, expires_at} of the active window, or none
 
   Rules (spec + PLAN D4): staff -> crm; office devices -> crm + admin;
-  vendors -> ssh + admin only inside a break-glass window. Nothing else:
-  tag:server is never a source, so a compromised server cannot open
-  connections to staff devices, and there is no traffic between users.
+  vendors -> ssh + admin only inside a break-glass window. Lockdown closes the
+  CRM for everyone (office devices keep admin, so the lockdown can be lifted);
+  a break-glass window can still be opened on top of it. Black box: staff and
+  office devices get nothing, group:vendor keeps ssh only (to unseal).
+  Nothing else: tag:server is never a source, so a compromised server cannot
+  open connections to staff devices, and there is no traffic between users.
   The `tests` block is deliberately absent: a test whose source has no nodes
   makes `headscale policy check` fail, which could block closing a window.
   The policy tests run in CI (tests/acl) against a throw-away Headscale.
 -#}
 // Rendered on the server by legatto-policy from acl.hujson.j2. Do not edit by hand.
-// Variant: {{ "breakglass" if breakglass else "normal" }}
+// Variant: {{ variant }}
 {
   "groups": {
     {{ groups.staff | tojson }}: {{ staff | map("tailnet_user") | list | tojson }},
@@ -44,8 +50,17 @@
     "ssh": {{ (ts_ip4 ~ "/32") | tojson }},
   },
   "grants": [
+{%- if mode == "normal" %}
     {"src": [{{ groups.staff | tojson }}], "dst": ["crm"], "ip": [{{ ("tcp:" ~ ports.https) | tojson }}]},
     {"src": [{{ tags.office_device | tojson }}], "dst": ["crm", "admin"], "ip": [{{ ("tcp:" ~ ports.https) | tojson }}]},
+{%- elif mode == "lockdown" %}
+    // LOCKDOWN: the CRM is closed for everyone; office devices keep the admin console
+    // (actor and reason: /var/log/legatto/audit.log)
+    {"src": [{{ tags.office_device | tojson }}], "dst": ["admin"], "ip": [{{ ("tcp:" ~ ports.https) | tojson }}]},
+{%- elif mode == "blackbox" %}
+    // BLACK BOX: staff and office devices have no access; the vendor keeps ssh to unseal
+    {"src": [{{ groups.vendor | tojson }}], "dst": ["ssh"], "ip": [{{ ("tcp:" ~ ports.ssh) | tojson }}]},
+{%- endif %}
 {%- if breakglass %}
     // BREAK-GLASS window {{ window.window_id if window else "pending" }} until {{ window.expires_at if window else "-" }}
     // (actor and reason: /var/log/legatto/audit.log)

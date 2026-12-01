@@ -37,6 +37,12 @@ VALID = {
     "contacts.set": [{"primary": PERSON}, {"primary": PERSON, "secondary": None, "iod": PERSON, "notes": "IOD w 2027"},
                      {"primary": {"name": "Jan", "email": "", "phone": "600100200"}}],
     "console.setup": [{"login": "szef", "display_name": "Szef Biura", "scrypt": GOOD_HASH}],
+    "console.onboarding": [{}],
+    "recovery.confirm": [{"sha256": SHA}],
+    "lockdown.enable": [{"reason": "Podejrzenie ataku"}, {"reason": "x" * 500}],
+    "lockdown.disable": [{}, {"reason": ""}, {"reason": "Zagrożenie minęło"}],
+    "lockdown.blackbox": [{"office": "kowalski", "reason": "Atak w toku na serwer"}],
+    "export.start": [{}],
 }
 
 INVALID = {
@@ -86,6 +92,14 @@ INVALID = {
                      {"primary": PERSON, "notes": "x" * 201}, {"primary": {**PERSON, "pesel": "1"}}],
     "console.setup": [{"login": contract.EMERGENCY_LOGIN, "display_name": "Awaria", "scrypt": GOOD_HASH},
                       {"login": "szef", "display_name": "Szef", "scrypt": crypto.scrypt_hash("x", r=1)}],
+    "console.onboarding": [{"done": True}],
+    "recovery.confirm": [{}, {"sha256": "abc"}, {"sha256": SHA.upper()}],
+    "lockdown.enable": [{}, {"reason": "krótko"}, {"reason": "x" * 501}, {"reason": "linia\nlinia druga!"}],
+    "lockdown.disable": [{"reason": "x" * 501}, {"reason": 1}],
+    "lockdown.blackbox": [{"office": "kowalski"}, {"office": "Kowalski", "reason": "Atak w toku na serwer"},
+                          {"office": "../etc", "reason": "Atak w toku na serwer"},
+                          {"office": "kowalski", "reason": "krótko"}],
+    "export.start": [{"id": "01JDQ4Z6M3X8Y2K7T5R9W0A1BC"}],
 }
 
 

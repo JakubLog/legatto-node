@@ -104,10 +104,12 @@ Z internetu na serwerze widać tylko Headscale: `443/tcp` (HTTPS i DERP), `3478/
   - `group:staff` → `app` (IPv4 serwera, `tcp/443`);
   - `tag:office-device` → `app` i `admin` (IPv6 serwera, `tcp/443`);
   - `group:vendor` → SSH (`tcp/22`) i `admin` **tylko w wariancie break-glass**;
+  - warianty blokady (`legatto-lockdown`): `lockdown` — CRM zamknięty dla wszystkich, `tag:office-device` → tylko `admin` (można dodać okno break-glass: `lockdown-breakglass`); `blackbox` — wyłącznie `group:vendor` → SSH;
   - `tag:server` nigdy nie jest źródłem; brak ruchu między użytkownikami.
 - **SSH:** OpenSSH tylko na `legatto_ts_ip4:22`, tylko klucze `sk-ssh-ed25519` kont `v-<imię>` z grupy `legatto-ops`. Poza oknem break-glass dostawcę odcinają dwie niezależne warstwy: polityka Headscale i sety nftables (`vendor4/6`, `bg4/6`).
 - **Konto `recovery`:** hasło powstaje na serwerze, logowanie wyłącznie na konsoli VPS (pam_access), `sudo` z hasłem. Hasło trafia tylko do pakietu odzyskiwania.
 - **Break-glass:** okno 1–8 h otwierane przez admina biura w panelu (`breakglass.enable`). Reconcile co minutę zamyka okno po czasie, zrywa sesje i zapisuje podsumowanie (logowania SSH, polecenia sudo, uruchomienia Ansible).
+- **Blokada tymczasowa i czarna skrzynka** (`legatto-lockdown`, panel biura). Blokada (admin + TOTP) zamyka CRM w polityce Headscale, kasuje wszystkie sesje GoTrue i zamyka okno break-glass; usługi działają, panel zostaje dostępny z urządzeń biura, żeby blokadę zdjąć. Czarna skrzynka (admin + TOTP + wpisany identyfikator biura) odcina biuro całkowicie, zatrzymuje stos i timery danych, a `legatto-lockdown-seal.service` szyfruje strumieniowo (`age -R`, odbiorcy X25519 dostawcy z `/etc/legatto/lockdown/recipients.txt`) wolumeny bazy i Storage, lokalne dumpy oraz klucze danych do jednego pliku; jawne kopie są niszczone dopiero, gdy szyfrogram jest kompletny i zapisany (`fsync`). Odszyfrowuje wyłącznie dostawca (`legatto-lockdown unseal`, SSH kluczem FIDO2 — w czarnej skrzynce zapora i polityka wpuszczają `group:vendor` tylko na SSH bez okna break-glass). Kopie Hetzner wykonane później zawierają już tylko szyfrogram. Tryb (`lk`) trafia do monitoringu jako `down` — to powiadomienie centrali.
 
 ### 3.2 Usługi
 

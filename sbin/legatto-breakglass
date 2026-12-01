@@ -17,9 +17,17 @@ Subcommands:
   status [--json]                           breakglass.json
   summary --window ID [--json]              what happened in a window
 
+Lockdown (legatto-lockdown, /var/lib/legatto/lockdown/state.json): every policy
+apply installs the variant of the current lockdown mode, so closing, expiring
+or reconciling a window never restores the normal policy during a lockdown or
+black box. In the black box no window can be opened; instead the vendor
+addresses stay in the window sets (timeout refreshed by `reconcile`) so that
+the vendor reaches ssh (and only ssh, via the blackbox policy) to unseal.
+
 Exit codes: 0 OK, 1 error, 2 bad arguments, 3 lock busy, 4 precondition,
 20 window already active (enable) / not active (disable, shorten),
-21 policy assertion failed (nft sets cut the vendor regardless; breakglass.error).
+21 policy assertion failed (nft sets cut the vendor regardless; breakglass.error),
+22 black box active (enable refused).
 """
 
 from __future__ import annotations
@@ -40,6 +48,8 @@ import legatto_net as ln  # noqa: E402
 
 EXIT_STATE = 20
 EXIT_ASSERT = 21
+EXIT_BLACKBOX = 22
+BLACKBOX_WINDOW_SECONDS = 900  # contract: legatto_lockdown.blackbox_ssh_window_seconds
 HOURS_MIN = 1  # contract: legatto_breakglass.hours_min
 HOURS_MAX = 8  # contract: legatto_breakglass.hours_max
 REASON_MIN = 10  # contract: legatto_breakglass.reason_min_chars
@@ -182,6 +192,20 @@ def persist_vendor_sets(v4: list, v6: list) -> None:
 def flush_window_sets() -> None:
     table = f"{ln.NFT_FAMILY} {ln.NFT_TABLE}"
     ln.nft_apply(f"flush set {table} {ln.NFT_SETS['window4']}\nflush set {table} {ln.NFT_SETS['window6']}\n")
+
+
+def blackbox_active() -> bool:
+    """True in the black box; an unreadable lockdown state counts as not (vendor stays cut)."""
+    try:
+        return ln.lockdown_mode() == "blackbox"
+    except ln.ToolError as exc:
+        ln.warn(str(exc))
+        return False
+
+
+def idle_window_seconds() -> int:
+    """Window-set timeout outside a break-glass window: vendor ssh only in the black box."""
+    return BLACKBOX_WINDOW_SECONDS if blackbox_active() else 0
 
 
 def window_sets_nonempty() -> bool:
@@ -379,7 +403,7 @@ def close_window(state: dict, actor: dict, reason: str, close_reason: str) -> tu
     save_state(state)
     # 1. hard cut in the kernel first, independent of Headscale
     try:
-        apply_sets(v4, v6, 0)
+        apply_sets(v4, v6, idle_window_seconds())
     except ln.ToolError as exc:
         errors.append(f"nft: {exc}")
         try:
@@ -423,6 +447,8 @@ def cmd_enable(args: argparse.Namespace) -> tuple:
     reason = validate_reason(args.reason, REASON_MIN)
     with ln.FileLock(LOCK):
         state = load_state()
+        if ln.lockdown_mode() == "blackbox":
+            return EXIT_BLACKBOX, {"error": "black box active", **status_doc(state)}
         if state.get("active"):
             if not window_expired(state):
                 return EXIT_STATE, {"error": "window already active", **status_doc(state)}
@@ -527,18 +553,19 @@ def reconcile(state: dict, sets_only: bool) -> tuple:
         code, out = close_window(state, SYSTEM_ACTOR, "window expired", "expired")
         return code, {"action": "expired", **out}
     active = bool(state.get("active")) and not window_expired(state)
+    blackbox = blackbox_active()
     v4, v6, fresh = vendor_addresses()
     drift = []
-    if not active and window_sets_nonempty():
+    if not active and not blackbox and window_sets_nonempty():
         drift.append("nft window sets not empty outside a window")
-    window_seconds = seconds_left(state) if active else 0
+    window_seconds = seconds_left(state) if active else (BLACKBOX_WINDOW_SECONDS if blackbox else 0)
     errors = []
     try:
         apply_sets(v4, v6, window_seconds)
     except ln.ToolError as exc:
         errors.append(f"nft: {exc}")
     result = {"action": "sets", "active": active, "vendor4": len(v4), "vendor6": len(v6),
-              "window_seconds": window_seconds, "headscale": fresh}
+              "window_seconds": window_seconds, "headscale": fresh, "blackbox": blackbox}
     if not sets_only:
         rc, policy, detail = policy_apply()
         if policy.get("changed"):

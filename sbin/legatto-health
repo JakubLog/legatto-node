@@ -81,6 +81,7 @@ KUMA_FIELDS = (
     ("in_q", _NUM7),
     ("in_fail", _NUM7),
     ("pub_age", _NUM7),
+    ("lk", r"^(n|l|b)$"),
 )
 FIELD_RE = {key: re.compile(expr) for key, expr in KUMA_FIELDS}
 ERR = "ERR"
@@ -92,7 +93,8 @@ DISK_MAX = 90
 IN_AGE_MAX = 900
 CERT_MIN_DAYS = 14
 # Reason codes stored in health.json (fixed set, never free text).
-REASONS = ("sig", "upd", "chk_age", "containers", "backup", "disk", "intake", "cert", "audit")
+REASONS = ("sig", "upd", "chk_age", "containers", "backup", "disk", "intake", "cert", "audit", "lockdown")
+LOCKDOWN_CODES = {"normal": "n", "lockdown": "l", "blackbox": "b"}
 
 KUMA_HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -383,6 +385,10 @@ def gather(now: datetime) -> dict[str, str | None]:
         age = age_seconds(publish.get("last_ok_at"), now)
         raw["pub_age"] = ERR if age is None else str(age)
 
+    lockdown = status_file("lockdown")
+    if lockdown is not None:
+        raw["lk"] = LOCKDOWN_CODES.get(lockdown.get("mode"), ERR)
+
     raw["_audit_ok"] = "1" if audit is not None and audit.get("chain_ok") is True else "0"
     return raw
 
@@ -431,6 +437,8 @@ def down_reasons(fields: dict[str, str], audit_ok: bool) -> list[str]:
         reasons.append("cert")
     if not audit_ok:
         reasons.append("audit")
+    if fields.get("lk") not in (None, "n"):
+        reasons.append("lockdown")  # lockdown or black box (or an unreadable mode): notify the vendor hub
     return reasons
 
 

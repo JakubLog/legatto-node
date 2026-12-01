@@ -1,0 +1,1127 @@
+#!/usr/bin/python3
+"""legatto-export — full server export for the office (pg_dump + Storage files under age -p).
+
+    legatto-export start --id ID --actor JSON [--json]   root (executor: export.start)
+    legatto-export run --id ID [--json]                  root, only from legatto-export@ID.service
+    legatto-export prune [--json]                        root, legatto-export-prune.timer (every minute)
+
+`start` checks the preconditions, writes <ID>/result.json (state running)
+and starts legatto-export@<ID>.service without waiting. `run` builds one
+uncompressed tar — README.txt, db/globals.sql, db/postgres.dump (pg_dump
+--format=custom of the whole database), storage/<files of the Storage
+volume>, manifest.json (sha256 of every member) — and streams it straight
+into `age -p` under a passphrase of ten diceware words (EFF large list). The
+plaintext never touches the disk: a tar header needs the size of the dump,
+so the dump first goes through age to an ephemeral X25519 recipient whose
+identity lives only in this process, and the tar stream decrypts it on the
+fly. The result <ID>/legatto-eksport-<slug>-<YYYY-MM-DD>.tar.age
+(0640 root:legatto-console) is verified by decrypting it once with the
+passphrase. The passphrase exists only in <ID>/result.json; `prune` deletes
+<ID>/ 600 s after finished_at.
+
+Exit codes: 0 ok, 1 unexpected, 2 arguments (bad id, id in use), 3 lock busy,
+4 precondition (not root, database not running, not enough free space,
+missing slug, wordlist or age, no running export for `run`), 10 export
+failed (result.json state failed), 20 another export is running,
+21 black box mode (status/lockdown.json).
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import termios
+import threading
+import time
+from datetime import datetime, timezone
+
+ROOT = os.environ.get("LEGATTO_ROOT", "")  # test hook; empty on servers
+
+EXPORT_DIR = "/var/lib/legatto/export"                     # contract: legatto_paths.export
+STATUS_DIR = "/var/lib/legatto/status"                     # contract: legatto_paths.status
+OFFICE_ENV = "/etc/legatto/office.env"                     # contract: legatto_paths.office_env
+RUN_DIR = "/run/legatto"                                   # contract: legatto_paths.run
+AUDIT_CLI = "/usr/local/sbin/legatto-audit"                # contract: legatto_cli.audit
+CONSOLE_GROUP = "legatto-console"                          # contract: legatto_groups.console
+STATUS_GROUP = "legatto-status"                            # contract: legatto_groups.status
+DB_CONTAINER = "supabase-db"                               # contract: legatto_container_db
+COMPOSE_PROJECT = "legatto"                                # contract: legatto_compose_project
+EXPORT_UNIT = "legatto-export@.service"                    # contract: legatto_units.export
+WORDLIST = "/opt/legatto/share/recovery-pack/eff_large_wordlist.txt"  # contract: legatto_paths.share
+# contract: legatto_export_ttl_seconds
+TTL_SECONDS = 600
+# EFF large wordlist (2016-07-18), same file and pin as legatto-recovery-pack.
+WORDLIST_SHA256 = "addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e"
+WORDS = 10
+STORAGE_VOLUME = COMPOSE_PROJECT + "_storage-data"  # compose volume storage-data (bundle/compose)
+DB_USER = "supabase_admin"
+DB_NAME = "postgres"
+ID_RE = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")  # ULID (the console request id)
+SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+MIN_FREE_BYTES = 512 * 1024 * 1024
+FULL_DISK_BYTES = 16 * 1024 * 1024  # a failed write with less free space than this counts as no_space
+START_GRACE_SECONDS = 120   # a running result.json without a live `run` is stale after this
+LOCK_WAIT_SECONDS = 30
+RUN_TIMEOUT_SECONDS = 6 * 3600
+CHUNK = 1024 * 1024
+SYSTEM_ACTOR = {"kind": "system", "id": "legatto-export"}
+
+# Polish messages for the console (`message`); keys are the `error` codes of result.json.
+MESSAGES = {
+    "db_dump_failed": "Eksport nieudany: zrzut bazy danych się nie powiódł.",
+    "storage_read_failed": "Eksport nieudany: nie udało się odczytać plików z magazynu.",
+    "encrypt_failed": "Eksport nieudany: szyfrowanie archiwum się nie powiodło.",
+    "verify_failed": "Eksport nieudany: kontrola zaszyfrowanego archiwum wykazała błąd.",
+    "no_space": "Eksport nieudany: zabrakło miejsca na dysku serwera.",
+    "timeout": "Eksport nieudany: przekroczono limit czasu.",
+    "interrupted": "Eksport przerwany (restart serwera lub zatrzymanie usługi). Uruchom go ponownie.",
+    "blackbox": "Eksport przerwany: serwer jest w trybie czarnej skrzynki.",
+    "internal": "Eksport nieudany: nieoczekiwany błąd. Zgłoś to dostawcy.",
+}
+# `start` refusals (`error` in the --json output).
+START_MESSAGES = {
+    "bad_args": "Eksport odrzucony: nieprawidłowe parametry.",
+    "busy": "Serwer jest zajęty. Spróbuj ponownie za chwilę.",
+    "precondition": "Eksport niemożliwy: serwer nie jest gotowy. Zgłoś to dostawcy.",
+    "db_not_running": "Eksport niemożliwy: baza danych nie działa. Zgłoś to dostawcy.",
+    "no_space": "Eksport niemożliwy: na dysku serwera brakuje miejsca na archiwum. Zgłoś to dostawcy.",
+    "running": "Trwa już inny eksport. Poczekaj na jego zakończenie.",
+    "blackbox": "Eksport jest niedostępny w trybie czarnej skrzynki.",
+    "internal": "Eksport nieudany: nieoczekiwany błąd. Zgłoś to dostawcy.",
+}
+CODE_ERRORS = {2: "bad_args", 3: "busy", 4: "precondition", 20: "running", 21: "blackbox"}
+
+
+class Failure(Exception):
+    def __init__(self, code: int, message: str, error: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.error = error or CODE_ERRORS.get(code, "internal")
+
+
+def path(p: str) -> str:
+    return ROOT + p
+
+
+def log(message: str) -> None:
+    print(f"legatto-export: {message}", file=sys.stderr)
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fmt_ts(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_ts(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def read_json(p: str) -> dict | None:
+    try:
+        with open(p, "rb") as fh:
+            data = json.loads(fh.read(1024 * 1024).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def dump_json(doc: dict) -> bytes:
+    return (json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def fsync_dir(directory: str) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def group_id(name: str) -> int | None:
+    """gid for chown; servers require the group, tests (LEGATTO_ROOT) use it when it exists."""
+    import grp
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        if ROOT:
+            return None
+        raise Failure(4, f"group {name} missing") from None
+
+
+def write_atomic(directory: str, name: str, data: bytes, mode: int, group: str) -> None:
+    gid = group_id(group)
+    fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+            if gid is not None:
+                os.fchown(fh.fileno(), 0, gid)
+            os.fsync(fh.fileno())
+        os.rename(tmp, os.path.join(directory, name))
+        fsync_dir(directory)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# --- state ---------------------------------------------------------------------------------
+
+def export_base() -> str:
+    return path(EXPORT_DIR)
+
+
+def export_dir(export_id: str) -> str:
+    return os.path.join(export_base(), export_id)
+
+
+def ensure_base() -> None:
+    base = export_base()
+    os.makedirs(base, mode=0o750, exist_ok=True)
+    os.chmod(base, 0o750)
+    gid = group_id(CONSOLE_GROUP)
+    if gid is not None:
+        os.chown(base, 0, gid)
+
+
+def write_result(export_id: str, doc: dict) -> None:
+    write_atomic(export_dir(export_id), "result.json", dump_json(doc), 0o640, CONSOLE_GROUP)
+
+
+def read_result(export_id: str) -> dict | None:
+    doc = read_json(os.path.join(export_dir(export_id), "result.json"))
+    return doc if doc is not None and doc.get("id") == export_id else None
+
+
+def failed_result(export_id: str, started_at: object, error: str) -> dict:
+    return {"v": 1, "id": export_id, "state": "failed", "started_at": started_at,
+            "finished_at": fmt_ts(utc_now()), "error": error, "message": MESSAGES[error]}
+
+
+def export_ids() -> list[str]:
+    try:
+        names = os.listdir(export_base())
+    except FileNotFoundError:
+        return []
+    return sorted(n for n in names if ID_RE.fullmatch(n) and os.path.isdir(os.path.join(export_base(), n)))
+
+
+def job_actor(export_id: str) -> dict:
+    job = read_json(os.path.join(export_dir(export_id), ".job.json")) or {}
+    actor = job.get("actor")
+    return actor if isinstance(actor, dict) else dict(SYSTEM_ACTOR)
+
+
+def compute_status() -> dict:
+    """status/export.json from the newest export directory (ULIDs sort by time); idle when none is left."""
+    doc = {"v": 1, "component": "export", "ts": fmt_ts(utc_now()), "ok": True, "state": "idle", "id": None,
+           "started_at": None, "finished_at": None, "bytes": None}
+    for export_id in reversed(export_ids()):
+        result = read_result(export_id)
+        if result is None or result.get("state") not in ("running", "ready", "failed"):
+            continue
+        state = result["state"]
+        doc.update(state=state, id=export_id, ok=state != "failed", started_at=result.get("started_at"),
+                   finished_at=result.get("finished_at"), bytes=result.get("bytes") if state == "ready" else None)
+        break
+    return doc
+
+
+def write_status(doc: dict | None = None) -> dict:
+    doc = doc or compute_status()
+    directory = path(STATUS_DIR)
+    os.makedirs(directory, mode=0o750, exist_ok=True)
+    write_atomic(directory, "export.json", dump_json(doc), 0o640, STATUS_GROUP)
+    return doc
+
+
+def open_lock(name: str):
+    os.makedirs(path(RUN_DIR), mode=0o755, exist_ok=True)
+    return open(path(f"{RUN_DIR}/{name}"), "a")
+
+
+def state_lock():
+    """Short lock around result.json transitions (start, prune, begin and end of run)."""
+    fh = open_lock("export.lock")
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                fh.close()
+                raise Failure(3, "export state lock busy") from None
+            time.sleep(0.2)
+
+
+def run_lock_held() -> bool:
+    """True while a `run` holds export-run.lock (for the whole export)."""
+    fh = open_lock("export-run.lock")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        fh.close()
+    return False
+
+
+def remove_work_files(export_id: str) -> None:
+    """Everything in <ID>/ except result.json: partial archive, ephemeral ciphertext, job file."""
+    directory = export_dir(export_id)
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return
+    for name in names:
+        if name == "result.json":
+            continue
+        p = os.path.join(directory, name)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def mark_interrupted(export_id: str, result: dict) -> None:
+    """A running export whose `run` is gone (reboot, killed unit): failed/interrupted."""
+    actor = job_actor(export_id)
+    remove_work_files(export_id)
+    write_result(export_id, failed_result(export_id, result.get("started_at"), "interrupted"))
+    audit(actor, {"id": export_id, "result": "failed", "error": "interrupted"})
+
+
+# --- environment ---------------------------------------------------------------------------
+
+def office_slug() -> str:
+    try:
+        with open(path(OFFICE_ENV), encoding="utf-8") as fh:
+            for line in fh:
+                key, sep, value = line.rstrip("\n").partition("=")
+                if sep and key == "LEGATTO_SLUG" and SLUG_RE.match(value):
+                    return value
+    except OSError:
+        pass
+    raise Failure(4, f"LEGATTO_SLUG missing in {OFFICE_ENV}")
+
+
+def blackbox_active() -> bool:
+    """status/lockdown.json (legatto-lockdown) says mode blackbox; a missing file means no lockdown."""
+    doc = read_json(path(f"{STATUS_DIR}/lockdown.json"))
+    return doc is not None and doc.get("mode") == "blackbox"
+
+
+def load_wordlist() -> list[str]:
+    try:
+        with open(path(WORDLIST), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        raise Failure(4, f"wordlist missing: {WORDLIST}") from None
+    if sha256_bytes(raw) != WORDLIST_SHA256:
+        raise Failure(4, "wordlist hash mismatch")
+    words = [line.split("\t")[1] for line in raw.decode("ascii").splitlines() if "\t" in line]
+    if len(words) != 7776 or len(set(words)) != 7776:
+        raise Failure(4, "wordlist content unexpected")
+    return words
+
+
+def new_passphrase() -> str:
+    words = load_wordlist()
+    return " ".join(secrets.choice(words) for _ in range(WORDS))
+
+
+def require_binaries() -> None:
+    for name in ("age", "age-keygen", "docker", "systemctl"):
+        if shutil.which(name) is None:
+            raise Failure(4, f"{name} is not installed")
+
+
+def docker(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, timeout=timeout, check=False)
+
+
+def db_running() -> bool:
+    proc = docker(["inspect", "-f", "{{.State.Running}}", DB_CONTAINER])
+    return proc.returncode == 0 and proc.stdout.strip() == b"true"
+
+
+def db_size() -> int:
+    proc = docker(["exec", DB_CONTAINER, "psql", "-h", "127.0.0.1", "-U", DB_USER, "-d", DB_NAME, "-X", "-A", "-t",
+                   "-c", f"SELECT pg_database_size('{DB_NAME}')"], timeout=120)
+    value = proc.stdout.decode("ascii", "replace").strip()
+    if proc.returncode != 0 or not value.isdigit():
+        raise Failure(4, f"database size query failed (exit {proc.returncode})", "db_not_running")
+    return int(value)
+
+
+def storage_mountpoint(code: int = 4) -> str:
+    """Host directory of the Storage volume; read directly as root (no helper container)."""
+    proc = docker(["volume", "inspect", "-f", "{{.Mountpoint}}", STORAGE_VOLUME])
+    mount = proc.stdout.decode("utf-8", "replace").strip()
+    if proc.returncode != 0 or not mount.startswith("/") or not os.path.isdir(mount):
+        raise Failure(code, f"docker volume {STORAGE_VOLUME} not found",
+                      "precondition" if code == 4 else "storage_read_failed")
+    return mount
+
+
+def storage_files(mount: str) -> list[tuple[str, str]]:
+    """(absolute path, path relative to the volume) of every regular file, sorted; symlinks skipped."""
+    found = []
+    for directory, dirs, files in os.walk(mount, followlinks=False):
+        dirs.sort()
+        for name in sorted(files):
+            full = os.path.join(directory, name)
+            if os.path.isfile(full) and not os.path.islink(full):
+                found.append((full, os.path.relpath(full, mount)))
+    return found
+
+
+def storage_bytes(mount: str) -> int:
+    total = 0
+    for full, _ in storage_files(mount):
+        try:
+            total += os.lstat(full).st_size
+        except OSError:
+            pass
+    return total
+
+
+def free_bytes() -> int:
+    st = os.statvfs(export_base())
+    return st.f_bavail * st.f_frsize
+
+
+def check_space(mount: str) -> None:
+    """Ephemeral dump ciphertext + final archive (the database size bounds the dump) + Storage files."""
+    need = 2 * db_size() + storage_bytes(mount) + MIN_FREE_BYTES
+    if free_bytes() < need:
+        raise Failure(4, f"less than {need // (1024 * 1024)} MiB free in {EXPORT_DIR}", "no_space")
+
+
+def write_failure(message: str, error: str) -> Failure:
+    """A failed write into age or the archive: no_space when the disk is (nearly) full."""
+    try:
+        full = free_bytes() < FULL_DISK_BYTES
+    except OSError:
+        full = False
+    return Failure(10, "disk full" if full else message, "no_space" if full else error)
+
+
+# --- audit and actor -----------------------------------------------------------------------
+
+def parse_actor(raw: str) -> dict:
+    try:
+        actor = json.loads(raw)
+    except ValueError:
+        raise Failure(2, "--actor is not JSON") from None
+    if not isinstance(actor, dict) or actor.get("kind") not in ("office-admin", "vendor", "system", "bootstrap") \
+            or not isinstance(actor.get("id"), str) or not 1 < len(actor["id"]) <= 64 \
+            or len(json.dumps(actor)) > 1024:
+        raise Failure(2, "--actor must be {\"kind\":…,\"id\":…}")
+    return actor
+
+
+def audit(actor: dict, params: dict) -> int | None:
+    """backup.export through legatto-audit (the single writer); never the passphrase."""
+    cmd = [path(AUDIT_CLI), "append", "--cat", "backup", "--event", "backup.export",
+           "--actor", json.dumps(actor, sort_keys=True, separators=(",", ":")),
+           "--params", json.dumps(params, sort_keys=True, separators=(",", ":"))]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        log("audit backup.export: legatto-audit not runnable")
+        return None
+    if proc.returncode != 0:
+        log(f"audit backup.export: legatto-audit exit {proc.returncode}")
+        return None
+    try:
+        return int(json.loads(proc.stdout.decode("utf-8"))["seq"])
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return None
+
+
+# --- age -----------------------------------------------------------------------------------
+
+class AgePty:
+    """age reading its passphrase from a private pseudo-terminal (as in legatto-recovery-pack).
+
+    `age -p` and `age -d` read passphrases only from a terminal. The child gets
+    a new session with the pty slave as controlling terminal; the passphrase
+    never appears in argv, environment or a file. A thread answers the
+    prompts while the caller streams stdin/stdout.
+    """
+
+    def __init__(self, args: list[str], passphrase: str, prompts: int, stdin, stdout):
+        master, slave = os.openpty()
+
+        def make_tty() -> None:
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        self.err = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(["age", *args], stdin=stdin, stdout=stdout, stderr=self.err,
+                                         start_new_session=True, preexec_fn=make_tty, pass_fds=(slave,),
+                                         env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C",
+                                              "TERM": "dumb"})
+        except FileNotFoundError:
+            os.close(master)
+            os.close(slave)
+            self.err.close()
+            raise Failure(4, "age is not installed") from None
+        os.close(slave)
+        self.master: int | None = master
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._answer, args=(passphrase.encode("utf-8") + b"\n", prompts),
+                                       daemon=True)
+        self.thread.start()
+
+    def _answer(self, line: bytes, prompts: int) -> None:
+        pending = b""
+        sent = 0
+        master = self.master
+        assert master is not None
+        while not self.stop.is_set():
+            try:
+                readable, _, _ = select.select([master], [], [], 0.5)
+                if not readable:
+                    continue
+                chunk = os.read(master, 4096)
+            except (OSError, ValueError):
+                return
+            if not chunk:
+                return
+            pending = (pending + chunk)[-4096:]
+            if b"passphrase" in pending.lower() and sent < prompts:
+                os.write(master, line)
+                sent += 1
+                pending = b""
+
+    def finish(self, timeout: float) -> int:
+        try:
+            rc = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            rc = self.proc.wait()
+        self.close()
+        return rc
+
+    def close(self) -> None:
+        if self.master is None:
+            return
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self.stop.set()
+        self.thread.join(timeout=5)
+        os.close(self.master)
+        self.master = None
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        self.err.close()
+
+
+def ephemeral_identity() -> tuple[bytes, str]:
+    """X25519 identity for the dump's detour through the disk; it never leaves this process."""
+    proc = subprocess.run(["age-keygen"], capture_output=True, timeout=30, check=False)
+    identity = proc.stdout
+    m = re.search(rb"^# public key: (age1[0-9a-z]{58})$", identity, re.M)
+    if proc.returncode != 0 or m is None or b"AGE-SECRET-KEY-" not in identity:
+        raise Failure(10, "age-keygen failed", "encrypt_failed")
+    return identity, m.group(1).decode("ascii")
+
+
+# --- archive -------------------------------------------------------------------------------
+
+class HashingWriter:
+    """File-like sink for tarfile: hashes and counts the plaintext tar stream on its way into age."""
+
+    def __init__(self, sink):
+        self.sink = sink
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data) -> int:
+        self.sink.write(data)
+        self.digest.update(data)
+        self.size += len(data)
+        return len(data)
+
+
+class HashingReader:
+    """Hands at most `size` bytes of `source` to tarfile, hashing them."""
+
+    def __init__(self, source, size: int, deadline: float):
+        self.source = source
+        self.left = size
+        self.digest = hashlib.sha256()
+        self.deadline = deadline
+
+    def read(self, n: int = -1) -> bytes:
+        if time.monotonic() > self.deadline:
+            raise Failure(10, "export took too long", "timeout")
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        data = self.source.read(n) if n else b""
+        self.left -= len(data)
+        self.digest.update(data)
+        return data
+
+
+class BytesReader:
+    def __init__(self, data: bytes):
+        self.view = memoryview(data)
+
+    def read(self, n: int = -1) -> bytes:
+        n = len(self.view) if n is None or n < 0 else n
+        out, self.view = bytes(self.view[:n]), self.view[n:]
+        return out
+
+
+def member(name: str, size: int, mtime: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.size = size
+    info.mtime = mtime
+    info.mode = 0o640
+    info.uname = info.gname = "root"
+    return info
+
+
+def xattr_headers(fd: int) -> dict[str, str]:
+    """user.* extended attributes (Storage keeps content type and cache headers there) as PAX headers."""
+    headers: dict[str, str] = {}
+    try:
+        names = os.listxattr(fd)
+    except OSError:
+        return headers
+    for name in names:
+        if not name.startswith("user."):
+            continue
+        try:
+            headers["SCHILY.xattr." + name] = os.getxattr(fd, name).decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+    return headers
+
+
+def readme(slug: str, export_id: str, created_at: str, file_name: str) -> str:
+    return f"""EKSPORT DANYCH LEGATTO — biuro {slug}, utworzony {created_at} UTC
+Identyfikator eksportu: {export_id}
+
+Archiwum zawiera pełną kopię danych serwera biura: całą bazę danych CRM
+i wszystkie pliki z magazynu plików (Storage). To dane osobowe, także
+szczególnych kategorii (RODO art. 9). Przechowuj je zaszyfrowane, na nośniku
+pod kontrolą biura; nie wysyłaj pocztą i nie wgrywaj do chmury bez szyfrowania.
+
+Otwarcie (dowolny komputer z age: https://age-encryption.org):
+    age -d -o eksport.tar {file_name}
+    (age zapyta o hasło: dziesięć słów pokazanych raz w panelu biura)
+    tar -xf eksport.tar
+
+Zawartość:
+- README.txt          ta instrukcja
+- db/postgres.dump    cała baza danych, pg_dump w formacie custom (-Fc);
+                      spis zawartości: pg_restore -l db/postgres.dump
+- db/globals.sql      role bazy danych (pg_dumpall --globals-only), potrzebne
+                      do odtworzenia uprawnień
+- storage/...         pliki z magazynu Storage w układzie
+                      <tenant>/<bucket>/<ścieżka obiektu>/<wersja>; opis plików
+                      (nazwa, typ, właściciel) jest w bazie, tabela storage.objects;
+                      typ i nagłówki pliku są też w atrybutach rozszerzonych
+                      (tar --xattrs)
+- manifest.json       sumy SHA-256 i rozmiary wszystkich powyższych plików
+
+Sprawdzenie integralności po rozpakowaniu: porównaj sha256sum każdego pliku
+z manifest.json.
+
+Odtworzenie: baza wymaga tej samej wersji obrazu supabase/postgres co serwer
+(z rozszerzeniami i kluczem Vault/pgsodium z pakietu odzyskiwania), dlatego
+odtwarzanie wykonuje dostawca razem z biurem. Pliki w storage/ można
+przeglądać bez odtwarzania bazy.
+
+Archiwum i hasło są dostępne do pobrania w panelu przez 10 minut; potem
+serwer usuwa je bezpowrotnie.
+"""
+
+
+class Exporter:
+    def __init__(self, export_id: str, passphrase: str, slug: str, started_at: str):
+        self.id = export_id
+        self.passphrase = passphrase
+        self.slug = slug
+        self.started_at = started_at
+        self.dir = export_dir(export_id)
+        self.deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
+        self.children: list[subprocess.Popen] = []
+        self.ages: list[AgePty] = []
+
+    def check_deadline(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise Failure(10, "export took too long", "timeout")
+
+    def cleanup(self) -> None:
+        for proc in self.children:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        for age in self.ages:
+            age.close()
+
+    def dump_database(self, recipient: str) -> tuple[str, int, str]:
+        """pg_dump -Fc -> age -r <ephemeral> -> <ID>/.db.age; returns (path, plaintext bytes, sha256)."""
+        target = os.path.join(self.dir, ".db.age")
+        digest = hashlib.sha256()
+        size = 0
+        head = b""
+        with open(target, "xb") as out, tempfile.TemporaryFile() as dump_err, tempfile.TemporaryFile() as age_err:
+            os.fchmod(out.fileno(), 0o600)
+            dump = subprocess.Popen(["docker", "exec", DB_CONTAINER, "pg_dump", "-h", "127.0.0.1", "-U", DB_USER,
+                                     "-d", DB_NAME, "--format=custom", "--compress=6"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=dump_err)
+            self.children.append(dump)
+            enc = subprocess.Popen(["age", "-r", recipient], stdin=subprocess.PIPE, stdout=out, stderr=age_err)
+            self.children.append(enc)
+            assert dump.stdout is not None and enc.stdin is not None
+            try:
+                while True:
+                    chunk = dump.stdout.read(CHUNK)
+                    if not chunk:
+                        break
+                    if len(head) < 5:
+                        head += chunk[:5]
+                    digest.update(chunk)
+                    size += len(chunk)
+                    enc.stdin.write(chunk)
+                    self.check_deadline()
+                enc.stdin.close()
+            except BrokenPipeError:
+                raise write_failure("ephemeral age encryption stopped", "encrypt_failed") from None
+            dump.stdout.close()
+            rc_dump = dump.wait()
+            rc_enc = enc.wait()
+            out.flush()
+            os.fsync(out.fileno())
+        if rc_dump != 0 or size < 5 or head[:5] != b"PGDMP":
+            raise Failure(10, f"pg_dump failed (exit {rc_dump}, {size} bytes)", "db_dump_failed")
+        if rc_enc != 0:
+            raise write_failure(f"ephemeral age encryption failed (exit {rc_enc})", "encrypt_failed")
+        return target, size, digest.hexdigest()
+
+    def dump_globals(self) -> bytes:
+        proc = docker(["exec", DB_CONTAINER, "pg_dumpall", "-h", "127.0.0.1", "-U", DB_USER, "--globals-only"],
+                      timeout=600)
+        if proc.returncode != 0 or not proc.stdout:
+            raise Failure(10, f"pg_dumpall --globals-only failed (exit {proc.returncode})", "db_dump_failed")
+        return proc.stdout
+
+    @staticmethod
+    def add_bytes(tar: tarfile.TarFile, name: str, data: bytes, mtime: int, entries: list) -> None:
+        tar.addfile(member(name, len(data), mtime), BytesReader(data))
+        entries.append({"name": name, "bytes": len(data), "sha256": sha256_bytes(data)})
+
+    def add_database(self, tar: tarfile.TarFile, cipher: str, identity: bytes, size: int, sha: str, mtime: int,
+                     entries: list) -> None:
+        """Decrypt the ephemeral ciphertext straight into the tar member; the identity goes through a pipe."""
+        r, w = os.pipe()
+        try:
+            os.write(w, identity)
+        finally:
+            os.close(w)
+        with tempfile.TemporaryFile() as err:
+            try:
+                dec = subprocess.Popen(["age", "-d", "-i", f"/dev/fd/{r}", cipher], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=err, pass_fds=(r,))
+            finally:
+                os.close(r)
+            self.children.append(dec)
+            assert dec.stdout is not None
+            reader = HashingReader(dec.stdout, size, self.deadline)
+            try:
+                tar.addfile(member("db/postgres.dump", size, mtime), reader)
+            except OSError as exc:
+                if exc.errno is not None:  # writing into age failed; reading short has no errno
+                    raise
+                raise Failure(10, "the ephemeral dump decrypted short", "encrypt_failed") from None
+            extra = dec.stdout.read(1)
+            dec.stdout.close()
+            rc = dec.wait()
+        if rc != 0 or extra or reader.digest.hexdigest() != sha:
+            raise Failure(10, f"the ephemeral dump does not round-trip (age exit {rc})", "encrypt_failed")
+        entries.append({"name": "db/postgres.dump", "bytes": size, "sha256": sha})
+
+    def add_storage(self, tar: tarfile.TarFile, mount: str, entries: list) -> tuple[int, int]:
+        count = total = 0
+        for full, rel in storage_files(mount):
+            self.check_deadline()
+            try:
+                fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue  # deleted since the walk
+            except OSError:
+                raise Failure(10, "a Storage file is not readable", "storage_read_failed") from None
+            with os.fdopen(fd, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                info = member("storage/" + rel, st.st_size, int(st.st_mtime))
+                info.pax_headers = xattr_headers(fh.fileno())
+                reader = HashingReader(fh, st.st_size, self.deadline)
+                try:
+                    tar.addfile(info, reader)
+                except OSError as exc:
+                    if exc.errno is not None:
+                        raise
+                    raise Failure(10, "a Storage file shrank while being read", "storage_read_failed") from None
+            entries.append({"name": info.name, "bytes": st.st_size, "sha256": reader.digest.hexdigest()})
+            count += 1
+            total += st.st_size
+        return count, total
+
+    def build(self, mount: str, file_name: str) -> tuple[str, int, str, int]:
+        """Returns (archive path, ciphertext bytes, ciphertext sha256, Storage file count)."""
+        mtime = int(utc_now().timestamp())
+        identity, recipient = ephemeral_identity()
+        cipher, db_bytes, db_sha = self.dump_database(recipient)
+        globals_sql = self.dump_globals()
+        partial = os.path.join(self.dir, ".archive.partial")
+        entries: list[dict] = []
+        with open(partial, "xb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            age = AgePty(["-p"], self.passphrase, 2, subprocess.PIPE, out)
+            self.ages.append(age)
+            assert age.proc.stdin is not None
+            sink = HashingWriter(age.proc.stdin)
+            try:
+                with tarfile.open(fileobj=sink, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                    text = readme(self.slug, self.id, self.started_at, file_name)
+                    self.add_bytes(tar, "README.txt", text.encode("utf-8"), mtime, entries)
+                    self.add_bytes(tar, "db/globals.sql", globals_sql, mtime, entries)
+                    self.add_database(tar, cipher, identity, db_bytes, db_sha, mtime, entries)
+                    files, storage_total = self.add_storage(tar, mount, entries)
+                    manifest = {"v": 1, "id": self.id, "slug": self.slug, "created_at": self.started_at,
+                                "db": {"name": DB_NAME, "format": "custom", "file": "db/postgres.dump"},
+                                "storage": {"volume": STORAGE_VOLUME, "files": files, "bytes": storage_total},
+                                "files": entries}
+                    data = (json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode()
+                    tar.addfile(member("manifest.json", len(data), mtime), BytesReader(data))
+                age.proc.stdin.close()
+            except BrokenPipeError:
+                raise write_failure("age encryption stopped", "encrypt_failed") from None
+            rc = age.finish(timeout=300)
+            out.flush()
+            os.fsync(out.fileno())
+        os.unlink(cipher)
+        if rc != 0:
+            raise write_failure(f"age encryption failed (exit {rc})", "encrypt_failed")
+        size, sha = self.verify(partial, sink.size, sink.digest.hexdigest())
+        os.chmod(partial, 0o640)
+        gid = group_id(CONSOLE_GROUP)
+        if gid is not None:
+            os.chown(partial, 0, gid)
+        final = os.path.join(self.dir, file_name)
+        os.rename(partial, final)
+        fsync_dir(self.dir)
+        return final, size, sha, files
+
+    def verify(self, archive: str, plain_size: int, plain_sha: str) -> tuple[int, str]:
+        """Decrypt the archive once with the passphrase: it must give back exactly the tar stream written."""
+        cipher_digest = hashlib.sha256()
+        cipher_size = 0
+        with open(archive, "rb") as fh:
+            while chunk := fh.read(CHUNK):
+                cipher_digest.update(chunk)
+                cipher_size += len(chunk)
+        age = AgePty(["-d", archive], self.passphrase, 1, subprocess.DEVNULL, subprocess.PIPE)
+        self.ages.append(age)
+        assert age.proc.stdout is not None
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := age.proc.stdout.read(CHUNK):
+            digest.update(chunk)
+            size += len(chunk)
+            self.check_deadline()
+        rc = age.finish(timeout=60)
+        if rc != 0 or size != plain_size or digest.hexdigest() != plain_sha:
+            raise Failure(10, f"the archive does not decrypt back to the written stream (age exit {rc})",
+                          "verify_failed")
+        return cipher_size, cipher_digest.hexdigest()
+
+
+# --- commands ------------------------------------------------------------------------------
+
+def emit(args: argparse.Namespace, doc: dict) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
+def require_root() -> None:
+    if not ROOT and os.geteuid() != 0:
+        raise Failure(4, "must run as root")
+
+
+def valid_id(raw: str) -> str:
+    if not ID_RE.fullmatch(raw or ""):
+        raise Failure(2, "--id must be a ULID")
+    return raw
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    export_id = valid_id(args.id)
+    actor = parse_actor(args.actor)
+    require_root()
+    require_binaries()
+    slug = office_slug()
+    load_wordlist()
+    ensure_base()
+    guard = state_lock()
+    try:
+        if blackbox_active():
+            raise Failure(21, "black box mode: export refused")
+        if run_lock_held():
+            raise Failure(20, "an export is running")
+        for other in export_ids():
+            result = read_result(other)
+            if result is None or result.get("state") != "running":
+                continue
+            started = parse_ts(result.get("started_at"))
+            if started is not None and (utc_now() - started).total_seconds() < START_GRACE_SECONDS:
+                raise Failure(20, f"export {other} is starting")
+            mark_interrupted(other, result)
+        if os.path.lexists(export_dir(export_id)):
+            raise Failure(2, f"export id {export_id} already used")
+        if not db_running():
+            raise Failure(4, f"database container {DB_CONTAINER} is not running", "db_not_running")
+        check_space(storage_mountpoint())
+        directory = export_dir(export_id)
+        os.mkdir(directory, 0o750)
+        os.chmod(directory, 0o750)  # independent of the caller's UMask
+        gid = group_id(CONSOLE_GROUP)
+        if gid is not None:
+            os.chown(directory, 0, gid)
+        started_at = fmt_ts(utc_now())
+        write_atomic(directory, ".job.json", dump_json({"v": 1, "actor": actor, "slug": slug}), 0o600, "root")
+        write_result(export_id, {"v": 1, "id": export_id, "state": "running", "started_at": started_at})
+        write_status()
+        seq = audit(actor, {"id": export_id, "result": "start"})
+        unit = EXPORT_UNIT.replace("@.", f"@{export_id}.")
+        proc = subprocess.run(["systemctl", "start", "--no-block", unit], capture_output=True, timeout=60,
+                              check=False)
+        if proc.returncode != 0:
+            remove_work_files(export_id)
+            write_result(export_id, failed_result(export_id, started_at, "internal"))
+            write_status()
+            audit(actor, {"id": export_id, "result": "failed", "error": "internal"})
+            raise Failure(1, f"systemctl start {unit} failed (exit {proc.returncode})")
+    finally:
+        guard.close()
+    emit(args, {"id": export_id, "state": "running",
+                "message": "Eksport rozpoczęty. Przygotowanie zaszyfrowanego archiwum może potrwać kilka minut."})
+    if not args.json:
+        log(f"started {unit}")
+    return 0 if seq is not None else 1
+
+
+def _terminate(signum, frame):  # noqa: ARG001
+    raise Failure(10, f"stopped by signal {signum}", "interrupted")
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    export_id = valid_id(args.id)
+    require_root()
+    run_guard = open_lock("export-run.lock")
+    try:
+        fcntl.flock(run_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        run_guard.close()
+        raise Failure(3, "another legatto-export run is active") from None
+    try:
+        guard = state_lock()
+        try:
+            result = read_result(export_id)
+            if result is None or result.get("state") != "running":
+                raise Failure(4, f"no running export {export_id}")
+        finally:
+            guard.close()
+        return run_export(args, export_id, result, job_actor(export_id))
+    finally:
+        run_guard.close()
+
+
+def run_export(args: argparse.Namespace, export_id: str, result: dict, actor: dict) -> int:
+    started_at = result.get("started_at") or fmt_ts(utc_now())
+    started = time.monotonic()
+    exporter = None
+    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGHUP, _terminate)
+    try:
+        if blackbox_active():
+            raise Failure(10, "black box mode", "blackbox")
+        slug = office_slug()
+        passphrase = new_passphrase()
+        if not db_running():
+            raise Failure(10, f"database container {DB_CONTAINER} is not running", "db_dump_failed")
+        mount = storage_mountpoint(code=10)
+        date = (parse_ts(started_at) or utc_now()).strftime("%Y-%m-%d")
+        file_name = f"legatto-eksport-{slug}-{date}.tar.age"
+        exporter = Exporter(export_id, passphrase, slug, started_at)
+        archive, size, sha, files = exporter.build(mount, file_name)
+    except BaseException as exc:  # every failure leaves a failed result.json and no partial file
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        if exporter is not None:
+            exporter.cleanup()
+        if isinstance(exc, Failure) and exc.error in MESSAGES:
+            error, detail = exc.error, str(exc)
+        elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            error, detail = "no_space", "no space left on device"
+        elif isinstance(exc, KeyboardInterrupt):
+            error, detail = "interrupted", "interrupted"
+        else:
+            error, detail = "internal", f"unexpected error: {type(exc).__name__}"
+        log(f"export {export_id} failed: {detail}")
+        guard = state_lock()
+        try:
+            remove_work_files(export_id)
+            write_result(export_id, failed_result(export_id, started_at, error))
+            write_status()
+        finally:
+            guard.close()
+        audit(actor, {"id": export_id, "result": "failed", "error": error})
+        emit(args, {"id": export_id, "state": "failed", "error": error, "message": MESSAGES[error]})
+        return 10
+    finished_at = fmt_ts(utc_now())
+    guard = state_lock()
+    try:
+        write_result(export_id, {"v": 1, "id": export_id, "state": "ready", "started_at": started_at,
+                                 "finished_at": finished_at, "file": os.path.basename(archive), "bytes": size,
+                                 "sha256": sha, "password": passphrase})
+        try:
+            os.unlink(os.path.join(export_dir(export_id), ".job.json"))
+        except FileNotFoundError:
+            pass
+        write_status()
+    finally:
+        guard.close()
+    seq = audit(actor, {"id": export_id, "result": "ready", "file": os.path.basename(archive), "bytes": size,
+                        "sha256": sha, "storage_files": files, "duration_s": int(time.monotonic() - started)})
+    emit(args, {"id": export_id, "state": "ready", "file": os.path.basename(archive), "bytes": size, "sha256": sha,
+                "finished_at": finished_at, "message": "Eksport gotowy do pobrania przez 10 minut."})
+    if not args.json:
+        log(f"ready: {os.path.basename(archive)} ({size} bytes)")
+    return 0 if seq is not None else 1
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    require_root()
+    removed: list[str] = []
+    interrupted: list[str] = []
+    if not os.path.isdir(export_base()):
+        emit(args, {"removed": removed, "interrupted": interrupted, "state": "idle"})
+        return 0
+    guard = state_lock()
+    try:
+        now = utc_now()
+        running = run_lock_held()
+        for export_id in export_ids():
+            directory = export_dir(export_id)
+            result = read_result(export_id)
+            state = result.get("state") if result else None
+            if result is not None and state == "running":
+                started = parse_ts(result.get("started_at"))
+                if not running and (started is None or (now - started).total_seconds() >= START_GRACE_SECONDS):
+                    mark_interrupted(export_id, result)
+                    interrupted.append(export_id)
+                continue
+            finished = parse_ts(result.get("finished_at")) if result and state in ("ready", "failed") else None
+            if finished is None:  # broken or foreign content: aged by the directory mtime
+                finished = datetime.fromtimestamp(int(os.lstat(directory).st_mtime), timezone.utc)
+            if (now - finished).total_seconds() >= TTL_SECONDS:
+                shutil.rmtree(directory)
+                removed.append(export_id)
+        if removed:
+            fsync_dir(export_base())
+        doc = compute_status()
+        current = read_json(path(f"{STATUS_DIR}/export.json"))
+        if current is None or {k: v for k, v in current.items() if k != "ts"} != \
+                {k: v for k, v in doc.items() if k != "ts"}:
+            write_status(doc)
+    finally:
+        guard.close()
+    emit(args, {"removed": removed, "interrupted": interrupted, "state": doc["state"]})
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="legatto-export", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_start = sub.add_parser("start", help="check preconditions and start legatto-export@ID.service (root)")
+    p_start.add_argument("--id", required=True)
+    p_start.add_argument("--actor", required=True)
+    p_start.add_argument("--json", action="store_true")
+    p_run = sub.add_parser("run", help="build the encrypted archive (legatto-export@ID.service only)")
+    p_run.add_argument("--id", required=True)
+    p_run.add_argument("--json", action="store_true")
+    p_prune = sub.add_parser("prune", help="delete exports 600 s after they finished (timer)")
+    p_prune.add_argument("--json", action="store_true")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return 2 if exc.code else 0
+    try:
+        if args.command == "start":
+            return cmd_start(args)
+        if args.command == "run":
+            return cmd_run(args)
+        return cmd_prune(args)
+    except Failure as exc:
+        log(str(exc))
+        if args.command == "start":
+            emit(args, {"id": args.id, "error": exc.error,
+                        "message": START_MESSAGES.get(exc.error, START_MESSAGES["internal"])})
+        return exc.code
+    except Exception as exc:  # noqa: BLE001
+        log(f"unexpected error: {type(exc).__name__}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -7,6 +7,7 @@ installed by Ansible from /opt/legatto/sbin; this is that tool.
 
 Subcommands:
   up [--compose-dir D]            seed the Vault key, `docker compose up -d --remove-orphans --wait`
+                                  (refused with 4 while legatto-lockdown is in black box mode)
   refresh                         `up` if legatto-stack.service is active and no update runs
                                   (after env files were re-rendered, e.g. feature flags changed)
   down                            `docker compose down` (volumes stay)
@@ -66,6 +67,8 @@ SERVICES = ("db", "auth", "rest", "realtime", "storage", "functions", "api-gw", 
 PROFILE_TOOLS = "tools"
 # contract: legatto_units.stack
 STACK_UNIT = "legatto-stack.service"
+# contract: legatto_paths.lockdown
+LOCKDOWN_DIR = "/var/lib/legatto/lockdown"
 UPDATE_LOCK = RUN_DIR + "/update.lock"
 STACK_LOCK = RUN_DIR + "/stack.lock"
 TMP_PARENT = RUN_DIR + "/stack-tmp"
@@ -219,7 +222,21 @@ def seed_pgsodium(compose):
         raise Fail(1, "seeding the pgsodium root key failed: " + (proc.stderr or "").strip()[-300:])
 
 
+def blackbox_active():
+    """legatto-lockdown state.json says black box: the data is sealed (or being sealed)."""
+    try:
+        with open(os.path.join(LOCKDOWN_DIR, "state.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True  # unreadable: do not start a stack that might recreate sealed volumes
+    return not isinstance(state, dict) or state.get("mode") == "blackbox"
+
+
 def stack_up(compose_dir):
+    if blackbox_active():
+        raise Fail(4, "black box active (legatto-lockdown): the stack stays down until unseal")
     if not os.path.isfile(PII_KEY):
         raise Fail(4, PII_KEY + " missing (legatto-secrets render)")
     compose = Compose(compose_dir)

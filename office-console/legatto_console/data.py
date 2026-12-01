@@ -108,3 +108,13 @@ def result(rid: str) -> dict | None:
     if not isinstance(doc, dict) or doc.get("id") != rid:
         return None
     return doc
+
+
+def export_result(eid: str) -> dict | None:
+    """result.json of one legatto-export run (holds the passphrase until the export is pruned)."""
+    if not crypto.is_ulid(eid):
+        return None
+    doc = store.read_json(os.path.join(contract.path(contract.EXPORT_DIR), eid, "result.json"))
+    if not isinstance(doc, dict) or doc.get("id") != eid:
+        return None
+    return doc

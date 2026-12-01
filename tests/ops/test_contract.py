@@ -19,6 +19,8 @@ TOOLS = {
     "legatto-pgdump": SBIN / "legatto-pgdump",
     "legatto-restore-test": SBIN / "legatto-restore-test",
     "legatto-recovery-pack": SBIN / "legatto-recovery-pack",
+    "legatto-export": SBIN / "legatto-export",
+    "legatto-lockdown": SBIN / "legatto-lockdown",
 }
 INLINE = re.compile(r'^([A-Z_]+) = "([^"]*)"\s+# contract: ([a-z_]+(?:\.[a-z_0-9]+)?)\s*$')
 ANY_REF = re.compile(r"# contract: ([a-z_]+(?:\.[a-z_0-9]+)?)")
@@ -79,7 +81,7 @@ class ContractConsistency(unittest.TestCase):
         self.assertEqual(pgdump.CHECKSUM_SQL, restore.CHECKSUM_SQL)
 
     def test_audit_events_are_contract_events(self) -> None:
-        events = {"backup.pgdump", "backup.restore_test", "backup.recovery_pack"}
+        events = {"backup.pgdump", "backup.restore_test", "backup.recovery_pack", "backup.export"}
         self.assertIn("backup", self.contract["legatto_audit"]["categories"])
         found = set()
         for path in TOOLS.values():
@@ -90,10 +92,35 @@ class ContractConsistency(unittest.TestCase):
         pack = load_tool(TOOLS["legatto-recovery-pack"])
         data = (SBIN / "eff_large_wordlist.txt").read_bytes()
         self.assertEqual(hashlib.sha256(data).hexdigest(), pack.WORDLIST_SHA256)
+        self.assertEqual(load_tool(TOOLS["legatto-export"]).WORDLIST_SHA256, pack.WORDLIST_SHA256)
+
+    def test_export_constants(self) -> None:
+        export = load_tool(TOOLS["legatto-export"])
+        self.assertEqual(export.TTL_SECONDS, self.contract["legatto_export_ttl_seconds"])
+        self.assertEqual(export.STORAGE_VOLUME, self.contract["legatto_compose_project"] + "_storage-data")
+        self.assertIn("export", self.contract["legatto_status_files"])
+        self.assertIn("export.start", self.contract["legatto_requests"]["types"])
+        self.assertEqual(self.contract["legatto_units"]["export_prune"], "legatto-export-prune.timer")
+
+    def test_lockdown_contract(self) -> None:
+        lockdown = load_tool(TOOLS["legatto-lockdown"])
+        events = {f"lockdown.{e}" for e in ("enable", "disable", "blackbox", "sealed", "seal_failed", "unseal")}
+        text = TOOLS["legatto-lockdown"].read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'"(lockdown\.[a-z_]+)"', text)) - {"lockdown.json"}, events)
+        self.assertIn("lockdown", self.contract["legatto_audit"]["categories"])
+        self.assertIn("lockdown", self.contract["legatto_status_files"])
+        settings = self.contract["legatto_lockdown"]
+        self.assertEqual(list(lockdown.MODES), settings["modes"])
+        self.assertEqual((lockdown.REASON_MIN, lockdown.REASON_MAX),
+                         (settings["reason_min_chars"], settings["reason_max_chars"]))
+        project = self.contract["legatto_compose_project"]
+        self.assertEqual(lockdown.VOLUMES, tuple(f"{project}_{v}" for v in ("db-data", "storage-data", "db-config")))
+        for kind in ("lockdown.enable", "lockdown.disable", "lockdown.blackbox"):
+            self.assertIn(kind, self.contract["legatto_requests"]["types"])
 
     def test_cli_names(self) -> None:
         cli = self.contract["legatto_cli"]
-        for key in ("health", "pgdump", "restore_test", "recovery_pack"):
+        for key in ("health", "pgdump", "restore_test", "recovery_pack", "export", "lockdown"):
             with self.subTest(cli=key):
                 self.assertTrue((SBIN / cli[key]).is_file())
 

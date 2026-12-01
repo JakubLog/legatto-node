@@ -35,6 +35,7 @@ legatto_office_required_vars:
     - legatto_vendor_engineers       # [{login: v-<name>, ssh_public_keys: [sk-ssh-ed25519 ...]}]
     - legatto_bootstrap_ssh_allow    # [<control machine IPv4>/32] (bootstrap only)
     - legatto_features               # initial feature flags, see legatto_feature_names
+    - legatto_blackbox_recipients    # [age1... X25519] black box (RUNBOOK §0.7); [] only with env test
   host_vars:
     - legatto_public_ipv4
     - legatto_wan_if
@@ -256,6 +257,8 @@ legatto_paths:
   audit_state: /var/lib/legatto/audit        # 0700 root; journald cursors of legatto-audit-ssh / admin.http
   fw_run: /run/legatto/fw                    # rollback.nft for legatto-fw-apply/rollback
   breakglass: /var/lib/legatto/breakglass    # state.json, summaries/
+  lockdown: /var/lib/legatto/lockdown        # 0700 root: state.json (authoritative), blackbox-<UTC>.tar.age
+  lockdown_recipients: /etc/legatto/lockdown/recipients.txt  # 0644 root (Ansible): age1… black box recipients
   tailnet: /var/lib/legatto/tailnet          # staff.json (from console)
   features: /var/lib/legatto/office/features.json  # admin-controlled feature flags
   incident_contacts: /var/lib/legatto/office/contacts.json  # UODO/IOD contacts (U10), 0640 root:legatto-console
@@ -270,6 +273,7 @@ legatto_paths:
   worker_state: /var/lib/legatto/worker
   pgdump: /var/backups/legatto/pg            # local pg_dump before the Hetzner backup window (U4)
   recovery: /var/lib/legatto/recovery       # recovery pack .tar.age + printable card, 0750 root:legatto-console
+  export: /var/lib/legatto/export           # full export <ID>/{*.tar.age,result.json}, 0750 root:legatto-console
   ops_conf: /etc/legatto/ops.json            # Ansible, 0644, no secrets (kuma_host, backup window, db_image, ...)
   log: /var/log/legatto
   audit_log: /var/log/legatto/audit.log      # JSONL hash chain, chattr +a
@@ -348,6 +352,9 @@ legatto_units:
   health: legatto-health.timer
   pgdump: legatto-pgdump.timer
   restore_test: legatto-restore-test.timer
+  lockdown_seal: legatto-lockdown-seal.service              # oneshot, root: legatto-lockdown seal
+  export: legatto-export@.service                           # instance = export id: legatto-export run --id %i
+  export_prune: legatto-export-prune.timer                  # every minute: legatto-export prune (600 s TTL)
   # publicsite
   intake_fetch: legatto-intake-fetch.timer
   intake_fetch_service: legatto-intake-fetch.service
@@ -371,6 +378,7 @@ legatto_cli:
   pgdump: legatto-pgdump
   restore_test: legatto-restore-test
   recovery_pack: legatto-recovery-pack
+  export: legatto-export                     # ops: full export (pg_dump + Storage) under age -p
   intake: legatto-intake
   site_publish: legatto-site-publish
   worker_deploy: legatto-worker-deploy
@@ -379,6 +387,7 @@ legatto_cli:
   stack: legatto-stack                       # platform (role app): up|down|status --json|check|migrate|cron NAME|probe
   acme: legatto-acme                         # platform (role proxy): renew|install|status; from legatto-acme.service
   cf_bootstrap: legatto-cf-bootstrap         # publicsite: one-time CF token on stdin -> resources + credstore tokens
+  lockdown: legatto-lockdown                 # ops: lockdown / black box (status|enable|disable|blackbox|seal|unseal)
 
 # --- Audit log (JSONL hash chain) ----------------------------------------------------
 legatto_audit:
@@ -389,7 +398,8 @@ legatto_audit:
   writer: legatto-audit append              # the single writer (flock); nobody else opens the file
   genesis_prev: "0000000000000000000000000000000000000000000000000000000000000000"
   fields: [seq, ts, host, cat, event, actor, node, params, prev, hash]
-  categories: [ansible, breakglass, ssh, sudo, admin, fw, update, console, egress, backup, intake, publish, device]
+  categories: [ansible, breakglass, ssh, sudo, admin, fw, update, console, egress, backup, intake, publish, device,
+               lockdown]
 
 # --- Spool: office-console -> root executor ------------------------------------------
 legatto_requests:
@@ -415,6 +425,12 @@ legatto_requests:
     - console.login
     - contacts.set
     - console.setup                          # first panel account (P7): auth.method "setup-code", not TOTP
+    - console.onboarding                     # first-run guide finished (console state onboarding.json)
+    - recovery.confirm                       # office confirms the recovery pack is stored; no new pack after it
+    - lockdown.enable                        # temporary lockdown: legatto-lockdown enable
+    - lockdown.disable                       # lift the temporary lockdown: legatto-lockdown disable
+    - lockdown.blackbox                      # black box (irreversible from the office side): legatto-lockdown blackbox
+    - export.start                           # full server export: legatto-export start --id <request id>
   setup_code_ttl_hours: 24
   console_emergency_login: awaryjny          # reserved; managed only by legatto-recovery-pack (R10)
 
@@ -476,8 +492,9 @@ legatto_appliers: [sql-migrations, deb, binary, env-template, egress, systemd-un
 # --- Monitoring (Kuma-compatible push to the vendor monitoring hub, no PII) ------
 legatto_kuma_interval: 5min
 legatto_kuma_fields: [v, ch, sig, chk_age, upd, disk, ram, bk, bk_age, rt, err, ct, ctbad, bg, aseq, ahead,
-                      cert, egress, eg_deny, in_age, in_q, in_fail, pub_age]
-legatto_status_files: [update, breakglass, backup, restore-test, intake, publish, worker, egress, audit, tls, health]
+                      cert, egress, eg_deny, in_age, in_q, in_fail, pub_age, lk]
+legatto_status_files: [update, breakglass, backup, restore-test, intake, publish, worker, egress, audit, tls, health,
+                       lockdown, export]
 
 # --- Break-glass ----------------------------------------------------------------------
 legatto_breakglass:
@@ -491,6 +508,15 @@ legatto_breakglass:
   fw_confirm_timeout_seconds: 120
   nft_sets: {vendor4: vendor4, vendor6: vendor6, window4: bg4, window6: bg6}
 
+# --- Lockdown and black box (legatto-lockdown) -------------------------------------------
+legatto_lockdown:
+  modes: [normal, lockdown, blackbox]
+  reason_min_chars: 10
+  reason_max_chars: 500
+  # Black box: vendor addresses stay in the window sets (ssh only via the blackbox policy);
+  # legatto-breakglass reconcile refreshes this kernel timeout every minute.
+  blackbox_ssh_window_seconds: 900
+
 # --- Time and OS ------------------------------------------------------------------------
 legatto_timezone: Europe/Warsaw
 legatto_ntp_servers: [1.ntp.ubuntu.com, 2.ntp.ubuntu.com, 3.ntp.ubuntu.com, 4.ntp.ubuntu.com,
@@ -498,6 +524,7 @@ legatto_ntp_servers: [1.ntp.ubuntu.com, 2.ntp.ubuntu.com, 3.ntp.ubuntu.com, 4.nt
 legatto_dot_resolvers: [9.9.9.9, 149.112.112.112]
 legatto_reboot_time: "04:30"
 legatto_pgdump_lead_minutes: 60               # pg_dump finishes before the Hetzner backup window opens
+legatto_export_ttl_seconds: 600              # legatto-export prune: <ID>/ is deleted 10 min after finished_at
 
 # --- Ansible roles: bootstrap order and owning lane -----------------------------------
 legatto_lanes: [net, platform, updater, console, publicsite, ops, egress, ci]
@@ -520,6 +547,8 @@ legatto_roles:
   - {name: site_publisher, lane: publicsite}
   - {name: worker_deployer, lane: publicsite}
   - {name: recovery_pack, lane: ops}
+  - {name: lockdown, lane: ops}
+  - {name: export, lane: ops}
 
 # --- Ansible run gate (vendor tooling: plan -> accept -> apply, one office at a time) ------
 legatto_play_serial: 1

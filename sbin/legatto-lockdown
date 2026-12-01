@@ -1,0 +1,1110 @@
+#!/usr/bin/python3
+"""legatto-lockdown — temporary lockdown and black box of the office server (CONTRACT §4.6).
+
+    legatto-lockdown status [--json]
+    legatto-lockdown enable --reason T --actor J [--json]
+    legatto-lockdown disable [--reason T] --actor J [--json]
+    legatto-lockdown blackbox --office SLUG --reason T --actor J [--json]
+    legatto-lockdown seal                                  (legatto-lockdown-seal.service only)
+    legatto-lockdown unseal (--identity-file F | --identity-stdin) --actor J [--json]
+
+Temporary lockdown (any console admin): the Headscale policy variant `lockdown`
+closes the CRM for everyone (staff and office devices); office devices keep the
+admin console so the lockdown can be lifted. An open break-glass window is
+closed (the admin may consciously open a new one: variant lockdown-breakglass).
+All CRM sessions are revoked (GoTrue sessions and refresh tokens deleted through
+`docker exec -i supabase-db psql`). Services keep running, nothing is encrypted.
+
+Black box (console admin + the office slug typed as confirmation): variant
+`blackbox` (staff and office devices have nothing, group:vendor keeps ssh only;
+the vendor addresses stay in the nft window sets, refreshed by
+legatto-breakglass reconcile), the stack and the data timers stop, then
+legatto-lockdown-seal.service runs `seal`: the docker volumes db-data,
+storage-data and db-config, the local pg_dumps and the keys that decrypt data
+are streamed as one tar into `age -R <recipients>` (no plaintext copy on disk).
+Only after the ciphertext is complete and fsynced are the plaintext copies
+destroyed. The vendor reverses it with `unseal` (SSH + sudo, FIDO2 key).
+
+State: /var/lib/legatto/lockdown/state.json (authoritative; also read by
+legatto-policy, legatto-breakglass and legatto-stack). Status file:
+/var/lib/legatto/status/lockdown.json. Lock: /run/legatto/lockdown.lock.
+
+Exit codes: 0 ok, 1 unexpected, 2 arguments (also: office slug mismatch),
+3 lock busy, 4 precondition, 20 wrong mode (already in it / not in it),
+21 black box active (disable), 22 black box unavailable (no valid recipients),
+30 seal failed (nothing destroyed), 31 seal destruction incomplete (ciphertext
+complete; rerun the seal unit), 40 decryption failed (identity), 41 box content
+invalid or damaged, 42 restore failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import grp
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+
+ROOT = os.environ.get("LEGATTO_ROOT", "")  # test hook; empty on servers
+if not ROOT:
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+LOCKDOWN_DIR = "/var/lib/legatto/lockdown"                 # contract: legatto_paths.lockdown
+RECIPIENTS = "/etc/legatto/lockdown/recipients.txt"        # contract: legatto_paths.lockdown_recipients
+STATUS_DIR = "/var/lib/legatto/status"                     # contract: legatto_paths.status
+RUN_DIR = "/run/legatto"                                   # contract: legatto_paths.run
+OFFICE_ENV = "/etc/legatto/office.env"                     # contract: legatto_paths.office_env
+PGDUMP_DIR = "/var/backups/legatto/pg"                     # contract: legatto_paths.pgdump
+PII_KEY_SRC = "/etc/legatto/secrets/pii_field_key"         # contract: legatto_paths.pii_key_src
+PII_KEY = "/run/legatto/keys/pii_field_key"                # contract: legatto_paths.pii_key
+PGSODIUM_KEY = "/etc/legatto/secrets/pgsodium_root.key"    # contract: legatto_paths.pgsodium_key_src
+CREDSTORE = "/etc/credstore.encrypted"                     # contract: legatto_paths.credstore
+FORM_KEY_CREDENTIAL = "legatto-form-x25519"                # contract: legatto_credentials.form_x25519
+STATUS_GROUP = "legatto-status"                            # contract: legatto_groups.status
+COMPOSE_PROJECT = "legatto"                                # contract: legatto_compose_project
+DB_CONTAINER = "supabase-db"                               # contract: legatto_container_db
+AUDIT_CLI = "/usr/local/sbin/legatto-audit"                # contract: legatto_cli.audit
+POLICY_CLI = "/usr/local/sbin/legatto-policy"              # contract: legatto_cli.policy
+BREAKGLASS_CLI = "/usr/local/sbin/legatto-breakglass"      # contract: legatto_cli.breakglass
+STACK_CLI = "/usr/local/sbin/legatto-stack"                # contract: legatto_cli.stack
+SEAL_UNIT = "legatto-lockdown-seal.service"                # contract: legatto_units.lockdown_seal
+STACK_UNIT = "legatto-stack.service"                       # contract: legatto_units.stack
+SECRETS_RENDER_UNIT = "legatto-secrets-render.service"     # contract: legatto_units.secrets_render
+PGDUMP_TIMER = "legatto-pgdump.timer"                      # contract: legatto_units.pgdump
+RESTORE_TEST_TIMER = "legatto-restore-test.timer"          # contract: legatto_units.restore_test
+INTAKE_TIMER = "legatto-intake-fetch.timer"                # contract: legatto_units.intake_fetch
+PUBLISH_TIMER = "legatto-site-publisher.timer"             # contract: legatto_units.site_publisher
+UPDATE_TIMER = "legatto-update.timer"                      # contract: legatto_units.update
+INTAKE_FETCH_SERVICE = "legatto-intake-fetch.service"      # contract: legatto_units.intake_fetch_service
+INTAKE_PROCESS_SERVICE = "legatto-intake-process.service"  # contract: legatto_units.intake_process
+PUBLISH_SERVICE = "legatto-site-publisher.service"         # contract: legatto_units.site_publisher_service
+WORKER_DEPLOY_SERVICE = "legatto-worker-deploy.service"    # contract: legatto_units.worker_deploy
+CRON_TIMER_PREFIX = "legatto-cron-"                        # contract: legatto_units.cron_timer_prefix
+EXPORT_UNIT = "legatto-export@.service"                    # contract: legatto_units.export
+REASON_MIN = 10  # contract: legatto_lockdown.reason_min_chars
+REASON_MAX = 500  # contract: legatto_lockdown.reason_max_chars
+
+MODES = ("normal", "lockdown", "blackbox")  # contract: legatto_lockdown.modes
+STATE = LOCKDOWN_DIR + "/state.json"
+LOCK = RUN_DIR + "/lockdown.lock"
+# Timers stopped and disabled for the black box (re-enabled by unseal when they were enabled).
+DATA_TIMERS = (PGDUMP_TIMER, RESTORE_TEST_TIMER, INTAKE_TIMER, PUBLISH_TIMER, UPDATE_TIMER)
+# Services stopped for the black box (a run in progress must not touch the data).
+DATA_SERVICES = (PGDUMP_TIMER.replace(".timer", ".service"), RESTORE_TEST_TIMER.replace(".timer", ".service"),
+                 UPDATE_TIMER.replace(".timer", ".service"), INTAKE_FETCH_SERVICE, INTAKE_PROCESS_SERVICE,
+                 PUBLISH_SERVICE, WORKER_DEPLOY_SERVICE, "legatto-cron@*.service",
+                 EXPORT_UNIT.replace("@.", "@*."))
+VOLUMES = tuple(f"{COMPOSE_PROJECT}_{name}" for name in ("db-data", "storage-data", "db-config"))
+# name inside the box -> absolute path on the server
+SECRET_FILES = {
+    "pii_field_key": PII_KEY_SRC,
+    "pgsodium_root.key": PGSODIUM_KEY,
+    FORM_KEY_CREDENTIAL: f"{CREDSTORE}/{FORM_KEY_CREDENTIAL}",
+}
+BOX_PREFIX = "blackbox-"
+BOX_SUFFIX = ".tar.age"
+BOX_RE = re.compile(r"^blackbox-[0-9]{8}T[0-9]{6}Z\.tar\.age$")
+AGE_MAGIC = b"age-encryption.org/v1\n"
+RECIPIENT_RE = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
+IDENTITY_RE = re.compile(r"^AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{58}$")
+SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+ACTOR_KINDS = ("office-admin", "vendor", "system", "bootstrap")
+ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,62}$")
+VENDOR_RE = re.compile(r"^v-[a-z][a-z0-9-]{1,20}$")  # contract: legatto_vendor_login_regex
+SYSTEM_ACTOR = {"kind": "system", "id": "legatto-lockdown"}
+CHUNK = 1 << 20
+MIN_FREE_BYTES = 64 * 1024 * 1024
+SEAL_LOCK_WAIT = 120.0
+
+# GoTrue sessions: refresh tokens first (FK to sessions), one transaction; counts as markers.
+REVOKE_SQL = """\\set ON_ERROR_STOP on
+BEGIN;
+WITH d AS (DELETE FROM auth.refresh_tokens RETURNING 1) SELECT 'LGT|refresh_tokens|' || count(*) FROM d;
+WITH d AS (DELETE FROM auth.sessions RETURNING 1) SELECT 'LGT|sessions|' || count(*) FROM d;
+COMMIT;
+"""
+
+
+class Failure(Exception):
+    def __init__(self, code: int, message: str, doc: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.doc = doc
+
+
+def path(p: str) -> str:
+    return ROOT + p
+
+
+def log(message: str) -> None:
+    print(f"legatto-lockdown: {message}", file=sys.stderr)
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fmt_ts(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def require_root() -> None:
+    if os.geteuid() != 0 and not ROOT:
+        raise Failure(4, "must run as root")
+
+
+# --- files ----------------------------------------------------------------------------------------
+
+def fsync_dir(directory: str) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(target: str, data: bytes, mode: int, uid: int = 0, gid: int = 0) -> None:
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+            if os.geteuid() == 0:
+                os.fchown(fh.fileno(), uid, gid)
+            os.fsync(fh.fileno())
+        os.rename(tmp, target)
+        fsync_dir(directory)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_state() -> dict:
+    try:
+        with open(path(STATE), "rb") as fh:
+            state = json.loads(fh.read(1024 * 1024).decode("utf-8"))
+    except FileNotFoundError:
+        return {"v": 1, "mode": "normal"}
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise Failure(4, f"{STATE}: unreadable ({exc})") from None
+    if not isinstance(state, dict) or state.get("mode") not in MODES:
+        raise Failure(4, f"{STATE}: invalid mode")
+    return state
+
+
+def save_state(state: dict) -> None:
+    os.makedirs(path(LOCKDOWN_DIR), mode=0o700, exist_ok=True)
+    data = (json.dumps(state, sort_keys=True, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    atomic_write(path(STATE), data, 0o600)
+
+
+def recipients_valid() -> bool:
+    """Recipients file present and made of plain X25519 recipients (age1…) only, at least one."""
+    try:
+        with open(path(RECIPIENTS), "rb") as fh:
+            text = fh.read(64 * 1024).decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        return False
+    found = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not RECIPIENT_RE.match(line):
+            return False
+        found += 1
+    return found > 0
+
+
+def status_doc(state: dict) -> dict:
+    mode = state.get("mode", "normal")
+    active = mode != "normal"
+    box = state.get("blackbox") if mode == "blackbox" else None
+    return {
+        "v": 1, "component": "lockdown", "ts": fmt_ts(utc_now()), "ok": mode == "normal",
+        "mode": mode,
+        "since": state.get("since") if active else None,
+        "actor": state.get("actor") if active else None,
+        "reason": state.get("reason") if active else None,
+        "blackbox_available": recipients_valid(),
+        "blackbox": {k: box.get(k) for k in ("state", "started_at", "sealed_at", "file", "bytes", "sha256", "error")}
+        if isinstance(box, dict) else None,
+    }
+
+
+def publish_status(state: dict) -> dict:
+    doc = status_doc(state)
+    directory = path(STATUS_DIR)
+    if os.path.isdir(directory):
+        gid = 0
+        if not ROOT:
+            try:
+                gid = grp.getgrnam(STATUS_GROUP).gr_gid
+            except KeyError:
+                gid = 0
+        try:
+            atomic_write(os.path.join(directory, "lockdown.json"),
+                         (json.dumps(doc, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"), 0o640, 0, gid)
+        except OSError as exc:
+            log(f"status file: {exc}")
+    return doc
+
+
+class Lock:
+    def __init__(self, wait: float = 10.0):
+        self.wait = wait
+        self.fd = -1
+
+    def __enter__(self) -> "Lock":
+        directory = path(RUN_DIR)
+        os.makedirs(directory, exist_ok=True)
+        self.fd = os.open(path(LOCK), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+            if time.monotonic() >= deadline:
+                os.close(self.fd)
+                self.fd = -1
+                raise Failure(3, f"another instance holds {LOCK}")
+            time.sleep(0.2)
+
+    def __exit__(self, *_exc: object) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+
+
+# --- arguments ------------------------------------------------------------------------------------
+
+def parse_actor(raw: str) -> dict:
+    try:
+        actor = json.loads(raw)
+    except ValueError:
+        raise Failure(2, "--actor is not JSON") from None
+    if not isinstance(actor, dict) or actor.get("kind") not in ACTOR_KINDS \
+            or not isinstance(actor.get("id"), str) or not ACTOR_ID_RE.match(actor["id"]):
+        raise Failure(2, '--actor must be {"kind": office-admin|vendor|system|bootstrap, "id": ...}')
+    if actor["kind"] == "vendor" and not VENDOR_RE.match(actor["id"]):
+        raise Failure(2, "vendor actor id must be a v-<name> account")
+    return actor
+
+
+def validate_reason(reason: str, minimum: int) -> str:
+    reason = reason.strip()
+    if not minimum <= len(reason) <= REASON_MAX:
+        raise Failure(2, f"--reason must have {minimum}-{REASON_MAX} characters",
+                      {"error": "reason", "message": f"Powód musi mieć od {minimum} do {REASON_MAX} znaków."})
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in reason):
+        raise Failure(2, "--reason must be plain text without control characters",
+                      {"error": "reason", "message": "Powód może zawierać tylko zwykły tekst."})
+    return reason
+
+
+def office_slug() -> str:
+    try:
+        with open(path(OFFICE_ENV), encoding="utf-8") as fh:
+            for line in fh:
+                key, sep, value = line.rstrip("\n").partition("=")
+                if sep and key == "LEGATTO_SLUG" and SLUG_RE.match(value):
+                    return value
+    except OSError:
+        pass
+    raise Failure(4, f"LEGATTO_SLUG missing in {OFFICE_ENV}")
+
+
+# --- other tools ----------------------------------------------------------------------------------
+
+def run(cmd: list, timeout: float = 120, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout, check=False)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, b"", f"{cmd[0]}: not installed".encode())
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, b"", f"{cmd[0]}: timed out".encode())
+
+
+def detail(proc: subprocess.CompletedProcess) -> str:
+    lines = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+    return lines[-1][:300] if lines else ""
+
+
+def audit(event: str, actor: dict, params: dict) -> int | None:
+    """Append through legatto-audit; best effort (a protective action never waits for the log)."""
+    proc = run([path(AUDIT_CLI), "append", "--cat", "lockdown", "--event", event,
+                "--actor", json.dumps(actor, sort_keys=True, separators=(",", ":")),
+                "--params", json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False)],
+               timeout=60)
+    if proc.returncode != 0:
+        log(f"audit {event}: legatto-audit exit {proc.returncode} {detail(proc)}")
+        return None
+    try:
+        return int(json.loads(proc.stdout.decode("utf-8"))["seq"])
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return None
+
+
+def policy_apply() -> bool:
+    proc = run([path(POLICY_CLI), "apply", "--json", "--actor", json.dumps(SYSTEM_ACTOR)], timeout=180)
+    if proc.returncode != 0:
+        log(f"legatto-policy apply exit {proc.returncode}: {detail(proc)}")
+    return proc.returncode == 0
+
+
+def close_breakglass(actor: dict, reason: str) -> bool:
+    """Close an open break-glass window; True when one was open."""
+    proc = run([path(BREAKGLASS_CLI), "disable", "--reason", reason, "--actor", json.dumps(actor), "--json"],
+               timeout=300)
+    if proc.returncode not in (0, 20, 21):
+        log(f"legatto-breakglass disable exit {proc.returncode}: {detail(proc)}")
+    return proc.returncode in (0, 21)
+
+
+def breakglass_reconcile() -> bool:
+    """Vendor nft sets and policy for the current mode (black box: vendor ssh admitted)."""
+    proc = run([path(BREAKGLASS_CLI), "reconcile", "--json"], timeout=300)
+    if proc.returncode != 0:
+        log(f"legatto-breakglass reconcile exit {proc.returncode}: {detail(proc)}")
+    return proc.returncode == 0
+
+
+def systemctl(*args: str, timeout: float = 120) -> subprocess.CompletedProcess:
+    proc = run(["systemctl", *args], timeout=timeout)
+    if proc.returncode != 0 and args[0] not in ("is-enabled", "list-unit-files"):
+        log(f"systemctl {' '.join(args)}: exit {proc.returncode} {detail(proc)}")
+    return proc
+
+
+def data_timers() -> list:
+    timers = list(DATA_TIMERS)
+    proc = systemctl("list-unit-files", "--no-legend", "--plain", f"{CRON_TIMER_PREFIX}*.timer")
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        name = line.split()[0] if line.split() else ""
+        if name.startswith(CRON_TIMER_PREFIX) and name.endswith(".timer") and name not in timers:
+            timers.append(name)
+    return timers
+
+
+def stop_data_units() -> list:
+    """Stop and disable the data timers; return those that were enabled (unseal re-enables them)."""
+    enabled = []
+    for timer in data_timers():
+        if systemctl("is-enabled", "--quiet", timer).returncode == 0:
+            enabled.append(timer)
+        systemctl("disable", "--now", timer)
+    systemctl("stop", *DATA_SERVICES, timeout=600)
+    return enabled
+
+
+def stack_down() -> bool:
+    systemctl("stop", STACK_UNIT)
+    proc = run([path(STACK_CLI), "down"], timeout=900)
+    if proc.returncode != 0:
+        log(f"legatto-stack down exit {proc.returncode}: {detail(proc)}")
+    return proc.returncode == 0
+
+
+def revoke_sessions() -> int | None:
+    """Delete every GoTrue session and refresh token; None when the database is unreachable."""
+    proc = run(["docker", "exec", "-i", DB_CONTAINER, "psql", "-h", "127.0.0.1", "-U", "supabase_admin",
+                "-d", "postgres", "-X", "-q", "-A", "-t", "-f", "-"], timeout=120, stdin=REVOKE_SQL.encode())
+    if proc.returncode != 0:
+        log(f"session revocation failed (exit {proc.returncode}): {detail(proc)}")
+        return None
+    counts = {}
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.strip().split("|")
+        if len(parts) == 3 and parts[0] == "LGT" and parts[2].isdigit():
+            counts[parts[1]] = int(parts[2])
+    return counts.get("sessions")
+
+
+# --- docker volumes -------------------------------------------------------------------------------
+
+def volume_info(name: str) -> dict | None:
+    proc = run(["docker", "volume", "inspect", "--format", "{{json .}}", name], timeout=60)
+    if proc.returncode != 0:
+        return None
+    try:
+        doc = json.loads(proc.stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise Failure(1, f"docker volume inspect {name}: unparsable output") from None
+    if isinstance(doc, list):
+        doc = doc[0] if doc else {}
+    mountpoint = doc.get("Mountpoint") if isinstance(doc, dict) else None
+    if not isinstance(mountpoint, str) or not os.path.isabs(mountpoint):
+        raise Failure(1, f"docker volume inspect {name}: no mountpoint")
+    labels = doc.get("Labels") if isinstance(doc.get("Labels"), dict) else {}
+    return {"mountpoint": mountpoint, "labels": {str(k): str(v) for k, v in labels.items()}}
+
+
+def volume_in_use(name: str) -> bool:
+    proc = run(["docker", "ps", "-a", "-q", "--filter", f"volume={name}"], timeout=60)
+    return proc.returncode != 0 or bool(proc.stdout.strip())
+
+
+def volume_recreate(name: str, labels: dict) -> str:
+    run(["docker", "volume", "rm", name], timeout=120)
+    cmd = ["docker", "volume", "create"]
+    for key, value in sorted(labels.items()):
+        cmd += ["--label", f"{key}={value}"]
+    proc = run(cmd + [name], timeout=60)
+    if proc.returncode != 0:
+        raise Failure(42, f"docker volume create {name}: {detail(proc)}")
+    info = volume_info(name)
+    if info is None:
+        raise Failure(42, f"docker volume {name} missing after create")
+    return info["mountpoint"]
+
+
+# --- box writing ----------------------------------------------------------------------------------
+
+class HashingReader:
+    def __init__(self, fh: io.BufferedReader):
+        self.fh = fh
+        self.hash = hashlib.sha256()
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.fh.read(size)
+        self.hash.update(data)
+        return data
+
+
+def tar_info(tar: tarfile.TarFile, src: str, arcname: str) -> tarfile.TarInfo | None:
+    info = tar.gettarinfo(src, arcname)
+    if info is None:  # socket
+        return None
+    if info.islnk():  # hard links become regular files (restore needs no link targets)
+        info.type = tarfile.REGTYPE
+        info.linkname = ""
+        info.size = os.lstat(src).st_size
+    if not (info.isreg() or info.isdir() or info.issym()):
+        log(f"skipping special file {arcname}")
+        return None
+    info.uname = info.gname = ""
+    return info
+
+
+def add_tree(tar: tarfile.TarFile, src: str, arcname: str, hashes: dict) -> None:
+    info = tar_info(tar, src, arcname)
+    if info is None:
+        return
+    if info.isreg():
+        with open(src, "rb") as fh:
+            reader = HashingReader(fh)
+            tar.addfile(info, reader)
+        hashes[arcname] = reader.hash.hexdigest()
+        return
+    tar.addfile(info)
+    if info.isdir():
+        with os.scandir(src) as entries:
+            names = sorted(entry.name for entry in entries)
+        for name in names:
+            add_tree(tar, os.path.join(src, name), f"{arcname}/{name}", hashes)
+
+
+def add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    info.mtime = int(time.time())
+    info.mode = 0o400
+    tar.addfile(info, io.BytesIO(data))
+
+
+def write_box(out_fd: int, header: dict, sources: list) -> tuple:
+    """Stream tar -> `age -R` -> out_fd. Returns (bytes, sha256, members)."""
+    proc = subprocess.Popen(["age", "-R", path(RECIPIENTS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    assert proc.stdin and proc.stdout and proc.stderr
+    produced: dict = {}
+
+    def produce() -> None:
+        hashes: dict = {}
+        try:
+            with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                add_bytes(tar, "header.json", json.dumps(header, sort_keys=True).encode())
+                for src, arcname in sources:
+                    add_tree(tar, src, arcname, hashes)
+                manifest = {"v": 1, "files": hashes, "count": len(hashes)}
+                add_bytes(tar, "manifest.json", json.dumps(manifest, sort_keys=True).encode())
+            produced["members"] = len(hashes)
+        except BaseException as exc:  # reported by the main thread
+            produced["error"] = exc
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=produce, daemon=True)
+    thread.start()
+    digest = hashlib.sha256()
+    total = 0
+    write_error = None
+    try:
+        while True:
+            chunk = proc.stdout.read(CHUNK)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                n = os.write(out_fd, view)
+                view = view[n:]
+            digest.update(chunk)
+            total += len(chunk)
+    except OSError as exc:
+        write_error = exc
+        proc.kill()
+    thread.join()
+    err = proc.stderr.read().decode("utf-8", "replace").strip()
+    rc = proc.wait()
+    if write_error is not None:
+        code = "no_space" if write_error.errno == errno.ENOSPC else "write_failed"
+        raise Failure(30, f"{code}: {write_error}", {"error": code})
+    if "error" in produced:
+        raise Failure(30, f"read_failed: {produced['error']}", {"error": "read_failed"})
+    if rc != 0:
+        raise Failure(30, f"age_failed: exit {rc} {err[-200:]}", {"error": "age_failed"})
+    os.fsync(out_fd)
+    return total, digest.hexdigest(), produced["members"]
+
+
+def shred_file(target: str) -> None:
+    """Overwrite a small key file with random bytes, fsync, unlink."""
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(st.st_mode):
+        fd = os.open(target, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.write(fd, secrets.token_bytes(max(st.st_size, 64)))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    os.unlink(target)
+    fsync_dir(os.path.dirname(target))
+
+
+def clear_dir(directory: str) -> None:
+    """Remove the contents of a directory, keep the directory itself."""
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return
+    for name in names:
+        entry = os.path.join(directory, name)
+        if os.path.isdir(entry) and not os.path.islink(entry):
+            shutil.rmtree(entry)
+        else:
+            os.unlink(entry)
+
+
+def destroy_plaintext(volumes: list) -> list:
+    """Remove volumes, local dumps and key files. Returns what could not be removed."""
+    left = []
+    for name in volumes:
+        if volume_info(name) is None:
+            continue
+        proc = run(["docker", "volume", "rm", name], timeout=600)
+        if proc.returncode != 0:
+            left.append(name)
+    try:
+        clear_dir(path(PGDUMP_DIR))
+    except OSError as exc:
+        log(f"{PGDUMP_DIR}: {exc}")
+        left.append("pgdump")
+    for target in [*SECRET_FILES.values(), PII_KEY]:
+        try:
+            shred_file(path(target))
+        except OSError as exc:
+            log(f"{target}: {exc}")
+            left.append(os.path.basename(target))
+    return left
+
+
+# --- box reading ----------------------------------------------------------------------------------
+
+def read_identity(args: argparse.Namespace) -> bytes:
+    if args.identity_stdin:
+        data = sys.stdin.buffer.read(64 * 1024)
+    else:
+        try:
+            with open(args.identity_file, "rb") as fh:
+                data = fh.read(64 * 1024)
+        except OSError as exc:
+            raise Failure(2, f"--identity-file: {exc}") from None
+    try:
+        lines = [line.strip() for line in data.decode("ascii").splitlines()]
+    except UnicodeDecodeError:
+        raise Failure(2, "identity is not an age X25519 identity file") from None
+    keys = [line for line in lines if line and not line.startswith("#")]
+    if not keys or not all(IDENTITY_RE.match(line) for line in keys):
+        raise Failure(2, "identity must hold AGE-SECRET-KEY-1… lines only (no plugins)")
+    return data
+
+
+class Restorer:
+    """Writes the members of a box stream to their places; verifies the manifest."""
+
+    def __init__(self, tar: tarfile.TarFile):
+        self.tar = tar
+        self.header: dict | None = None
+        self.manifest: dict | None = None
+        self.hashes: dict = {}
+        self.bases: dict = {}
+        self.secrets: list = []
+
+    def target(self, name: str) -> tuple:
+        """(base dir, relative path) of a data member."""
+        top, _, rest = name.partition("/")
+        if top == "volumes":
+            volume, _, rel = rest.partition("/")
+            if volume not in self.bases:
+                labels = (self.header or {}).get("volumes", {}).get(volume, {}).get("labels")
+                if volume not in VOLUMES or labels is None:
+                    raise Failure(41, f"box member for unknown volume {volume!r}")
+                self.bases[volume] = volume_recreate(volume, labels)
+            return self.bases[volume], rel or "."
+        if top == "pg":
+            if "pg" not in self.bases:
+                base = path(PGDUMP_DIR)
+                os.makedirs(base, exist_ok=True)
+                clear_dir(base)
+                self.bases["pg"] = base
+            return self.bases["pg"], rest or "."
+        raise Failure(41, f"unexpected box member {name!r}")
+
+    def write_regular(self, member: tarfile.TarInfo, dest: str) -> str:
+        src = self.tar.extractfile(member)
+        if src is None:
+            raise Failure(41, f"{member.name}: no data")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.lexists(dest) and not os.path.isdir(dest):
+            os.unlink(dest)
+        digest = hashlib.sha256()
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            while True:
+                chunk = src.read(CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view):]
+            if os.geteuid() == 0:
+                os.fchown(fd, member.uid, member.gid)
+            os.fchmod(fd, member.mode & 0o7777)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.utime(dest, (member.mtime, member.mtime), follow_symlinks=False)
+        return digest.hexdigest()
+
+    def member(self, member: tarfile.TarInfo) -> None:
+        name = member.name
+        if name == "header.json":
+            self.header = json.loads(self.tar.extractfile(member).read(1024 * 1024))
+            if not isinstance(self.header, dict) or self.header.get("v") != 1:
+                raise Failure(41, "box header invalid")
+            return
+        if name == "manifest.json":
+            self.manifest = json.loads(self.tar.extractfile(member).read(64 * 1024 * 1024))
+            return
+        if self.header is None:
+            raise Failure(41, "box does not start with header.json")
+        if name.startswith("secrets/"):
+            key = name.removeprefix("secrets/")
+            if key not in SECRET_FILES or not member.isreg():
+                raise Failure(41, f"unexpected secret {name!r}")
+            data = self.tar.extractfile(member).read(1024 * 1024)
+            self.hashes[name] = hashlib.sha256(data).hexdigest()
+            atomic_write(path(SECRET_FILES[key]), data, member.mode & 0o777, member.uid, member.gid)
+            self.secrets.append(key)
+            return
+        base, rel = self.target(name)
+        if rel == ".":
+            if not member.isdir():
+                raise Failure(41, f"{name}: root entry is not a directory")
+            if os.geteuid() == 0:
+                os.chown(base, member.uid, member.gid)
+            os.chmod(base, member.mode & 0o7777)
+            return
+        try:
+            safe = tarfile.tar_filter(member.replace(name=rel, deep=False), base)
+        except tarfile.FilterError as exc:
+            raise Failure(41, f"{name}: {exc}") from None
+        if safe.isreg():
+            self.hashes[name] = self.write_regular(member, os.path.join(base, safe.name))
+        else:
+            dest = os.path.join(base, safe.name)
+            if safe.issym() and os.path.lexists(dest):
+                os.unlink(dest)
+            self.tar.extract(safe, base, filter="fully_trusted", numeric_owner=True)
+
+    def verify(self) -> int:
+        if self.header is None or not isinstance(self.manifest, dict):
+            raise Failure(41, "box incomplete (no header or manifest)")
+        expected = self.manifest.get("files")
+        if not isinstance(expected, dict) or expected != self.hashes:
+            raise Failure(41, "box content does not match its manifest")
+        missing = set(self.header.get("secrets", [])) - set(self.secrets)
+        if missing:
+            raise Failure(41, f"box lacks secrets {sorted(missing)}")
+        return len(self.hashes)
+
+
+def restore_box(box: str, identity: bytes) -> int:
+    """Decrypt the box stream into place; returns the number of verified files."""
+    rfd, wfd = os.pipe()
+    try:
+        os.write(wfd, identity)  # < 64 KiB: fits the pipe buffer, never touches the disk
+    finally:
+        os.close(wfd)
+    with open(box, "rb") as src:
+        try:
+            proc = subprocess.Popen(["age", "-d", "-i", f"/dev/fd/{rfd}"], stdin=src, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, pass_fds=(rfd,))
+        finally:
+            os.close(rfd)
+    assert proc.stdout and proc.stderr
+    restorer = None
+    failure: Failure | None = None
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+            restorer = Restorer(tar)
+            for member in tar:
+                restorer.member(member)
+    except Failure as exc:
+        failure = exc
+    except (tarfile.TarError, EOFError, ValueError) as exc:
+        failure = Failure(41, f"box stream invalid: {exc}")
+    except OSError as exc:
+        failure = Failure(42, f"restore failed: {exc}")
+    if failure is not None:
+        proc.kill()
+    err = proc.stderr.read().decode("utf-8", "replace").strip()
+    rc = proc.wait()
+    if failure is not None and failure.code != 41:
+        raise failure  # our own restore error; age was killed because of it
+    if rc != 0:
+        if restorer is None or restorer.header is None:
+            raise Failure(40, f"age could not decrypt the box: {err[-200:]}")
+        raise Failure(41, f"box damaged: {err[-200:]}")
+    if failure is not None:
+        raise failure
+    return restorer.verify()
+
+
+# --- commands -------------------------------------------------------------------------------------
+
+def cmd_status(_args: argparse.Namespace) -> tuple:
+    state = load_state()
+    if os.geteuid() == 0 or ROOT:
+        return 0, publish_status(state)
+    return 0, status_doc(state)
+
+
+def precheck(expected: str | tuple, code: int, message: str) -> None:
+    """Fast refusal without the lock (a seal may hold it for hours)."""
+    state = load_state()
+    wanted = (expected,) if isinstance(expected, str) else expected
+    if state["mode"] not in wanted:
+        raise Failure(code, f"mode is {state['mode']}", {"error": "mode", "mode": state["mode"], "message": message})
+
+
+def cmd_enable(args: argparse.Namespace) -> tuple:
+    require_root()
+    actor = parse_actor(args.actor)
+    reason = validate_reason(args.reason, REASON_MIN)
+    busy = "Blokada albo czarna skrzynka jest już aktywna."
+    precheck("normal", 20, busy)
+    with Lock():
+        precheck("normal", 20, busy)
+        since = fmt_ts(utc_now())
+        state = {"v": 1, "mode": "lockdown", "since": since, "actor": actor, "reason": reason, "blackbox": None}
+        save_state(state)
+        publish_status(state)
+        closed = close_breakglass(actor, "Blokada tymczasowa serwera")
+        policy_ok = policy_apply()
+        revoked = revoke_sessions()
+        audit("lockdown.enable", actor, {"reason": reason, "sessions_revoked": revoked,
+                                         "breakglass_closed": closed, "policy_ok": policy_ok})
+    message = "Blokada tymczasowa włączona: CRM jest zamknięty dla wszystkich, sesje unieważnione."
+    if revoked is None:
+        message += " Bazy danych nie udało się zapytać — sesji nie unieważniono (CRM i tak jest zamknięty)."
+    if not policy_ok:
+        message += " Uwaga: polityki sieci nie potwierdzono; ponowi ją reconcile co minutę."
+    return 0, {"mode": "lockdown", "since": since, "sessions_revoked": revoked, "breakglass_closed": closed,
+               "policy_ok": policy_ok, "message": message}
+
+
+def lockdown_state_for_disable() -> dict:
+    state = load_state()
+    if state["mode"] == "blackbox":
+        raise Failure(21, "black box active", {"error": "blackbox", "mode": "blackbox", "message":
+                      "Czarnej skrzynki nie można zdjąć z panelu; odszyfrowuje ją tylko dostawca."})
+    if state["mode"] != "lockdown":
+        raise Failure(20, "not in lockdown", {"error": "mode", "mode": state["mode"],
+                                              "message": "Blokada tymczasowa nie jest włączona."})
+    return state
+
+
+def cmd_disable(args: argparse.Namespace) -> tuple:
+    require_root()
+    actor = parse_actor(args.actor)
+    reason = validate_reason(args.reason or "", 0)
+    lockdown_state_for_disable()
+    with Lock():
+        since = lockdown_state_for_disable().get("since")
+        state = {"v": 1, "mode": "normal", "since": None, "actor": None, "reason": None, "blackbox": None,
+                 "last": {"mode": "lockdown", "since": since, "until": fmt_ts(utc_now())}}
+        save_state(state)
+        publish_status(state)
+        policy_ok = policy_apply()
+        audit("lockdown.disable", actor, {"reason": reason, "since": since, "policy_ok": policy_ok})
+    message = "Blokada zdjęta: CRM znów działa. Użytkownicy muszą zalogować się ponownie."
+    if not policy_ok:
+        message += " Uwaga: polityki sieci nie potwierdzono; ponowi ją reconcile co minutę."
+    return 0, {"mode": "normal", "lockdown_since": since, "policy_ok": policy_ok, "message": message}
+
+
+def cmd_blackbox(args: argparse.Namespace) -> tuple:
+    require_root()
+    actor = parse_actor(args.actor)
+    reason = validate_reason(args.reason, REASON_MIN)
+    if args.office != office_slug():
+        raise Failure(2, "office slug does not match LEGATTO_SLUG", {"error": "office", "message":
+                      "Wpisany identyfikator biura nie zgadza się z tym serwerem. Nic nie zmieniono."})
+    already = "Czarna skrzynka jest już aktywna."
+    precheck(("normal", "lockdown"), 20, already)
+    with Lock():
+        precheck(("normal", "lockdown"), 20, already)
+        if not recipients_valid():
+            raise Failure(22, "black box unavailable: no valid recipients", {"error": "unavailable", "message":
+                          "Czarna skrzynka jest niedostępna na tym serwerze (brak kluczy odbiorcy). Nic nie zmieniono."})
+        previous = load_state()["mode"]
+        now = fmt_ts(utc_now())
+        state = {"v": 1, "mode": "blackbox", "since": now, "actor": actor, "reason": reason,
+                 "previous_mode": previous, "timers_enabled": [],
+                 "blackbox": {"state": "sealing", "started_at": now, "sealed_at": None, "file": None,
+                              "bytes": None, "sha256": None, "error": None}}
+        save_state(state)
+        publish_status(state)
+        audit("lockdown.blackbox", actor, {"reason": reason, "office": args.office, "previous_mode": previous})
+        closed = close_breakglass(actor, "Czarna skrzynka")
+        breakglass_reconcile()  # blackbox policy + vendor ssh through the firewall
+        state["timers_enabled"] = stop_data_units()
+        save_state(state)
+        stack_ok = stack_down()
+        systemctl("start", "--no-block", SEAL_UNIT)
+    return 0, {"mode": "blackbox", "state": "sealing", "since": now, "breakglass_closed": closed,
+               "stack_stopped": stack_ok,
+               "message": "Czarna skrzynka uruchomiona: dostęp biura jest odcięty, dane są szyfrowane. "
+                          "Przywrócić je może tylko dostawca."}
+
+
+def seal_failed(state: dict, code: str, message: str, exit_code: int = 30) -> Failure:
+    state["blackbox"]["state"] = "failed"
+    state["blackbox"]["error"] = code
+    save_state(state)
+    publish_status(state)
+    audit("lockdown.seal_failed", SYSTEM_ACTOR, {"error": code, "file": state["blackbox"].get("file")})
+    return Failure(exit_code, f"{code}: {message}")
+
+
+def cmd_seal(_args: argparse.Namespace) -> tuple:
+    require_root()
+    with Lock(wait=SEAL_LOCK_WAIT):
+        state = load_state()
+        box = state.get("blackbox") if isinstance(state.get("blackbox"), dict) else None
+        if state["mode"] != "blackbox" or box is None or box.get("state") == "sealed":
+            raise Failure(20, "nothing to seal", {"error": "mode", "mode": state["mode"]})
+        if box.get("file") is None:
+            if not recipients_valid():
+                raise seal_failed(state, "no_recipients", "recipients file missing or invalid")
+            box.update({"state": "sealing", "error": None})
+            save_state(state)
+            publish_status(state)
+            if not stack_down():
+                log("legatto-stack down failed; checking the volumes anyway")
+            volumes = {}
+            for name in VOLUMES:
+                info = volume_info(name)
+                if info is not None:
+                    if volume_in_use(name):
+                        raise seal_failed(state, "volumes_in_use", f"{name} is used by a container")
+                    volumes[name] = info
+            directory = path(LOCKDOWN_DIR)
+            free = os.statvfs(directory)
+            if free.f_bavail * free.f_frsize < MIN_FREE_BYTES:
+                raise seal_failed(state, "no_space", f"less than {MIN_FREE_BYTES} bytes free in {LOCKDOWN_DIR}")
+            stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+            name = f"{BOX_PREFIX}{stamp}{BOX_SUFFIX}"
+            sources = [(info["mountpoint"], f"volumes/{vol}") for vol, info in volumes.items()]
+            if os.path.isdir(path(PGDUMP_DIR)):
+                sources.append((path(PGDUMP_DIR), "pg"))
+            present = [key for key, src in SECRET_FILES.items() if os.path.isfile(path(src))]
+            sources += [(path(SECRET_FILES[key]), f"secrets/{key}") for key in present]
+            try:
+                slug = office_slug()
+            except Failure as exc:
+                raise seal_failed(state, "no_office", str(exc)) from None
+            header = {"v": 1, "office": slug, "created_at": fmt_ts(utc_now()),
+                      "volumes": {vol: {"labels": info["labels"]} for vol, info in volumes.items()},
+                      "pg": os.path.isdir(path(PGDUMP_DIR)), "secrets": present}
+            part = os.path.join(directory, f".{name}.part")
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            try:
+                size, digest, members = write_box(fd, header, sources)
+            except Failure as exc:
+                os.close(fd)
+                os.unlink(part)
+                raise seal_failed(state, (exc.doc or {}).get("error", "seal_error"), str(exc)) from None
+            except BaseException:
+                os.close(fd)
+                os.unlink(part)
+                raise
+            os.close(fd)
+            with open(part, "rb") as fh:
+                magic_ok = fh.read(len(AGE_MAGIC)) == AGE_MAGIC
+            if size == 0 or not magic_ok:
+                os.unlink(part)
+                raise seal_failed(state, "age_failed", "ciphertext missing or not an age file")
+            os.rename(part, os.path.join(directory, name))
+            fsync_dir(directory)
+            # From here on the ciphertext is complete: a restart resumes the destruction only.
+            box.update({"file": name, "bytes": size, "sha256": digest, "members": members,
+                        "volumes": list(volumes)})
+            save_state(state)
+        left = destroy_plaintext(list(box.get("volumes") or VOLUMES))
+        if left:
+            raise seal_failed(state, "destroy_incomplete", f"still present: {', '.join(left)}", 31)
+        box.update({"state": "sealed", "sealed_at": fmt_ts(utc_now()), "error": None})
+        save_state(state)
+        publish_status(state)
+        audit("lockdown.sealed", SYSTEM_ACTOR, {"file": box["file"], "bytes": box["bytes"],
+                                                "sha256": box["sha256"], "members": box.get("members")})
+        return 0, {"mode": "blackbox", "state": "sealed", "file": box["file"], "bytes": box["bytes"],
+                   "sha256": box["sha256"]}
+
+
+def cmd_unseal(args: argparse.Namespace) -> tuple:
+    require_root()
+    actor = parse_actor(args.actor)
+    identity = read_identity(args) if (args.identity_stdin or args.identity_file) else None
+    with Lock():
+        state = load_state()
+        box = state.get("blackbox") if isinstance(state.get("blackbox"), dict) else {}
+        if state["mode"] != "blackbox":
+            raise Failure(20, "not in black box", {"error": "mode", "mode": state["mode"]})
+        file_name = box.get("file")
+        restored = 0
+        if file_name is not None:
+            if identity is None:
+                raise Failure(2, "the box was written: --identity-file F or --identity-stdin is required")
+            if not BOX_RE.match(file_name):
+                raise Failure(41, f"state names an invalid box file {file_name!r}")
+            box_path = os.path.join(path(LOCKDOWN_DIR), file_name)
+            if not os.path.isfile(box_path):
+                raise Failure(4, f"box {file_name} missing")
+            restored = restore_box(box_path, identity)
+        new = {"v": 1, "mode": "normal", "since": None, "actor": None, "reason": None, "blackbox": None,
+               "last": {"mode": "blackbox", "since": state.get("since"), "until": fmt_ts(utc_now()),
+                        "file": file_name, "sha256": box.get("sha256")}}
+        save_state(new)
+        publish_status(new)
+        policy_ok = policy_apply()
+        breakglass_reconcile()  # vendor addresses leave the window sets
+        if file_name is not None:
+            os.unlink(os.path.join(path(LOCKDOWN_DIR), file_name))
+            fsync_dir(path(LOCKDOWN_DIR))
+        systemctl("restart", SECRETS_RENDER_UNIT, timeout=300)
+        for timer in state.get("timers_enabled") or []:
+            systemctl("enable", "--now", timer)
+        systemctl("start", "--no-block", STACK_UNIT)
+        audit("lockdown.unseal", actor, {"file": file_name, "sha256": box.get("sha256"), "files": restored,
+                                         "policy_ok": policy_ok})
+    return 0, {"mode": "normal", "restored": file_name is not None, "files": restored, "file": file_name,
+               "policy_ok": policy_ok,
+               "message": "Czarna skrzynka odszyfrowana; usługi uruchamiają się ponownie." if file_name
+               else "Czarna skrzynka zdjęta przed zaszyfrowaniem danych; usługi uruchamiają się ponownie."}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="legatto-lockdown", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("enable")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("disable")
+    p.add_argument("--reason", default="")
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("blackbox")
+    p.add_argument("--office", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("seal")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("unseal")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--identity-file", default=None)
+    group.add_argument("--identity-stdin", action="store_true")
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv: list) -> int:
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        return 2 if exc.code else 0
+    handlers = {"status": cmd_status, "enable": cmd_enable, "disable": cmd_disable, "blackbox": cmd_blackbox,
+                "seal": cmd_seal, "unseal": cmd_unseal}
+    try:
+        code, result = handlers[args.cmd](args)
+    except Failure as exc:
+        log(str(exc))
+        if exc.doc is not None and getattr(args, "json", False):
+            print(json.dumps(exc.doc, sort_keys=True, ensure_ascii=False))
+        return exc.code
+    except OSError as exc:
+        log(str(exc))
+        return 1
+    text = json.dumps(result, sort_keys=True, ensure_ascii=False)
+    print(text, file=sys.stdout if args.json else sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

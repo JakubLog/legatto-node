@@ -8,7 +8,7 @@ results/<id>.json, appends `console.request` to the audit log and archives the
 request without its `auth` field.
 
 Subcommands: process [--once], prune, snapshot, setup-code [--json],
-emergency-credentials --json. Exit codes: 0 OK, 1 unexpected error, 2 bad
+emergency-credentials --json, recovery-reset. Exit codes: 0 OK, 1 unexpected error, 2 bad
 arguments, 3 lock busy, 4 precondition (not root, wrong spool layout),
 50 at least one request rejected.
 """
@@ -237,6 +237,12 @@ class Executor:
             "console.login": self.h_login,
             "contacts.set": self.h_contacts_set,
             "console.setup": self.h_setup,
+            "console.onboarding": self.h_onboarding,
+            "recovery.confirm": self.h_recovery_confirm,
+            "lockdown.enable": self.h_lockdown_enable,
+            "lockdown.disable": self.h_lockdown_disable,
+            "lockdown.blackbox": self.h_lockdown_blackbox,
+            "export.start": self.h_export_start,
         }
         missing = set(contract.REQUEST_TYPES) ^ set(self.handlers)
         if missing:
@@ -507,6 +513,9 @@ class Executor:
             obj = validate.strict_json(raw)
             request = validate.envelope(obj)
             ctx = self.authenticate(request, file_id)
+            if self.blackbox_active():  # nobody signs in or changes anything; the code is not consumed
+                raise Rejected("blackbox", "Serwer jest w trybie czarnej skrzynki. Panel jest zablokowany do czasu "
+                                           "odblokowania przez dostawcę.")
             if ctx.rtype != "console.setup":  # console.setup is authenticated by its one-time code
                 self.authorize(ctx)
             outcome = self.handlers[ctx.rtype](ctx)
@@ -609,10 +618,10 @@ class Executor:
                 out["ics_hosts_count"] = len(params["ics_hosts"])
             return out
         allowed = ("hours", "release", "manifest_sha256", "not_before", "install_now", "to", "enabled", "kind",
-                   "node_id", "login")
+                   "node_id", "login", "office")
         out = {k: params[k] for k in allowed if k in params}
-        if rtype.startswith("breakglass.") and params.get("reason"):
-            out["reason"] = params["reason"]  # allowed by CONTRACT §4.2
+        if rtype.startswith(("breakglass.", "lockdown.")) and params.get("reason"):
+            out["reason"] = params["reason"]  # allowed by CONTRACT §4.2 (text typed by the office admin)
         return out
 
     def write_result(self, rid: str, rtype: str | None, outcome: Outcome, audit_seq: int | None) -> None:
@@ -804,6 +813,11 @@ class Executor:
 
     # --- handlers: recovery pack -----------------------------------------------------------------------
     def h_recovery_generate(self, ctx: Context) -> Outcome:
+        state = self.recovery_state()
+        if state.get("state") == "confirmed":
+            return Outcome("rejected", "recovery_confirmed",
+                           "Pakiet odzyskiwania został już zapisany i potwierdzony. Nowy pakiet może odblokować tylko "
+                           "dostawca — jeśli pakiet zaginął lub wyciekł, zgłoś to dostawcy natychmiast.")
         rc, out, _ = self.run_tool(contract.CLI_RECOVERY_PACK, ["generate", "--json", "--actor", ctx.actor_json],
                                    timeout=LONG_TOOL_TIMEOUT, holds_lock=True)
         if rc != 0:
@@ -827,8 +841,103 @@ class Executor:
             return Outcome("error", "tool_output", "Narzędzie pakietu nie zwróciło pliku. Zgłoś to dostawcy.")
         data = {"password": out["password"], "sha256": out.get("sha256"), "bytes": out.get("bytes"),
                 "items": out.get("items") or [], **files}
+        self.write_console_file(self.p(contract.RECOVERY_STATE_FILE),
+                                {"v": 1, "state": "generated", "generated_at": self.now_utc(),
+                                 "generated_by": ctx.user, "sha256": out.get("sha256"), "request": ctx.rid})
         return Outcome("ok", "generated", "Pakiet odzyskiwania gotowy. Pobierz pliki i zapisz hasło — znikną po 10 "
                                           "minutach.", data=data, sensitive=True)
+
+    def recovery_state(self) -> dict:
+        doc = store.read_json(self.p(contract.RECOVERY_STATE_FILE))
+        return doc if isinstance(doc, dict) else {}
+
+    def h_recovery_confirm(self, ctx: Context) -> Outcome:
+        state = self.recovery_state()
+        if state.get("state") == "confirmed":
+            return Outcome("rejected", "recovery_confirmed", "Pakiet odzyskiwania jest już potwierdzony.")
+        if state.get("state") != "generated" or state.get("sha256") != ctx.params["sha256"]:
+            return Outcome("rejected", "recovery_unknown",
+                           "Nie ma takiego pakietu do potwierdzenia. Wygeneruj pakiet ponownie.")
+        state.update({"state": "confirmed", "confirmed_at": self.now_utc(), "confirmed_by": ctx.user})
+        self.write_console_file(self.p(contract.RECOVERY_STATE_FILE), state)
+        rid = state.get("request")
+        if isinstance(rid, str) and crypto.is_ulid(rid):  # the office has the files: drop them and the passphrase now
+            location = os.path.join(self.p(contract.REQUESTS_RESULTS), rid + ".json")
+            result = store.read_json(location)
+            if isinstance(result, dict):
+                self.remove_recovery_files(result)
+            self.unlink_quiet(location)
+        return Outcome("ok", "recovery_confirmed", "Zapisanie pakietu odzyskiwania potwierdzone. Pliki i hasło "
+                                                   "usunięto z serwera.",
+                       audit_event="console.recovery.confirm", audit_params={"sha256": ctx.params["sha256"]})
+
+    # --- handlers: first-run guide ---------------------------------------------------------------------
+    def h_onboarding(self, ctx: Context) -> Outcome:
+        self.write_console_file(self.p(contract.ONBOARDING_FILE),
+                                {"v": 1, "completed_at": self.now_utc(), "completed_by": ctx.user})
+        return Outcome("ok", "onboarding_done", "Pierwsza konfiguracja zakończona.")
+
+    # --- handlers: lockdown, black box, export ---------------------------------------------------------
+    def blackbox_active(self) -> bool:
+        doc = store.read_json(os.path.join(self.p(contract.STATUS_DIR), "lockdown.json"))
+        return isinstance(doc, dict) and doc.get("mode") == "blackbox"
+
+    def _lockdown(self, ctx: Context, args: list[str]) -> tuple[int, dict]:
+        rc, out, _ = self.run_tool(contract.CLI_LOCKDOWN, [*args, "--actor", ctx.actor_json, "--json"],
+                                   timeout=LONG_TOOL_TIMEOUT)
+        return rc, out if isinstance(out, dict) else {}
+
+    def h_lockdown_enable(self, ctx: Context) -> Outcome:
+        rc, out = self._lockdown(ctx, ["enable", "--reason", ctx.params["reason"]])
+        if rc == 0:
+            return Outcome("ok", "lockdown_enabled", self.tool_message(
+                out, "Blokada tymczasowa włączona: CRM zamknięty dla wszystkich, sesje wylogowane."),
+                data={k: out.get(k) for k in ("mode", "since", "sessions_revoked", "breakglass_closed")})
+        if rc == 20:
+            return Outcome("rejected", "already_locked", "Blokada jest już włączona.")
+        return self.generic_failure(rc, out, "Włączenie blokady tymczasowej")
+
+    def h_lockdown_disable(self, ctx: Context) -> Outcome:
+        args = ["disable"] + (["--reason", ctx.params["reason"]] if ctx.params["reason"] else [])
+        rc, out = self._lockdown(ctx, args)
+        if rc == 0:
+            return Outcome("ok", "lockdown_disabled",
+                           self.tool_message(out, "Blokada zdjęta: CRM znów działa dla personelu."),
+                           data={"mode": out.get("mode")})
+        if rc == 20:
+            return Outcome("rejected", "not_locked", "Blokada tymczasowa nie jest włączona.")
+        if rc == 21:
+            return Outcome("rejected", "blackbox", "Czarnej skrzynki nie zdejmuje się z panelu.")
+        return self.generic_failure(rc, out, "Zdjęcie blokady tymczasowej")
+
+    def h_lockdown_blackbox(self, ctx: Context) -> Outcome:
+        if ctx.params["office"] != self.env.get("LEGATTO_SLUG"):
+            return Outcome("rejected", "bad_confirmation", "Wpisany identyfikator biura się nie zgadza.")
+        rc, out = self._lockdown(ctx, ["blackbox", "--office", ctx.params["office"], "--reason", ctx.params["reason"]])
+        if rc == 0:
+            return Outcome("ok", "blackbox_started", self.tool_message(
+                out, "Czarna skrzynka włączona: dostęp odcięty, dane są szyfrowane."),
+                data={k: out.get(k) for k in ("mode", "state", "since")})
+        if rc == 20:
+            return Outcome("rejected", "already_blackbox", "Czarna skrzynka jest już włączona.")
+        if rc == 22:
+            return Outcome("rejected", "blackbox_unavailable",
+                           self.tool_message(out, "Czarna skrzynka nie jest skonfigurowana na tym serwerze (brak klucza "
+                                                  "dostawcy). Użyj blokady tymczasowej i zadzwoń do dostawcy."))
+        return self.generic_failure(rc, out, "Włączenie czarnej skrzynki")
+
+    def h_export_start(self, ctx: Context) -> Outcome:
+        rc, out, _ = self.run_tool(contract.CLI_EXPORT, ["start", "--id", ctx.rid, "--actor", ctx.actor_json, "--json"])
+        out = out if isinstance(out, dict) else {}
+        if rc == 0:
+            return Outcome("ok", "export_started", self.tool_message(
+                out, "Eksport rozpoczęty. Przygotowanie archiwum może potrwać kilka minut."),
+                data={"export_id": ctx.rid, "state": out.get("state", "running")})
+        if rc == 20:
+            return Outcome("rejected", "export_running", "Trwa już inny eksport. Poczekaj na jego zakończenie.")
+        if rc == 21:
+            return Outcome("rejected", "blackbox", "Eksport jest niedostępny w trybie czarnej skrzynki.")
+        return self.generic_failure(rc, out, "Eksport danych")
 
     # --- handlers: console accounts --------------------------------------------------------------------
     def _new_account(self, login: str, display_name: str, password_hash: str, must_change: bool,
@@ -1083,6 +1192,13 @@ class Executor:
         self.audit("console.user.setup_code", actor, {"expires_at": expires})
         return {"code": code, "expires_at": expires}
 
+    def recovery_reset(self, actor: dict) -> dict:
+        """Vendor, break-glass: the office lost its confirmed pack; allow generating a new one."""
+        previous = self.recovery_state()
+        self.unlink_quiet(self.p(contract.RECOVERY_STATE_FILE))
+        self.audit("console.recovery.reset", actor, {"previous_state": previous.get("state") or "none"})
+        return {"previous_state": previous.get("state")}
+
     def emergency_credentials(self, actor: dict) -> dict:
         login = contract.EMERGENCY_LOGIN
         password = crypto.new_password()
@@ -1124,6 +1240,9 @@ def main(argv: list[str] | None = None) -> int:
     p_setup = sub.add_parser("setup-code", help="issue a one-time code for creating the first console account (P7)")
     p_setup.add_argument("--json", action="store_true")
     p_setup.add_argument("--actor", default=None)
+    p_reset = sub.add_parser("recovery-reset",
+                             help="vendor (break-glass): forget the confirmed recovery pack so the office can make a new one")
+    p_reset.add_argument("--actor", default=None)
     p_emergency = sub.add_parser("emergency-credentials",
                                  help="rotate the emergency account and print it for legatto-recovery-pack")
     p_emergency.add_argument("--json", action="store_true")
@@ -1151,6 +1270,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"Kod konfiguracji panelu: {result['code']} (ważny do {executor.local_time(result['expires_at'])}).")
                 print("Biuro wpisuje go na stronie /console/ z urządzenia biura. Kod jest jednorazowy.")
+            return EXIT_OK
+        if args.cmd == "recovery-reset":
+            actor = _actor_arg(args.actor, _default_cli_actor())
+            with FileLock(executor.p(contract.EXEC_LOCK)):
+                result = executor.recovery_reset(actor)
+            print(f"Stan pakietu odzyskiwania wyczyszczony (był: {result['previous_state'] or 'brak'}). "
+                  "Biuro może wygenerować nowy pakiet w panelu.")
             return EXIT_OK
         if args.cmd == "emergency-credentials":
             if not args.json:

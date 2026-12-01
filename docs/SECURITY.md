@@ -37,6 +37,7 @@ Mechanizmy:
 - **Dostęp serwisowy:** ACL Headscale i sety nftables odcinają konta dostawcy poza oknem; okno 1–8 h otwiera admin biura kodem TOTP (TOTP sprawdza uprzywilejowany executor, nie panel). Każde okno ma podsumowanie: logowania, polecenia sudo z wyjściem, uruchomienia Ansible.
 - **Ansible:** łączy się tylko w oknie; każde uruchomienie wymaga planu (`--check --diff`) podpisanego kluczem sprzętowym operatora, nie starszego niż 4 h, z niezmienionym stanem obu repozytoriów.
 - **Dziennik audytu:** `/var/log/legatto/audit.log`, JSONL z łańcuchem hashy, tylko dopisywanie (`chattr +a`), jeden zapisujący; kotwica łańcucha (`aseq`, `ahead`) co 5 min trafia do monitoringu poza serwerem.
+- **Blokada i czarna skrzynka:** admin biura może w panelu natychmiast zamknąć CRM dla wszystkich i unieważnić sesje (blokada tymczasowa, odwracalna z panelu) albo, przy podejrzeniu przejęcia serwera lub urządzeń biura, uruchomić czarną skrzynkę: dane (baza, pliki, lokalne dumpy, klucze danych) są szyfrowane do klucza dostawcy i usuwane w jawnej postaci, biuro traci dostęp, dostawca dostaje tylko SSH do odszyfrowania. Klucz prywatny czarnej skrzynki leży u dostawcy zaszyfrowany do dwóch kluczy sprzętowych (jak zapasowy klucz atestacji canary). Każda zmiana trybu jest w dzienniku audytu i w monitoringu (`lk`, stan `down`).
 
 **W oknie break-glass dostawca ma roota, czyli technicznie wszystko.** Kontrola jest wtedy organizacyjna i detekcyjna: zgoda biura, limit czasu, zapis sesji, log zakotwiczony poza serwerem, podsumowanie dla biura.
 
@@ -52,6 +53,7 @@ Mechanizmy:
 8. **Root na serwerze.** Obchodzi egress, fałszuje status, może dopisać własny węzeł do tailnetu. Zostaje kotwica dziennika audytu poza serwerem.
 9. **Usługi wielodostępne na allowliście.** Poczta, push, AI są kanałem wycieku mimo filtra po nazwie hosta, bo cudze konto u tego samego dostawcy ma tę samą nazwę. Dlatego są wyłączone domyślnie (poza e-mailami Auth przez Resend).
 10. **Trwała blokada.** Utrata urządzeń biura, kont panelu i pakietu odzyskiwania zostawia tylko konsolę VPS (konto `recovery`, hasło też w pakiecie).
+11. **Czarna skrzynka a uprzywilejowany napastnik.** Szyfrowanie chroni dane przed tym, kto przejmie serwer **później** (kradzież dysku, kopia Hetzner, wejście po incydencie). Napastnik, który już ma roota, mógł skopiować dane wcześniej. Usunięcie plików na dysku SSD i w kopiach Hetzner sprzed włączenia nie jest bezpiecznym wymazaniem — o starych kopiach decyduje Owner projektu Hetzner po incydencie. Odszyfrowanie zależy od klucza dostawcy: jego utrata oznacza utratę danych z czarnej skrzynki (zostają wcześniejsze kopie Hetzner).
 
 ## 5. Dostęp i powierzchnia ataku
 

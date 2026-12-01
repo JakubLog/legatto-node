@@ -271,6 +271,62 @@ class BreakglassTest(ToolTestCase):
         self.assert_ok(proc)
         self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 21600})
 
+    # --- lockdown / black box (legatto-lockdown state.json) --------------------------------------
+
+    def set_mode(self, mode: str) -> None:
+        os.makedirs(self.path("var/lib/legatto/lockdown"), exist_ok=True)
+        self.write("var/lib/legatto/lockdown/state.json", {"v": 1, "mode": mode})
+
+    def installed_variant(self) -> str:
+        first = self.fake()["loaded_policy"].splitlines()[1]
+        return first.removeprefix("// Variant: ")
+
+    def test_window_in_lockdown_combines_and_closing_keeps_lockdown(self) -> None:
+        self.set_mode("lockdown")
+        self.assert_ok(self.run_tool("legatto-policy", "apply", "--timeout", "5"))
+        self.assertEqual(self.installed_variant(), "lockdown")
+        self.assert_ok(self.enable())
+        self.assertEqual(self.installed_variant(), "lockdown-breakglass")
+        self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 3600})
+        self.assert_ok(self.run_tool("legatto-breakglass", "disable", "--actor", OFFICE, "--json"))
+        self.assertEqual(self.installed_variant(), "lockdown")
+        self.assertEqual(self.sets()["bg4"], {})
+        # expiry and reconcile keep the lockdown too
+        self.assert_ok(self.enable())
+        self.now = "2026-11-21T11:00:00Z"
+        self.assert_ok(self.run_tool("legatto-breakglass", "reconcile", "--json"))
+        self.assertEqual(self.installed_variant(), "lockdown")
+
+    def test_enable_refused_in_blackbox(self) -> None:
+        self.set_mode("blackbox")
+        proc = self.enable()
+        self.assert_ok(proc, 22)
+        self.assertEqual(json.loads(proc.stdout)["error"], "black box active")
+        self.assertNotIn("breakglass.enable", self.events())
+        self.assertFalse(os.path.exists(self.path("var/lib/legatto/breakglass/state.json")))
+
+    def test_blackbox_keeps_vendor_ssh_without_window(self) -> None:
+        self.assert_ok(self.enable())
+        self.set_mode("blackbox")  # legatto-lockdown blackbox then closes the window
+        self.assert_ok(self.run_tool("legatto-breakglass", "disable", "--actor", OFFICE, "--json"))
+        self.assertEqual(self.installed_variant(), "blackbox")
+        self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 900})
+        self.assertEqual(self.sets()["bg6"], {"fd7a:115c:a1e0::4": 900})
+        # reboot: empty sets; reconcile refills them, no drift is reported
+        self.set_fake({"sets": {"vendor4": {}, "vendor6": {}, "bg4": {}, "bg6": {}}})
+        proc = self.run_tool("legatto-breakglass", "reconcile", "--json")
+        self.assert_ok(proc)
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["blackbox"])
+        self.assertNotIn("drift", out)
+        self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 900})
+        self.assertEqual(self.installed_variant(), "blackbox")
+        # unseal: back to normal, the vendor is cut again
+        self.set_mode("normal")
+        self.assert_ok(self.run_tool("legatto-breakglass", "reconcile", "--json"))
+        self.assertEqual(self.sets()["bg4"], {})
+        self.assertEqual(self.installed_variant(), "normal")
+
 
 if __name__ == "__main__":
     unittest.main()

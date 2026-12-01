@@ -5,7 +5,8 @@ Runs as the unprivileged user legatto-console behind Caddy on the unix socket
 It reads status files and writes request files; it cannot change anything by
 itself. Login: scrypt password checked here, TOTP checked by the root
 executor (console.login). Every state change is a spool request carrying a
-fresh TOTP code.
+fresh TOTP code. Sessions end after 5 minutes without activity (the page
+script logs out at 5 minutes; the server allows a short grace for its pings).
 """
 
 from __future__ import annotations
@@ -15,10 +16,12 @@ import datetime as dt
 import hashlib
 import hmac
 import http.server
+import io
 import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import socketserver
 import stat
@@ -26,16 +29,18 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
-from . import contract, crypto, data, pages, store, validate
+from . import assets, contract, crypto, data, pages, store, validate
 from .validate import Invalid
 
 BASE = pages.BASE
 SESSION_COOKIE = "__Host-lgc"
 PRE_COOKIE = "__Host-lgc_pre"
-SESSION_IDLE_SECONDS = 15 * 60
+IDLE_LOGOUT_SECONDS = 5 * 60  # the page logs out after this much inactivity (bank-style)
+SESSION_IDLE_SECONDS = IDLE_LOGOUT_SECONDS + 30  # server side; the page pings at most every 30 s
 SESSION_MAX_SECONDS = 8 * 3600
 SESSION_LIMIT = 200
 LOGIN_FAIL_LIMIT = 5
@@ -44,9 +49,11 @@ MAX_BODY = 64 * 1024
 PASSWORD_MIN = 12
 PASSWORD_MAX = 256
 OWNED_REQUEST_TTL = 30 * 60
+ULID = r"[0-9A-Z]{26}"
+BACK_RE = re.compile(r"(start/[a-z]+|[a-z]+(/[a-z-]+)?)")
 SECURITY_HEADERS = (
-    ("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; "
-                                "frame-ancestors 'none'; base-uri 'none'"),
+    ("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; "
+                                "img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
     # Not no-referrer: with it browsers send `Origin: null` on every form POST (Fetch spec,
@@ -60,6 +67,12 @@ SECURITY_HEADERS = (
     ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), interest-cohort=()"),
     ("Strict-Transport-Security", "max-age=31536000"),
 )
+# Successful requests whose result page is replaced by a redirect (route, flash shown there).
+REDIRECT_ON_OK = {"recovery.confirm": "odzyskiwanie", "console.onboarding": "", "lockdown.enable": "bezpieczenstwo",
+                  "lockdown.disable": "bezpieczenstwo"}
+# Routes available before the first-run guide is finished.
+ONBOARDING_OPEN = re.compile(r"/(start(/[a-z]+)?|haslo|odzyskiwanie(/kod)?|bezpieczenstwo(/czarna-skrzynka)?"
+                             r"|zadania/.*|ping)")
 
 
 def log(message: str) -> None:
@@ -84,6 +97,11 @@ class Request:
                 result.setdefault(key, value)
         return result
 
+    @property
+    def query(self) -> dict[str, str]:
+        parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=20)
+        return {k: v[0] for k, v in parsed.items()}
+
     def form(self) -> dict[str, str]:
         if not self.headers.get("content-type", "").startswith("application/x-www-form-urlencoded"):
             raise Invalid("bad_form", "Nieobsługiwany format formularza.")
@@ -100,6 +118,8 @@ class Response:
     body: bytes = b""
     content_type: str = "text/html; charset=utf-8"
     headers: list[tuple[str, str]] = field(default_factory=list)
+    file: BinaryIO | None = None  # streamed instead of body (large downloads); closed by the server
+    length: int = 0
 
     @classmethod
     def redirect(cls, location: str, status: int = 303) -> "Response":
@@ -116,7 +136,7 @@ class Session:
     created: float
     last_seen: float
     must_change: bool = False
-    requests: dict[str, tuple[str, float]] = field(default_factory=dict)  # id -> (type, submitted_at)
+    requests: dict[str, tuple[str, float, str | None]] = field(default_factory=dict)  # id -> (type, submitted, back)
     secrets: dict[str, dict] = field(default_factory=dict)  # id -> values shown once (temporary passwords)
     flash: list[tuple[str, str]] = field(default_factory=list)
 
@@ -168,6 +188,10 @@ class Sessions:
             for key in [k for k, s in self.items.items() if s.login == login]:
                 del self.items[key]
 
+    def destroy_all(self) -> None:
+        with self.lock:
+            self.items.clear()
+
     def _purge(self, now: float) -> None:
         for key in [k for k, s in self.items.items()
                     if now - s.last_seen > SESSION_IDLE_SECONDS or now - s.created > SESSION_MAX_SECONDS]:
@@ -207,6 +231,8 @@ class Config:
     host: str
     title: str
     tz: str
+    crm_host: str = ""
+    slug: str = ""
     submit_wait: float = 15.0
     setup_wait: float = 60.0
     require_surface: bool = True
@@ -218,7 +244,8 @@ class Config:
         if not host:
             raise SystemExit("office-console: LEGATTO_HOST_ADMIN missing in office.env")
         return cls(host=host.lower(), title=env.get("LEGATTO_OFFICE_TITLE") or env.get("LEGATTO_SLUG") or "Legatto",
-                   tz=env.get("LEGATTO_TZ") or contract.TIMEZONE)
+                   tz=env.get("LEGATTO_TZ") or contract.TIMEZONE, crm_host=env.get("LEGATTO_HOST_CRM", "").lower(),
+                   slug=env.get("LEGATTO_SLUG", ""))
 
 
 class App:
@@ -234,9 +261,14 @@ class App:
             "/funkcje": self.page_features,
             "/urzadzenia": self.page_devices,
             "/odzyskiwanie": self.page_recovery,
+            "/odzyskiwanie/kod": self.page_recovery_code,
             "/kontakty": self.page_contacts,
             "/konta": self.page_accounts,
             "/haslo": self.page_password,
+            "/bezpieczenstwo": self.page_security,
+            "/bezpieczenstwo/czarna-skrzynka": self.page_blackbox_confirm,
+            "/eksport": self.page_export,
+            "/start": self.page_onboarding_start,
         }
         self.actions: dict[str, tuple[Callable[[dict, Session], tuple[str, dict, dict]], str]] = {
             "/wydania/autosecurity": (self.act_autosecurity, "wydania"),
@@ -250,12 +282,18 @@ class App:
             "/urzadzenia/usun": (self.act_revoke, "urzadzenia"),
             "/urzadzenia/personel": (self.act_staff, "urzadzenia"),
             "/odzyskiwanie": (self.act_recovery, "odzyskiwanie"),
+            "/odzyskiwanie/potwierdz": (self.act_recovery_confirm, "odzyskiwanie"),
             "/kontakty": (self.act_contacts, "kontakty"),
             "/konta/dodaj": (self.act_user_add, "konta"),
             "/konta/usun": (self.act_user_remove, "konta"),
             "/konta/reset-totp": (self.act_user_reset_totp, "konta"),
             "/konta/haslo-tymczasowe": (self.act_user_temp_password, "konta"),
             "/haslo": (self.act_password, "haslo"),
+            "/bezpieczenstwo/blokada": (self.act_lockdown_enable, "bezpieczenstwo"),
+            "/bezpieczenstwo/odblokuj": (self.act_lockdown_disable, "bezpieczenstwo"),
+            "/bezpieczenstwo/czarna-skrzynka": (self.act_blackbox, "bezpieczenstwo/czarna-skrzynka"),
+            "/eksport": (self.act_export, "eksport"),
+            "/start/zakoncz": (self.act_onboarding, "start/koniec"),
         }
 
     # --- entry point ---------------------------------------------------------------------------------
@@ -287,18 +325,47 @@ class App:
         if not path.startswith(BASE + "/"):
             return Response(404, b"Not found", "text/plain; charset=utf-8")
         route = path[len(BASE):]
+        static = self.static(route)
+        if static is not None:
+            return static if req.method in ("GET", "HEAD") else Response(405, b"Method not allowed",
+                                                                          "text/plain; charset=utf-8")
+        lockdown = data.status("lockdown") or {}
+        if lockdown.get("mode") == "blackbox":  # black box: nobody signs in, every session ends
+            self.sessions.destroy_all()
+            return Response(503, self.view().blackbox_screen(lockdown).encode("utf-8"),
+                            headers=[("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; "
+                                                    "Max-Age=0")])
         if req.method in ("GET", "HEAD"):
             return self.get(req, route)
         if req.method == "POST":
             return self.post(req, route)
         return Response(405, b"Method not allowed", "text/plain; charset=utf-8", [("Allow", "GET, HEAD, POST")])
 
+    @staticmethod
+    def static(route: str) -> Response | None:
+        if route == "/static/app.css":
+            return Response(200, assets.CSS.encode(), "text/css; charset=utf-8")
+        if route == "/static/app.js":
+            return Response(200, assets.JS.encode(), "text/javascript; charset=utf-8")
+        return None
+
     def view(self, session: Session | None = None) -> pages.View:
-        flash = []
-        if session is not None:
-            flash, session.flash = session.flash, []
-        return pages.View(self.config.tz, self.config.title, session.login if session else None,
-                          session.display_name if session else None, session.csrf if session else None, flash)
+        if session is None:
+            return pages.View(self.config.tz, self.config.title)
+        flash, session.flash = session.flash, []
+        return pages.View(self.config.tz, self.config.title, session.login, session.display_name, session.csrf, flash,
+                          crm_url=f"https://{self.config.crm_host}/" if self.config.crm_host else None,
+                          lockdown=data.status("lockdown"), onboarding_done=self.onboarding_done(),
+                          idle_seconds=IDLE_LOGOUT_SECONDS)
+
+    @staticmethod
+    def onboarding_done() -> bool:
+        return isinstance(store.read_json(contract.path(contract.ONBOARDING_FILE)), dict)
+
+    @staticmethod
+    def recovery_state() -> dict:
+        doc = store.read_json(contract.path(contract.RECOVERY_STATE_FILE))
+        return doc if isinstance(doc, dict) else {}
 
     def html(self, body: str, status: int = 200, headers: list | None = None) -> Response:
         return Response(status, body.encode("utf-8"), headers=headers or [])
@@ -313,26 +380,40 @@ class App:
             return None
         return session
 
+    @staticmethod
+    def back_param(value: str | None) -> str | None:
+        return value if isinstance(value, str) and BACK_RE.fullmatch(value) else None
+
     # --- GET -------------------------------------------------------------------------------------------
     def get(self, req: Request, route: str) -> Response:
-        if route == "/static/app.css":
-            return Response(200, pages.CSS.encode(), "text/css; charset=utf-8",
-                            [("Cache-Control", "no-store")])
         if route == "/logowanie":
             return self.page_login(req)
         if route == "/konfiguracja":
             return self.page_setup(req)
         session = self.session(req)
+        if route == "/ping":
+            return Response(204 if session else 401, b"", "text/plain; charset=utf-8")
         if session is None:
             return Response.redirect(BASE + "/logowanie")
-        match = re.fullmatch(r"/zadania/([0-9A-Z]{26})", route)
+        match = re.fullmatch(rf"/zadania/({ULID})", route)
         if match:
             return self.page_result(session, match.group(1))
-        match = re.fullmatch(r"/zadania/([0-9A-Z]{26})/plik/(file|card)", route)
+        match = re.fullmatch(rf"/zadania/({ULID})/plik/(file|card|zip)", route)
         if match:
             return self.download(session, match.group(1), match.group(2))
         if session.must_change and route != "/haslo":
             return Response.redirect(BASE + "/haslo")
+        if not self.onboarding_done() and not ONBOARDING_OPEN.fullmatch(route):
+            return Response.redirect(BASE + "/start/witaj")
+        match = re.fullmatch(r"/start/([a-z]+)", route)
+        if match:
+            return self.page_onboarding(req, session, match.group(1))
+        match = re.fullmatch(rf"/eksport/({ULID})", route)
+        if match:
+            return self.page_export_progress(session, match.group(1))
+        match = re.fullmatch(rf"/eksport/({ULID})/plik", route)
+        if match:
+            return self.export_download(session, match.group(1))
         match = re.fullmatch(r"/dostep/okno/([A-Za-z0-9._-]{1,64})", route)
         if match:
             summary = data.breakglass_summary(match.group(1))
@@ -344,36 +425,37 @@ class App:
             return self.html(self.view(session).error("Nie znaleziono", "Nie ma takiej strony."), 404)
         return handler(req, session)
 
+    def pre_cookie(self, req: Request) -> tuple[str, list]:
+        pre = req.cookies.get(PRE_COOKIE)
+        if pre and re.fullmatch(r"[A-Za-z0-9_-]{43}", pre):
+            return pre, []
+        pre = secrets.token_urlsafe(32)
+        return pre, [("Set-Cookie", f"{PRE_COOKIE}={pre}; Path=/; Secure; HttpOnly; SameSite=Strict")]
+
     def page_login(self, req: Request, error: str | None = None, login_value: str = "",
                    status: int = 200) -> Response:
         if error is None and self.session(req) is not None:
             return Response.redirect(BASE + "/")
-        pre = req.cookies.get(PRE_COOKIE)
-        headers = []
-        if not pre or not re.fullmatch(r"[A-Za-z0-9_-]{43}", pre):
-            pre = secrets.token_urlsafe(32)
-            headers.append(("Set-Cookie", f"{PRE_COOKIE}={pre}; Path=/; Secure; HttpOnly; SameSite=Strict"))
+        pre, headers = self.pre_cookie(req)
         view = self.view()
         if error:
             view.flash.append(("error", error))
+        elif req.query.get("powod") == "bezczynnosc":
+            view.flash.append(("info", "Wylogowano automatycznie po 5 minutach bez aktywności."))
         setup_available = not store.regular_active_users(store.load_users())
         return self.html(view.login(pre, login_value, setup_available), status, headers)
 
     def page_setup(self, req: Request, error: str | None = None, status: int = 200) -> Response:
         if store.regular_active_users(store.load_users()):
             return Response.redirect(BASE + "/logowanie")
-        pre = req.cookies.get(PRE_COOKIE)
-        headers = []
-        if not pre or not re.fullmatch(r"[A-Za-z0-9_-]{43}", pre):
-            pre = secrets.token_urlsafe(32)
-            headers.append(("Set-Cookie", f"{PRE_COOKIE}={pre}; Path=/; Secure; HttpOnly; SameSite=Strict"))
+        pre, headers = self.pre_cookie(req)
         view = self.view()
         if error:
             view.flash.append(("error", error))
         return self.html(view.setup(pre), status, headers)
 
     def page_status(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).status(data.all_status(), self.clock()))
+        return self.html(self.view(session).status(data.all_status(), self.clock(), self.recovery_state()))
 
     def pending_items(self) -> tuple[dict | None, list[dict]]:
         update = data.status("update")
@@ -402,7 +484,14 @@ class App:
         return self.html(self.view(session).devices(data.snapshot()))
 
     def page_recovery(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).recovery())
+        back = self.back_param(req.query.get("back"))
+        return self.html(self.view(session).recovery(self.recovery_state(), back, onboarding=back is not None))
+
+    def page_recovery_code(self, req: Request, session: Session) -> Response:
+        back = self.back_param(req.query.get("back"))
+        if self.recovery_state().get("state") == "confirmed" or req.query.get("rozumiem") != "1":
+            return Response.redirect(f"{BASE}/odzyskiwanie" + (f"?back={back}" if back else ""))
+        return self.html(self.view(session).recovery_code(back, onboarding=back is not None))
 
     def page_contacts(self, req: Request, session: Session) -> Response:
         return self.html(self.view(session).contacts(data.contacts()))
@@ -413,25 +502,64 @@ class App:
     def page_password(self, req: Request, session: Session) -> Response:
         return self.html(self.view(session).password(session.must_change))
 
+    def page_security(self, req: Request, session: Session) -> Response:
+        return self.html(self.view(session).security(data.status("lockdown")))
+
+    def page_blackbox_confirm(self, req: Request, session: Session) -> Response:
+        return self.html(self.view(session).blackbox_confirm(data.status("lockdown"), self.config.slug))
+
+    def page_export(self, req: Request, session: Session) -> Response:
+        admin_url = f"https://{self.config.host}/admin/eksport-danych"
+        return self.html(self.view(session).export(data.status("export"), admin_url))
+
+    def page_export_progress(self, session: Session, eid: str) -> Response:
+        if eid not in session.requests:
+            return self.html(self.view(session).expired_result(eid), 404)
+        return self.html(self.view(session).export_progress(eid, data.export_result(eid)))
+
+    def page_onboarding_start(self, req: Request, session: Session) -> Response:
+        return Response.redirect(BASE + "/start/witaj")
+
+    def page_onboarding(self, req: Request, session: Session, step: str) -> Response:
+        if step not in [key for key, _ in pages.ONBOARDING_STEPS]:
+            return self.html(self.view(session).error("Nie znaleziono", "Nie ma takiego kroku."), 404)
+        return self.html(self.view(session).onboarding(
+            step, contacts=data.contacts(), features=data.features(), update=data.status("update"),
+            users=store.load_users(), snap=data.snapshot(), recovery=self.recovery_state()))
+
     def page_result(self, session: Session, rid: str) -> Response:
         owned = session.requests.get(rid)
         if owned is None:
             return self.html(self.view(session).expired_result(rid), 404)
+        rtype, submitted, back = owned
         result = data.result(rid)
         if result is None:
-            if self.clock() - owned[1] < OWNED_REQUEST_TTL:
-                return self.html(self.view(session).pending_result(rid, owned[0]))
+            if self.clock() - submitted < OWNED_REQUEST_TTL:
+                return self.html(self.view(session).pending_result(rid, rtype))
             return self.html(self.view(session).expired_result(rid), 404)
         self.apply_result(session, result)
-        extra = session.secrets.get(rid) if result.get("status") == "ok" else None
-        back = "haslo" if session.must_change else self.back_for(owned[0])
-        return self.html(self.view(session).result(result, extra, back))
+        ok = result.get("status") == "ok"
+        if ok and rtype == "recovery.generate" and isinstance(result.get("data"), dict):
+            return self.html(self.view(session).recovery_package(rid, result["data"], back,
+                                                                 onboarding=bool(back and back.startswith("start/"))))
+        if ok and rtype == "export.start":
+            return Response.redirect(f"{BASE}/eksport/{rid}")
+        if ok and rtype in REDIRECT_ON_OK:
+            session.flash.append(("ok", str(result.get("message") or "Wykonano.")))
+            target = back if rtype == "recovery.confirm" and back else REDIRECT_ON_OK[rtype]
+            return Response.redirect(f"{BASE}/{target}")
+        if ok and back and back.startswith("start/") and rtype not in ("device.enroll", "console.user.add"):
+            session.flash.append(("ok", str(result.get("message") or "Wykonano.")))
+            return Response.redirect(f"{BASE}/{back}")
+        extra = session.secrets.get(rid) if ok else None
+        target = "haslo" if session.must_change else (back or self.back_for(rtype))
+        return self.html(self.view(session).result(result, extra, target))
 
     @staticmethod
     def back_for(rtype: str) -> str:
         return {"breakglass": "dostep", "update": "wydania", "device": "urzadzenia",
                 "staff": "urzadzenia", "features": "funkcje", "recovery": "odzyskiwanie", "contacts": "kontakty",
-                "console": "konta"}.get(rtype.split(".")[0], "")
+                "console": "konta", "lockdown": "bezpieczenstwo", "export": "eksport"}.get(rtype.split(".")[0], "")
 
     def apply_result(self, session: Session, result: dict) -> None:
         """Session side effects of finished requests (password change clears the must-change flag)."""
@@ -440,25 +568,79 @@ class App:
                 and isinstance(rid, str) and session.secrets.get(rid, {}).get("_self"):
             session.must_change = False
 
+    @staticmethod
+    def open_regular(location: str, limit: int | None = None) -> tuple[BinaryIO, int] | None:
+        try:
+            fd = os.open(location, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return None
+        handle = os.fdopen(fd, "rb")
+        size = os.fstat(handle.fileno()).st_size
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode) or (limit is not None and size > limit):
+            handle.close()
+            return None
+        return handle, size
+
     def download(self, session: Session, rid: str, which: str) -> Response:
         result = data.result(rid)
         if rid not in session.requests or result is None or result.get("type") != "recovery.generate" \
                 or result.get("status") != "ok" or not isinstance(result.get("data"), dict):
             return self.html(self.view(session).expired_result(rid), 404)
-        name = result["data"].get(which)
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", name):
-            return self.html(self.view(session).expired_result(rid), 404)
-        location = os.path.join(contract.path(contract.RECOVERY_DIR), name)
-        try:
-            fd = os.open(location, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            return self.html(self.view(session).expired_result(rid), 404)
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        names = {}
+        for key in ("file", "card"):
+            name = result["data"].get(key)
+            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", name):
+                names[key] = name
+        if which != "zip":
+            if which not in names:
                 return self.html(self.view(session).expired_result(rid), 404)
-            content = handle.read(256 * 1024 * 1024)
-        return Response(200, content, "application/octet-stream",
-                        [("Content-Disposition", f'attachment; filename="{name}"')])
+            opened = self.open_regular(os.path.join(contract.path(contract.RECOVERY_DIR), names[which]),
+                                       256 * 1024 * 1024)
+            if opened is None:
+                return self.html(self.view(session).expired_result(rid), 404)
+            handle, size = opened
+            return Response(200, b"", "application/octet-stream",
+                            [("Content-Disposition", f'attachment; filename="{names[which]}"')], file=handle, length=size)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for key in ("file", "card"):
+                if key not in names:
+                    continue
+                opened = self.open_regular(os.path.join(contract.path(contract.RECOVERY_DIR), names[key]),
+                                           64 * 1024 * 1024)
+                if opened is None:
+                    return self.html(self.view(session).expired_result(rid), 404)
+                with opened[0] as handle:
+                    archive.writestr(names[key], handle.read())
+            archive.writestr("CZYTAJ-MNIE.txt", self.recovery_readme(result["data"]))
+        stamp = dt.datetime.fromtimestamp(self.clock(), dt.timezone.utc).strftime("%Y-%m-%d")
+        filename = f"legatto-pakiet-odzyskiwania-{self.config.slug or 'biuro'}-{stamp}.zip"
+        return Response(200, buffer.getvalue(), "application/zip",
+                        [("Content-Disposition", f'attachment; filename="{filename}"')])
+
+    def recovery_readme(self, d: dict) -> str:
+        return (f"Pakiet odzyskiwania biura: {self.config.title}\n\n"
+                f"  {d.get('file')}  - zaszyfrowany pakiet (age, hasło z 10 słów)\n"
+                f"                     SHA-256 {d.get('sha256')}\n"
+                + (f"  {d.get('card')}  - karta do wydruku: szyfrogram jako kody QR i linie tekstu\n" if d.get("card") else "")
+                + "\nHASŁA NIE MA W TYM ARCHIWUM. Przechowuj je osobno, na papierze, u innej zaufanej osoby.\n"
+                  "Archiwum zapisz na dwóch nośnikach offline. Wyciek pakietu razem z hasłem to bezpośrednie zagrożenie\n"
+                  "dla danych osobowych. Utratę lub podejrzenie wycieku zgłoś dostawcy oprogramowania natychmiast.\n"
+                  "Pakietu używa się tylko z dostawcą albo według instrukcji z karty do wydruku.\n")
+
+    def export_download(self, session: Session, eid: str) -> Response:
+        result = data.export_result(eid)
+        if eid not in session.requests or not isinstance(result, dict) or result.get("state") != "ready":
+            return self.html(self.view(session).expired_result(eid), 404)
+        name = result.get("file")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", name):
+            return self.html(self.view(session).expired_result(eid), 404)
+        opened = self.open_regular(os.path.join(contract.path(contract.EXPORT_DIR), eid, name))
+        if opened is None:
+            return self.html(self.view(session).expired_result(eid), 404)
+        handle, size = opened
+        return Response(200, b"", "application/octet-stream",
+                        [("Content-Disposition", f'attachment; filename="{name}"')], file=handle, length=size)
 
     # --- POST ------------------------------------------------------------------------------------------------
     def same_origin(self, req: Request) -> bool:
@@ -487,8 +669,9 @@ class App:
                                                                 "stronę i spróbuj ponownie."), 403)
         if route == "/wyloguj":
             self.sessions.destroy(req.cookies.get(SESSION_COOKIE))
+            idle = form.get("powod") == "bezczynnosc"
             return Response(303, b"", "text/plain; charset=utf-8",
-                            [("Location", BASE + "/logowanie"),
+                            [("Location", BASE + "/logowanie" + ("?powod=bezczynnosc" if idle else "")),
                              ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")])
         action = self.actions.get(route)
         if action is None:
@@ -496,6 +679,8 @@ class App:
         if session.must_change and route != "/haslo":
             return Response.redirect(BASE + "/haslo")
         builder, back = action
+        requested_back = self.back_param(form.get("back"))
+        error_back = requested_back or back
         try:
             totp = form.get("totp", "").strip()
             if not validate.TOTP_RE.fullmatch(totp):
@@ -505,8 +690,14 @@ class App:
             rid = self.submit(rtype, params, session.login, req.ip, {"method": "local-totp", "totp": totp})
         except Invalid as exc:
             session.flash.append(("error", str(exc)))
-            return Response.redirect(f"{BASE}/{back}")
-        session.requests[rid] = (rtype, self.clock())
+            if route == "/odzyskiwanie":  # back to the TOTP step, not to the start of the guide
+                query = "rozumiem=1" + (f"&back={requested_back}" if requested_back else "")
+                return Response.redirect(f"{BASE}/odzyskiwanie/kod?{query}")
+            pack = form.get("rid", "")
+            if route == "/odzyskiwanie/potwierdz" and re.fullmatch(ULID, pack) and pack in session.requests:
+                return Response.redirect(f"{BASE}/zadania/{pack}")  # stay on the page with the passphrase
+            return Response.redirect(f"{BASE}/{error_back}")
+        session.requests[rid] = (rtype, self.clock(), requested_back)
         if extra:
             session.secrets[rid] = extra
         self.prune_session(session)
@@ -518,7 +709,7 @@ class App:
     @staticmethod
     def prune_session(session: Session) -> None:
         now = time.time()
-        for rid in [r for r, (_, ts) in session.requests.items() if now - ts > OWNED_REQUEST_TTL]:
+        for rid in [r for r, owned in session.requests.items() if now - owned[1] > OWNED_REQUEST_TTL]:
             session.requests.pop(rid, None)
             session.secrets.pop(rid, None)
 
@@ -703,7 +894,14 @@ class App:
         return "staff.set", {"staff": sorted(set(staff))}, {}
 
     def act_recovery(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        if form.get("rozumiem") != "1":
+            raise Invalid("not_acknowledged", "Najpierw potwierdź, że rozumiesz zasady przechowywania pakietu.")
         return "recovery.generate", {}, {}
+
+    def act_recovery_confirm(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        if form.get("zapisane") != "1":
+            raise Invalid("not_acknowledged", "Zaznacz, że hasło i pliki są bezpiecznie zapisane.")
+        return "recovery.confirm", {"sha256": form.get("sha256", "")}, {}
 
     def act_contacts(self, form: dict, session: Session) -> tuple[str, dict, dict]:
         params: dict[str, Any] = {"notes": self._text(form.get("notes", ""))}
@@ -742,6 +940,28 @@ class App:
             raise Invalid("weak_password", "Nowe hasło musi różnić się od obecnego.")
         return "console.user.password", {"login": session.login, "scrypt": crypto.scrypt_hash(new)}, {"_self": True}
 
+    def act_lockdown_enable(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "lockdown.enable", {"reason": self._text(form.get("reason", ""))}, {}
+
+    def act_lockdown_disable(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "lockdown.disable", {"reason": self._text(form.get("reason", ""))}, {}
+
+    def act_blackbox(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        office = form.get("office", "").strip().lower()
+        if office != self.config.slug:
+            raise Invalid("bad_confirmation", "Wpisany identyfikator biura się nie zgadza. Czarna skrzynka nie została "
+                                              "włączona.")
+        return "lockdown.blackbox", {"office": office, "reason": self._text(form.get("reason", ""))}, {}
+
+    def act_export(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "export.start", {}, {}
+
+    def act_onboarding(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        contacts = data.contacts()
+        if not (isinstance(contacts, dict) and isinstance(contacts.get("primary"), dict)):
+            raise Invalid("onboarding_incomplete", "Najpierw zapisz kontakty incydentów.")
+        return "console.onboarding", {}, {}
+
 
 # --- server -------------------------------------------------------------------------------------------------
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -761,6 +981,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not slots.acquire(blocking=False):
             self.send_error(503)
             return
+        response: Response | None = None
         try:
             length = self.headers.get("Content-Length")
             body = b""
@@ -773,15 +994,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             response = self.app.handle(Request(self.command, self.path, headers, body))
             self.send_response(response.status)
             self.send_header("Content-Type", response.content_type)
-            self.send_header("Content-Length", str(len(response.body)))
+            self.send_header("Content-Length", str(response.length if response.file else len(response.body)))
             for key, value in response.headers:
                 self.send_header(key, value)
             self.end_headers()
             if self.command != "HEAD":
-                self.wfile.write(response.body)
+                if response.file is not None:
+                    shutil.copyfileobj(response.file, self.wfile, 1024 * 1024)
+                else:
+                    self.wfile.write(response.body)
             if response.status >= 400:
                 log(f"{self.command} {self.path.split('?')[0][:80]} -> {response.status}")
         finally:
+            if response is not None and response.file is not None:
+                response.file.close()
             slots.release()
 
     do_GET = do_HEAD = do_POST = _serve

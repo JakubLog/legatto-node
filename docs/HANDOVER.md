@@ -30,15 +30,17 @@ Pakiet powstaje na serwerze i nie przechodzi przez dostawcę. Zawiera:
 
 Pakiet jest zaszyfrowany (`age`, hasło z 10 słów). Karta do wydruku zawiera szyfrogram jako kody QR i ponumerowane linie tekstu z sumą kontrolną — **bez hasła**.
 
-### 2.2 Jak wygenerować
+### 2.2 Jak wygenerować (jednorazowo)
 
-Panel → Pakiet odzyskiwania → „Wygeneruj nowy pakiet" (kod TOTP). Na stronie wyniku:
+Panel → Pakiet odzyskiwania. Proces jest prowadzony krok po kroku i **jednorazowy**:
 
-1. Zapisz hasło pakietu na papierze. Hasło pokazuje się **tylko raz**.
-2. Pobierz plik pakietu i kartę do wydruku.
-3. Pliki i hasło znikają z serwera po 10 minutach.
+0. Informacja: proces jest jednorazowy; pakiet i hasło przechowuj w absolutnie bezpiecznym miejscu; ich wyciek to bezpośrednie zagrożenie dla danych osobowych; utratę albo podejrzenie wycieku zgłaszasz dostawcy natychmiast. Potwierdzasz, że rozumiesz.
+1. Kod TOTP — serwer przygotowuje pakiet.
+2. Hasło (10 słów) jest zasłonięte: „Pokaż” je odsłania, „Kopiuj” kopiuje. Archiwum ZIP z pakietem i kartą do wydruku pobiera się samo; gdy pobieranie nie ruszy, jest przycisk „Pobierz pakiet (ZIP)”. Hasła nie ma w ZIP-ie — zapisz je na papierze.
+3. Pytanie kontrolne: czy hasło i pliki są już bezpiecznie zapisane. Potwierdzenie (kod TOTP) od razu usuwa pliki i hasło z serwera. Bez potwierdzenia znikają po 10 minutach, a proces można powtórzyć.
+4. Koniec: strona pokazuje, kto i kiedy zapisał pakiet. Ponowne uruchomienie procesu z panelu nie jest możliwe.
 
-Generuj nowy pakiet po każdej zmianie kont panelu i kontaktów incydentów, po odzyskaniu dostępu z konta awaryjnego oraz co najmniej raz w roku.
+Nowy pakiet (po utracie, wycieku albo po użyciu konta awaryjnego) odblokowuje tylko dostawca w oknie serwisowym (`legatto-console-exec recovery-reset`); nowy pakiet unieważnia konto awaryjne poprzedniego.
 
 ### 2.3 Jak przechowywać
 
@@ -46,7 +48,7 @@ Generuj nowy pakiet po każdej zmianie kont panelu i kontaktów incydentów, po 
 - Karta wydrukowana i przechowywana razem z jednym z nośników (np. w sejfie biura).
 - **Hasło osobno**, u innej osoby niż nośniki (np. u posła albo w sejfie bankowym).
 - Nie wysyłaj hasła e-mailem ani SMS-em. Nie trzymaj hasła w tym samym menedżerze haseł co nośniki.
-- Po wygenerowaniu nowego pakietu zniszcz stare nośniki i karty: stare konto awaryjne już nie działa, ale klucze danych w starym pakiecie nadal są aktualne, dopóki ich nie zmieniono.
+- Po wygenerowaniu nowego pakietu (po resecie przez dostawcę) zniszcz stare nośniki i karty: stare konto awaryjne już nie działa, ale klucze danych w starym pakiecie nadal są aktualne, dopóki ich nie zmieniono.
 
 Odszyfrowanie poza serwerem: pakiet to plik `age` z hasłem (`age -d -o pakiet.tar.gz <plik>.age`, program pyta o hasło). Sprawdzenie, czy klucze w pakiecie są aktualne, wykonuje na serwerze `legatto-recovery-pack verify` (root, w oknie serwisowym albo z konsoli VPS kontem `recovery`).
 
@@ -70,22 +72,24 @@ Gdy w tailnecie nie zostało żadne urządzenie biura albo panel nie działa:
    ```sh
    sudo legatto-breakglass enable --hours 4 --reason "awaria panelu, prośba biura" --actor '{"kind":"office-admin","id":"recovery"}'
    ```
-4. Po odzyskaniu dostępu wygeneruj w panelu nowy pakiet odzyskiwania (poprzednie konto awaryjne traci ważność).
+4. Po odzyskaniu dostępu poproś dostawcę o reset pakietu i wygeneruj w panelu nowy (poprzednie konto awaryjne traci ważność).
 
 ## 3. Panel biura
 
-Adres: `https://admin.app.<domena>/console/`. Otwiera się tylko z urządzenia biura w sieci biura (urządzenie pracownika ma dostęp tylko do CRM). Logowanie: login, hasło, kod TOTP. Sesja wygasa po 15 min bezczynności, najpóźniej po 8 h. Pięć błędnych kodów TOTP w 15 min blokuje konto.
+Adres: `https://admin.app.<domena>/console/`. Otwiera się tylko z urządzenia biura w sieci biura (urządzenie pracownika ma dostęp tylko do CRM). Działa też na telefonie (menu pod przyciskiem w lewym górnym rogu). Logowanie: login, hasło, kod TOTP. Jak w banku: po **5 minutach bez aktywności** panel sam wylogowuje i wraca do logowania (minutę wcześniej pokazuje ostrzeżenie z przyciskiem „Zostań zalogowany”); najpóźniej po 8 h. Pięć błędnych kodów TOTP w 15 min blokuje konto. Przycisk „Otwórz CRM biura” prowadzi do CRM, a w CRM administrator ma w menu „Panel administratora biura”.
 
-Pierwsze konto zakłada biuro przy instalacji kodem jednorazowym od dostawcy (`/console/konfiguracja`, ważny 24 h, tylko z urządzenia biura).
+Pierwsze konto zakłada biuro przy instalacji kodem jednorazowym od dostawcy (`/console/konfiguracja`, ważny 24 h, tylko z urządzenia biura). Po pierwszym logowaniu panel prowadzi przez **pierwszą konfigurację** (do jej zakończenia pozostałe strony są niedostępne, poza blokadą awaryjną): kontakty incydentów (wymagane), przegląd ustawień domyślnych z oznaczeniem, co jest włączone domyślnie i co można wyłączyć (automatyczne poprawki bezpieczeństwa, funkcje z ruchem zewnętrznym), drugi administrator i urządzenia personelu, pakiet odzyskiwania, podsumowanie. Potem panel działa w zwykłym układzie.
 
 | Strona | Co można zrobić |
 |---|---|
-| Status | stan aktualizacji, dostępu serwisowego, kopii bazy, testu odtworzenia, formularza, publikacji strony, certyfikatu, ruchu wychodzącego, dziennika audytu |
+| Pulpit | ostrzeżenia (blokada, niezapisany pakiet odzyskiwania, komponenty wymagające uwagi) i stan aktualizacji, dostępu serwisowego, kopii bazy, testu odtworzenia, formularza, publikacji strony, certyfikatu, ruchu wychodzącego, dziennika audytu, trybu bezpieczeństwa |
+| Bezpieczeństwo | blokada tymczasowa i czarna skrzynka (§4.1) |
 | Wydania | zainstalowana wersja i kanał; oczekujące wydania z opisem zmian, poprawkami bezpieczeństwa i poszerzeniami ruchu wychodzącego; zatwierdzenie (w oknie nocnym, opcjonalnie „nie wcześniej niż", albo „Zainstaluj teraz"), odrzucenie, wycofanie, włączenie i wyłączenie automatycznych poprawek bezpieczeństwa |
 | Dostęp serwisowy | otwarcie i zamknięcie okna dla dostawcy; podsumowania okien (logowania SSH, polecenia sudo, uruchomienia Ansible, spójność dziennika) |
 | Funkcje | włączanie i wyłączanie funkcji z ruchem zewnętrznym (§6) |
 | Urządzenia | klucze rejestracji urządzeń (z kodami QR), lista urządzeń, usuwanie, lista personelu |
 | Pakiet odzyskiwania | §2 |
+| Eksport danych | pełny eksport serwera (§6.3) i odnośnik do czytelnego eksportu w CRM (§6.2) |
 | Kontakty incydentów | osoby zgłaszające naruszenia do UODO, zastępca, IOD (§7) |
 | Konta panelu | dodawanie kont (hasło startowe + QR do TOTP), nowy kod TOTP, hasło tymczasowe, usuwanie; zmiana własnego hasła |
 
@@ -103,6 +107,12 @@ Domyślnie dostawca **nie ma** dostępu do serwera. Gdy potrzebna jest praca ser
 W oknie dostawca ma pełne uprawnienia administratora serwera. Ochroną jest wtedy Twoja zgoda, limit czasu i zapis wszystkiego, co zrobi.
 
 Gdy panel nie działa, okno można otworzyć z konsoli VPS kontem `recovery` (§2.5).
+
+### 4.1 Blokada tymczasowa i czarna skrzynka
+
+- **Blokada tymczasowa** (w panelu biura, kod TOTP, powód 10–500 znaków): CRM natychmiast przestaje działać dla wszystkich — pracowników i urządzeń biura — wszyscy zostają wylogowani, a otwarte okno serwisowe się zamyka. Panel biura działa dalej z urządzeń biura; tam blokadę zdejmujesz. Dane nie są szyfrowane, usługi działają. Gdy trzeba, możesz w trakcie blokady świadomie otworzyć dostawcy okno serwisowe. Użyj, gdy np. zginął laptop z zalogowanym CRM albo podejrzewasz przejęcie konta.
+- **Czarna skrzynka** (kod TOTP i wpisanie identyfikatora biura jako potwierdzenie): na wypadek poważnego incydentu. Serwer odcina dostęp całego biura (także panelu), zatrzymuje CRM i szyfruje bazę, pliki, lokalne kopie bazy i klucze danych do klucza dostawcy, a jawne kopie usuwa. **Biuro nie może jej zdjąć samo** — odszyfrowuje tylko dostawca (logując się po SSH). Monitoring dostawcy dostaje sygnał od razu. Kopie Hetzner sprzed włączenia zostają; o nich decyduje Owner projektu Hetzner po incydencie. W trybie czarnej skrzynki eksport i aktualizacje są niedostępne.
+- Obie akcje są zapisane w dzienniku audytu (kto, kiedy, powód).
 
 ## 5. Wydania i aktualizacje
 
@@ -130,6 +140,21 @@ Co miesiąc serwer sam sprawdza, czy ostatni zrzut bazy daje się odtworzyć. Ok
 ### 6.2 Ręczny eksport danych posła
 
 Niezależnie od backupu poseł może pobrać dane z CRM: strona eksportu danych w CRM, dostępna wyłącznie pod `https://admin.app.<domena>` (z urządzenia biura), dla posła z włączonym 2FA. Wynik to plik ZIP chroniony hasłem (AES-256), bez sekretów; każdy eksport zapisuje się w dzienniku audytu aplikacji. Zalecenie: eksport co miesiąc, przechowywany offline jak pakiet odzyskiwania.
+
+### 6.3 Pełny eksport serwera (panel biura)
+
+Panel → Eksport danych → „Pełny eksport serwera" (kod TOTP). Serwer składa jedno zaszyfrowane archiwum z **całą bazą danych CRM** i **wszystkimi plikami z magazynu plików (Storage)**; trwa to od kilku minut do kilkudziesięciu, zależnie od ilości danych. Gdy archiwum jest gotowe, panel pokazuje **raz** hasło z dziesięciu słów i przycisk pobrania pliku `legatto-eksport-<biuro>-<data>.tar.age`. Plik i hasło są dostępne **przez 10 minut**, potem serwer usuwa je bezpowrotnie — pobierz plik i zapisz hasło od razu. Hasło nie trafia do logów ani do dziennika audytu; dziennik zapisuje tylko, kto i kiedy zlecił eksport, oraz sumę SHA-256 pliku. W trybie czarnej skrzynki eksport jest niedostępny.
+
+Otwarcie archiwum (dowolny komputer z programem age, https://age-encryption.org):
+
+```
+age -d -o eksport.tar legatto-eksport-<biuro>-<data>.tar.age   # age zapyta o hasło (10 słów)
+tar -xf eksport.tar
+```
+
+W środku: `README.txt` (ta sama instrukcja), `db/postgres.dump` (cała baza w formacie `pg_dump` custom — podgląd zawartości: `pg_restore -l db/postgres.dump`), `db/globals.sql` (role bazy), katalog `storage/` (pliki z CRM; nazwy i typy plików opisuje tabela `storage.objects` w bazie) i `manifest.json` (sumy SHA-256 wszystkich plików do sprawdzenia integralności). Pliki ze `storage/` można przeglądać od razu. Odtworzenie bazy na nowym serwerze wymaga tej samej wersji obrazu bazy i klucza Vault z pakietu odzyskiwania — wykonuje je dostawca razem z biurem.
+
+Archiwum zawiera dane osobowe, także szczególnych kategorii (RODO art. 9): przechowuj je zaszyfrowane (nie rozpakowane) na nośniku pod kontrolą biura, hasło osobno, i nie wysyłaj ich pocztą.
 
 ## 7. Kontakty incydentów
 

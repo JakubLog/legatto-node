@@ -6,6 +6,8 @@
 #   health     legatto-health --dry-run allowlist and expressions, PII negative tests,
 #              down conditions, push through a CONNECT proxy to TLS Kuma
 #   recovery   legatto-recovery-pack generate -> verify, card QR/text decoding
+#   export     legatto-export start -> run -> prune, archive round trip with the passphrase
+#   lockdown   legatto-lockdown enable/disable/blackbox, seal -> unseal round trip with real age
 #   backup     legatto-pgdump + legatto-restore-test on the pinned supabase/postgres image
 #
 # LEGATTO_OPS_TESTS="health backup" runs a subset.
@@ -13,7 +15,7 @@ set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-SUITES=${LEGATTO_OPS_TESTS:-contract health recovery backup}
+SUITES=${LEGATTO_OPS_TESTS:-contract health recovery export lockdown backup}
 IMAGE=legatto-ops-test:local
 failed=()
 
@@ -31,6 +33,8 @@ for suite in $SUITES; do
 	contract) py_in_image tests/ops/test_contract.py ;;
 	health) py_in_image tests/ops/test_health.py ;;
 	recovery) py_in_image tests/ops/test_recovery_pack.py ;;
+	export) py_in_image tests/ops/test_export.py ;;
+	lockdown) py_in_image tests/ops/test_lockdown.py ;;
 	backup) bash "$HERE/test_backup.sh" ;;
 	*) echo "unknown suite $suite" >&2; false ;;
 	esac

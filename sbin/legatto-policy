@@ -6,11 +6,16 @@ CONTRACT §4.6. Inputs:
     /etc/legatto/policy/static.json     ts_ip4, ts_ip6, vendors, tags, groups, ports (Ansible)
     /var/lib/legatto/tailnet/staff.json staff logins (office console via legatto-tailnet)
     /var/lib/legatto/breakglass/state.json  active window (legatto-breakglass)
+    /var/lib/legatto/lockdown/state.json    mode normal|lockdown|blackbox (legatto-lockdown)
 Outputs:
-    /etc/legatto/policy/{normal,breakglass}.hujson
+    /etc/legatto/policy/<variant>.hujson for every variant (VARIANTS)
     /etc/headscale/policy.hujson        the active variant (atomic replace + reload)
 
-Subcommands: render, check, apply, assert [--expect normal|breakglass].
+Variants: normal, breakglass (window open), lockdown (CRM closed for everyone,
+office devices keep admin), lockdown-breakglass (lockdown + window), blackbox
+(only group:vendor -> ssh; an open window is ignored).
+
+Subcommands: render, check, apply, assert [--expect VARIANT].
 Exit codes: 0 OK, 1 error, 2 bad arguments, 3 lock busy, 4 precondition,
 22 `headscale policy check` rejected the policy, 23 PacketFilter assertion failed.
 
@@ -39,8 +44,25 @@ TEMPLATE = os.path.join(ln.POLICY_DIR, "acl.hujson.j2")
 STATIC = os.path.join(ln.POLICY_DIR, "static.json")
 STAFF = os.path.join(ln.TAILNET_DIR, "staff.json")
 STATE = os.path.join(ln.BREAKGLASS_DIR, "state.json")
+LOCKDOWN_STATE = os.path.join(ln.LOCKDOWN_DIR, "state.json")
 LOCK = os.path.join(ln.RUN_DIR, "policy.lock")
-VARIANTS = ("normal", "breakglass")
+VARIANTS = ("normal", "breakglass", "lockdown", "lockdown-breakglass", "blackbox")
+# variant -> (lockdown mode, break-glass grants)
+VARIANT_SHAPE = {
+    "normal": ("normal", False),
+    "breakglass": ("normal", True),
+    "lockdown": ("lockdown", False),
+    "lockdown-breakglass": ("lockdown", True),
+    "blackbox": ("blackbox", False),
+}
+# Who may reach which server service in each variant (assert on the PacketFilter).
+ALLOWED = {
+    "normal": {"ssh": set(), "crm": {"staff", "office"}, "admin": {"office"}},
+    "breakglass": {"ssh": {"vendor"}, "crm": {"staff", "office"}, "admin": {"office", "vendor"}},
+    "lockdown": {"ssh": set(), "crm": set(), "admin": {"office"}},
+    "lockdown-breakglass": {"ssh": {"vendor"}, "crm": set(), "admin": {"office", "vendor"}},
+    "blackbox": {"ssh": {"vendor"}, "crm": set(), "admin": set()},
+}
 HEADSCALE_GROUP = "headscale"
 SSH_PORT_DEFAULT = 22  # contract: legatto_ports.tailnet.ssh
 HTTPS_PORT_DEFAULT = 443  # contract: legatto_ports.tailnet.https
@@ -172,8 +194,17 @@ def load_window(path: str) -> dict | None:
     return {"window_id": state.get("window_id", ""), "expires_at": state["expires_at"]}
 
 
-def active_variant(state_path: str) -> str:
-    return "breakglass" if load_window(state_path) else "normal"
+def variant_for(mode: str, window: dict | None) -> str:
+    """The variant that must be installed for a lockdown mode and break-glass window."""
+    if mode == "blackbox":
+        return "blackbox"
+    if mode == "lockdown":
+        return "lockdown-breakglass" if window else "lockdown"
+    return "breakglass" if window else "normal"
+
+
+def active_variant(state_path: str, lockdown_path: str) -> str:
+    return variant_for(ln.lockdown_mode(lockdown_path), load_window(state_path))
 
 
 # --- render -------------------------------------------------------------------------------
@@ -197,10 +228,11 @@ def render_variants(template_path: str, static: dict, staff: list, window: dict 
         raise ln.ToolError(f"logins both staff and vendor: {', '.join(sorted(overlap))}", ln.EXIT_PRECOND)
     rendered = {}
     for variant in VARIANTS:
+        mode, breakglass = VARIANT_SHAPE[variant]
         text = template.render(
             staff=staff, vendors=static["vendors"], ts_ip4=static["ts_ip4"], ts_ip6=static["ts_ip6"],
             tags=static["tags"], groups=static["groups"], ports=static["ports"],
-            breakglass=(variant == "breakglass"), window=window if variant == "breakglass" else None)
+            variant=variant, mode=mode, breakglass=breakglass, window=window if breakglass else None)
         structural_check(variant, hujson_to_json(text), static)
         rendered[variant] = text
     return rendered
@@ -224,8 +256,16 @@ def structural_check(variant: str, policy: object, static: dict) -> None:
             raise ln.ToolError(f"{variant}: wildcard grant {grant}")
         if static["tags"]["server"] in srcs:
             raise ln.ToolError(f"{variant}: tag:server must never be a source")
-        if vendor_group in srcs and variant == "normal":
+        mode, breakglass = VARIANT_SHAPE[variant]
+        if vendor_group in srcs and not breakglass and mode != "blackbox":
             raise ln.ToolError(f"{variant}: vendor grant outside a break-glass window")
+        if mode != "normal" and "crm" in dsts:
+            raise ln.ToolError(f"{variant}: the CRM must be closed in {mode}")
+        if mode != "normal" and static["groups"]["staff"] in srcs:
+            raise ln.ToolError(f"{variant}: staff must have no access in {mode}")
+        if mode == "blackbox" and (srcs != [vendor_group] or dsts != ["ssh"]
+                                   or grant.get("ip") != [f"tcp:{static['ports']['ssh']}"]):
+            raise ln.ToolError(f"{variant}: only group:vendor -> ssh is allowed in the black box")
 
 
 def write_rendered(rendered: dict, out_dir: str) -> dict:
@@ -340,11 +380,7 @@ def evaluate(rules: list, classes: dict, static: dict, expect: str) -> list:
     ts6 = ipaddress.ip_address(static["ts_ip6"])
     ssh, https = static["ports"]["ssh"], static["ports"]["https"]
     services = [("ssh", ts4, ssh), ("crm", ts4, https), ("admin", ts6, https)]
-    allowed = {
-        "ssh": {"vendor"} if expect == "breakglass" else set(),
-        "crm": {"staff", "office"},
-        "admin": {"office", "vendor"} if expect == "breakglass" else {"office"},
-    }
+    allowed = ALLOWED[expect]
     problems = []
     vendor_reach: dict = {"ssh": set(), "admin": set()}
 
@@ -374,17 +410,17 @@ def evaluate(rules: list, classes: dict, static: dict, expect: str) -> list:
                         problems.append(f"{cls} {ip} may reach {name} ({dst} port {first}) in variant {expect}")
                     elif cls == "vendor" and name in vendor_reach:
                         vendor_reach[name].add(ip)
-    if expect == "breakglass":
-        vendor_v4 = {ip for ip, cls in classes.items() if cls == "vendor" and ip.version == 4}
-        vendor_v6 = {ip for ip, cls in classes.items() if cls == "vendor" and ip.version == 6}
+    vendor_v4 = {ip for ip, cls in classes.items() if cls == "vendor" and ip.version == 4}
+    vendor_v6 = {ip for ip, cls in classes.items() if cls == "vendor" and ip.version == 6}
+    if "vendor" in allowed["ssh"]:
         missing_ssh = vendor_v4 - vendor_reach["ssh"]
+        if missing_ssh:
+            problems.append(f"vendor nodes without ssh in {expect}: {sorted(map(str, missing_ssh))}")
+    if "vendor" in allowed["admin"]:
         # admin is the server's IPv6; Headscale may list the vendor sources by
         # either family, but every vendor node must be present in one of them.
-        admin_ok = vendor_v6 <= vendor_reach["admin"] or vendor_v4 <= vendor_reach["admin"]
-        if missing_ssh:
-            problems.append(f"vendor nodes without ssh in breakglass: {sorted(map(str, missing_ssh))}")
-        if not admin_ok:
-            problems.append("vendor nodes without admin in breakglass")
+        if not (vendor_v6 <= vendor_reach["admin"] or vendor_v4 <= vendor_reach["admin"]):
+            problems.append(f"vendor nodes without admin in {expect}")
     return problems
 
 
@@ -433,19 +469,20 @@ def apply_policy(args: argparse.Namespace) -> dict:
     static = load_static(args.static)
     staff = load_staff(args.staff)
     window = load_window(args.state)
+    mode = ln.lockdown_mode(args.lockdown_state)
     rendered = render_variants(args.template, static, staff, window)
-    variant = "breakglass" if window else "normal"
+    variant = variant_for(mode, window)
     with tempfile.TemporaryDirectory(prefix="legatto-policy-") as tmp:
         paths = write_rendered(rendered, tmp)
-        # Opening a window also checks the normal variant, so that closing the
-        # window can never be blocked later; closing checks only normal.
-        for name in ([variant, "normal"] if variant == "breakglass" else ["normal"]):
+        # Also check the variants this one falls back to (window closed, lockdown
+        # lifted), so that closing a window or lifting a lockdown is never blocked later.
+        for name in dict.fromkeys([variant, variant_for(mode, None), "normal"]):
             headscale_check(paths[name])
     write_rendered(rendered, ln.POLICY_DIR)
     changed = install_policy(rendered[variant])
     if changed:
         reload_headscale()
-    result = {"variant": variant, "changed": changed, "asserted": False}
+    result = {"variant": variant, "mode": mode, "changed": changed, "asserted": False}
     if not args.no_assert:
         assert_policy(variant, args.timeout, static, staff)
         result["asserted"] = True
@@ -463,7 +500,7 @@ def cmd_assert(args: argparse.Namespace) -> dict:
     ln.require_root()
     static = load_static(args.static)
     staff = load_staff(args.staff)
-    expect = args.expect or active_variant(args.state)
+    expect = args.expect or active_variant(args.state, args.lockdown_state)
     return assert_policy(expect, args.timeout, static, staff)
 
 
@@ -477,8 +514,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--static", default=STATIC)
         p.add_argument("--staff", default=STAFF)
         p.add_argument("--state", default=STATE)
+        p.add_argument("--lockdown-state", default=LOCKDOWN_STATE)
         if name == "render":
-            p.add_argument("--out", default=None, help="directory for {normal,breakglass}.hujson")
+            p.add_argument("--out", default=None, help="directory for <variant>.hujson")
         if name == "apply":
             p.add_argument("--actor", default=None)
             p.add_argument("--no-assert", action="store_true")

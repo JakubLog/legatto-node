@@ -25,6 +25,7 @@ HOSTNAME_RE = re.compile(r"(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)
 EMAIL_RE = re.compile(r"[^@\s<>\"']{1,64}@([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.IGNORECASE)
 PHONE_RE = re.compile(r"\+?[0-9][0-9 ()-]{5,28}[0-9]")
 TOTP_RE = re.compile(r"[0-9]{6}")
+SLUG_RE = re.compile(r"[a-z][a-z0-9-]{1,30}")  # LEGATTO_SLUG (office.env)
 
 DISPLAY_NAME_MAX = 80
 CONTACT_FIELD_MAX = 200  # integrator condition for contacts.set
@@ -214,9 +215,25 @@ def params_for(rtype: str, params: Any) -> dict[str, Any]:
     if rtype == "update.autosecurity":
         _exact_keys(p, {"enabled"})
         return {"enabled": boolean(p["enabled"], "enabled")}
-    if rtype in ("recovery.generate", "console.login"):
+    if rtype in ("recovery.generate", "console.login", "console.onboarding", "export.start"):
         _exact_keys(p, set())
         return {}
+    if rtype == "recovery.confirm":
+        _exact_keys(p, {"sha256"})
+        return {"sha256": sha256_hex(p["sha256"], "sha256")}
+    if rtype == "lockdown.enable":
+        _exact_keys(p, {"reason"})
+        return {"reason": plain_text(p["reason"], "reason", contract.LOCKDOWN_REASON_MIN, contract.LOCKDOWN_REASON_MAX)}
+    if rtype == "lockdown.disable":
+        _exact_keys(p, set(), {"reason"})
+        return {"reason": plain_text(p.get("reason", ""), "reason", 0, contract.LOCKDOWN_REASON_MAX)}
+    if rtype == "lockdown.blackbox":
+        _exact_keys(p, {"office", "reason"})
+        office = p["office"]
+        if not isinstance(office, str) or not SLUG_RE.fullmatch(office):
+            raise Invalid("bad_params", "Wpisz identyfikator biura (małe litery, cyfry i myślniki).")
+        return {"office": office,
+                "reason": plain_text(p["reason"], "reason", contract.LOCKDOWN_REASON_MIN, contract.LOCKDOWN_REASON_MAX)}
     if rtype == "device.enroll":
         kind = p.get("kind")
         if kind == "staff":

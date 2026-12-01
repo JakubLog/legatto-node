@@ -33,6 +33,7 @@ BREAKGLASS_STATE = "/var/lib/legatto/breakglass"  # contract: legatto_paths.brea
 TAILNET_STATE = "/var/lib/legatto/tailnet"  # contract: legatto_paths.tailnet
 FEATURES = "/var/lib/legatto/office/features.json"  # contract: legatto_paths.features
 INCIDENT_CONTACTS = "/var/lib/legatto/office/contacts.json"  # contract: legatto_paths.incident_contacts
+EXPORT_DIR = "/var/lib/legatto/export"  # contract: legatto_paths.export
 AUDIT_LOG = "/var/log/legatto/audit.log"  # contract: legatto_paths.audit_log
 RUN_DIR = "/run/legatto"  # contract: legatto_paths.run
 CONSOLE_SOCKET = "/run/legatto/office-console.sock"  # contract: legatto_console_socket
@@ -43,6 +44,8 @@ STAFF_FILE = TAILNET_STATE + "/staff.json"
 EXEC_LOCK = RUN_DIR + "/console-exec.lock"
 SETUP_CODE_FILE = CONSOLE_AUTH + "/setup-code.json"
 TAILSCALE = "/usr/bin/tailscale"
+ONBOARDING_FILE = CONSOLE_STATE + "/onboarding.json"  # first-run guide finished (console.onboarding)
+RECOVERY_STATE_FILE = CONSOLE_STATE + "/recovery.json"  # one-time recovery pack: generated / confirmed
 
 # --- Users and groups --------------------------------------------------------
 CONSOLE_USER = "legatto-console"  # contract: legatto_users.console.name
@@ -58,6 +61,8 @@ CLI_TAILNET = "legatto-tailnet"  # contract: legatto_cli.tailnet
 CLI_EGRESS = "legatto-egress"  # contract: legatto_cli.egress
 CLI_RECOVERY_PACK = "legatto-recovery-pack"  # contract: legatto_cli.recovery_pack
 CLI_CONSOLE_EXEC = "legatto-console-exec"  # contract: legatto_cli.console_exec
+CLI_LOCKDOWN = "legatto-lockdown"  # contract: legatto_cli.lockdown
+CLI_EXPORT = "legatto-export"  # contract: legatto_cli.export
 
 # --- Spool -------------------------------------------------------------------
 REQUEST_VERSION = 1  # contract: legatto_requests.version
@@ -84,6 +89,12 @@ REQUEST_TYPES = (  # contract: legatto_requests.types
     "console.login",
     "contacts.set",
     "console.setup",
+    "console.onboarding",
+    "recovery.confirm",
+    "lockdown.enable",
+    "lockdown.disable",
+    "lockdown.blackbox",
+    "export.start",
 )
 SENSITIVE_RESULT_TTL_SECONDS = 600  # CONTRACT §4.3: sensitive results are deleted after 10 minutes
 ARCHIVE_RETENTION_DAYS = 30  # CONTRACT §4.3: archive retention
@@ -100,8 +111,10 @@ TAG_OFFICE_DEVICE = "tag:office-device"  # contract: legatto_tailnet_tags.office
 TAG_SERVER = "tag:server"  # contract: legatto_tailnet_tags.server
 STATUS_FILES = (  # contract: legatto_status_files
     "update", "breakglass", "backup", "restore-test", "intake", "publish", "worker", "egress", "audit", "tls",
-    "health",
+    "health", "lockdown", "export",
 )
+LOCKDOWN_REASON_MIN = 10  # legatto-lockdown: same limits as a break-glass reason
+LOCKDOWN_REASON_MAX = 500
 AUDIT_CATEGORY = "console"  # contract: legatto_audit.categories (console lane)
 TIMEZONE = "Europe/Warsaw"  # contract: legatto_timezone
 

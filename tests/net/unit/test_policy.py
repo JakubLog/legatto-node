@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import unittest
 
 from harness import REPO, ToolTestCase
@@ -31,7 +32,7 @@ class PolicyRenderTest(ToolTestCase):
         self.now = "2026-11-21T11:00:00Z"
         proc, out = self.render()
         self.assert_ok(proc)
-        for variant in ("normal", "breakglass"):
+        for variant in ("normal", "breakglass", "lockdown", "lockdown-breakglass", "blackbox"):
             with self.subTest(variant=variant):
                 with open(os.path.join(out, f"{variant}.hujson")) as fh:
                     rendered = fh.read()
@@ -77,6 +78,13 @@ class PolicyRenderTest(ToolTestCase):
             "vendor in normal": original.replace("{%- if breakglass %}", "{%- if true %}", 1),
             "tests block": original.replace('"ssh": [],', '"ssh": [], "tests": [],', 1),
             "undefined variable": original.replace("ts_ip4 ~", "ts_ipv4 ~", 1),
+            "crm in lockdown": original.replace('"dst": ["admin"], "ip"', '"dst": ["crm", "admin"], "ip"', 1),
+            "staff in blackbox": original.replace('// BLACK BOX', '{"src": ["group:staff"], "dst": ["ssh"], '
+                                                  '"ip": ["tcp:22"]},\n    // BLACK BOX', 1),
+            "admin in blackbox": original.replace('"dst": ["ssh"], "ip": [{{ ("tcp:" ~ ports.ssh) | tojson }}]},\n'
+                                                  '{%- endif %}',
+                                                  '"dst": ["ssh", "admin"], "ip": [{{ ("tcp:" ~ ports.ssh) | tojson }}]},'
+                                                  '\n{%- endif %}', 1),
         }
         for label, text in cases.items():
             with self.subTest(case=label):
@@ -159,6 +167,86 @@ class PolicyApplyTest(ToolTestCase):
         self.set_fake({"netmap_override": [rule]})
         self.assertEqual(self.run_tool("legatto-policy", "assert", "--expect", "normal", "--timeout", "1")
                          .returncode, 23)
+
+
+class PolicyLockdownTest(ToolTestCase):
+    """Variants chosen from /var/lib/legatto/lockdown/state.json (written by legatto-lockdown)."""
+
+    def set_mode(self, mode: str) -> None:
+        os.makedirs(self.path("var/lib/legatto/lockdown"), exist_ok=True)
+        self.write("var/lib/legatto/lockdown/state.json", {"v": 1, "mode": mode})
+
+    def open_window(self) -> None:
+        self.write("var/lib/legatto/breakglass/state.json", {
+            "v": 1, "active": True, "window_id": "20261121T100000Z-a1b2c3",
+            "started_at": "2026-11-21T10:00:00Z", "expires_at": "2026-11-21T14:00:00Z"})
+        self.now = "2026-11-21T11:00:00Z"
+
+    def apply(self) -> dict:
+        proc = self.run_tool("legatto-policy", "apply", "--json", "--timeout", "5")
+        self.assert_ok(proc)
+        return json.loads(proc.stdout)
+
+    def netmap_rules(self) -> list:
+        """PacketFilterRules the fake tailscale derives from the loaded policy."""
+        proc = subprocess.run(["tailscale", "debug", "netmap"], env=self.env(), capture_output=True, text=True,
+                              check=True)
+        return json.loads(proc.stdout)["PacketFilterRules"]
+
+    def test_variant_selection(self) -> None:
+        cases = [("lockdown", False, "lockdown"), ("lockdown", True, "lockdown-breakglass"),
+                 ("blackbox", False, "blackbox"), ("blackbox", True, "blackbox"), ("normal", True, "breakglass")]
+        for mode, window, variant in cases:
+            with self.subTest(mode=mode, window=window):
+                self.set_mode(mode)
+                if window:
+                    self.open_window()
+                elif os.path.exists(self.path("var/lib/legatto/breakglass/state.json")):
+                    os.unlink(self.path("var/lib/legatto/breakglass/state.json"))
+                result = self.apply()
+                self.assertEqual((result["variant"], result["mode"], result["asserted"]), (variant, mode, True))
+                self.assertEqual(self.text("etc/headscale/policy.hujson"),
+                                 self.text(f"etc/legatto/policy/{variant}.hujson"))
+
+    def test_lockdown_closes_crm_keeps_admin(self) -> None:
+        self.set_mode("lockdown")
+        self.apply()
+        rules = self.netmap_rules()
+        self.assertEqual({(d["IP"], d["Ports"]["First"]) for r in rules for d in r["DstPorts"]},
+                         {("fd7a:115c:a1e0::1/128", 443)})  # admin only
+        self.assertEqual({ip for r in rules for ip in r["SrcIPs"]},
+                         {"100.64.0.3", "fd7a:115c:a1e0::3"})  # office device only
+
+    def test_blackbox_vendor_ssh_only(self) -> None:
+        self.set_mode("blackbox")
+        self.open_window()  # an open window adds nothing in the black box
+        self.apply()
+        self.assertEqual([(r["SrcIPs"], r["DstPorts"]) for r in self.netmap_rules()],
+                         [(["100.64.0.4", "fd7a:115c:a1e0::4"],
+                           [{"IP": "100.64.0.1/32", "Ports": {"First": 22, "Last": 22}}])])
+
+    def test_assert_rejects_wrong_variant(self) -> None:
+        self.apply()  # normal installed
+        for expect in ("lockdown", "blackbox"):
+            with self.subTest(expect=expect):
+                proc = self.run_tool("legatto-policy", "assert", "--expect", expect, "--timeout", "1")
+                self.assertEqual(proc.returncode, 23, proc.stderr)
+        self.set_mode("blackbox")
+        self.apply()
+        self.assert_ok(self.run_tool("legatto-policy", "assert", "--timeout", "1"))  # expected from the state
+        proc = self.run_tool("legatto-policy", "assert", "--expect", "breakglass", "--timeout", "1")
+        self.assertEqual(proc.returncode, 23)
+
+    def test_unreadable_lockdown_state_keeps_installed_policy(self) -> None:
+        self.set_mode("lockdown")
+        self.apply()
+        before = self.text("etc/headscale/policy.hujson")
+        with open(self.path("var/lib/legatto/lockdown/state.json"), "w") as fh:
+            fh.write("{broken")
+        self.assertEqual(self.run_tool("legatto-policy", "apply", "--timeout", "5").returncode, 4)
+        self.write("var/lib/legatto/lockdown/state.json", {"v": 1, "mode": "panic"})
+        self.assertEqual(self.run_tool("legatto-policy", "apply", "--timeout", "5").returncode, 4)
+        self.assertEqual(self.text("etc/headscale/policy.hujson"), before)
 
 
 if __name__ == "__main__":

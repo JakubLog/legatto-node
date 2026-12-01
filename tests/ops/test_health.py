@@ -98,6 +98,8 @@ class Sandbox:
         self.put("egress", mode="enforce", denied_5m=2)
         self.put("intake", last_ok_at=ts(timedelta(seconds=94)), backlog=0, failed=0, quarantined=0)
         self.put("publish", state="ok", last_ok_at=ts(timedelta(days=2)))
+        self.put("lockdown", mode="normal", since=None, actor=None, reason=None, blackbox_available=True,
+                 blackbox=None)
 
     def run(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
         self.lines_file.write_text(str(self.journal_lines))
@@ -155,6 +157,7 @@ class HealthPayload(unittest.TestCase):
         self.assertEqual(fields["ctbad"], "")
         self.assertEqual(fields["ahead"], "ab" * 8)
         self.assertEqual(fields["ram"], "50")
+        self.assertEqual(fields["lk"], "n")
         self.assertNotIn("ERR", payload["msg"])
 
     def test_application_log_with_pii_only_counts(self) -> None:
@@ -202,6 +205,12 @@ class HealthPayload(unittest.TestCase):
             ("intake", lambda b: b.put("intake", last_ok_at=ts(timedelta(seconds=1000)), backlog=0, failed=0)),
             ("cert", lambda b: b.put("tls", days_left=13, state="ok")),
             ("audit", lambda b: b.put("audit", seq=9, head="cd" * 32, chain_ok=False)),
+            # lockdown and black box are the "notification to HQ": always down
+            ("lockdown", lambda b: b.put("lockdown", ok=False, mode="lockdown", since=ts(),
+                                         reason="Kradzież laptopa biura", blackbox_available=True, blackbox=None)),
+            ("lockdown", lambda b: b.put("lockdown", ok=False, mode="blackbox", since=ts(), reason="Incydent",
+                                         blackbox_available=True, blackbox={"state": "sealed"})),
+            ("lockdown", lambda b: b.put("lockdown", ok=False, mode="Jan Kowalski", since=ts())),
         ]
         for reason, mutate in cases:
             with self.subTest(reason=reason):
@@ -212,6 +221,7 @@ class HealthPayload(unittest.TestCase):
                 self.assert_clean(payload)
                 self.assertEqual(payload["status"], "down", (reason, payload))
                 self.assertNotIn("migracji", json.dumps(payload))
+                self.assertNotIn("Kradzież", json.dumps(payload))
                 proc = box.run("collect", "--json")
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn(reason, json.loads(proc.stdout)["reasons"])
@@ -227,11 +237,19 @@ class HealthPayload(unittest.TestCase):
         fields = parse_msg(self.box.dry()["msg"])
         self.assertEqual((fields["ct"], fields["ctbad"]), ("13/13", ""))
 
+    def test_lockdown_codes(self) -> None:
+        for mode, code in (("normal", "n"), ("lockdown", "l"), ("blackbox", "b"), ("bogus", "ERR")):
+            with self.subTest(mode=mode):
+                self.box.put("lockdown", mode=mode)
+                payload = self.box.dry()
+                self.assertEqual(self.assert_clean(payload)["lk"], code)
+                self.assertEqual(payload["status"], "up" if code == "n" else "down")
+
     def test_uninstalled_components_are_omitted(self) -> None:
-        for name in ("intake", "publish", "tls", "egress", "breakglass"):
+        for name in ("intake", "publish", "tls", "egress", "breakglass", "lockdown"):
             (self.box.status / f"{name}.json").unlink()
         fields = self.assert_clean(self.box.dry())
-        for key in ("in_age", "in_q", "in_fail", "pub_age", "cert", "egress", "eg_deny", "bg"):
+        for key in ("in_age", "in_q", "in_fail", "pub_age", "cert", "egress", "eg_deny", "bg", "lk"):
             self.assertNotIn(key, fields)
 
     def test_collect_writes_health_json(self) -> None:

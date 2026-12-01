@@ -1,6 +1,7 @@
 """The panel as deployed: legatto-console user, unix socket, Caddy headers, executor running as root."""
 
 import http.client
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import zipfile
 
 import harness
 from harness import ADMIN_HOST, OFFICE_IP, STAFF_IP
@@ -36,6 +38,7 @@ class Browser:
         self.socket_path = socket_path
         self.ip = ip
         self.cookies = {}
+        self.raw = b""  # body of the last response as bytes (downloads)
 
     def request(self, method, path, form=None, headers=None, raw_body=None):
         conn = UnixHTTPConnection(self.socket_path)
@@ -51,7 +54,8 @@ class Browser:
         hdrs = {k: v for k, v in hdrs.items() if v is not None}
         conn.request(method, path, body=body, headers=hdrs)
         response = conn.getresponse()
-        content = response.read().decode("utf-8", "replace")
+        self.raw = response.read()
+        content = self.raw.decode("utf-8", "replace")
         for header in response.headers.get_all("Set-Cookie") or []:
             name, value = header.split(";", 1)[0].split("=", 1)
             if "Max-Age=0" in header:
@@ -77,6 +81,8 @@ class PanelCase(unittest.TestCase):
         self.tree = harness.ServerTree()
         self.tree.add_user("szef", PASSWORD)
         self.tree.add_user("anna", PASSWORD)
+        self.tree.write_json(contract.ONBOARDING_FILE, {"v": 1, "completed_at": "2026-12-01T09:00:00Z"},
+                             mode=0o640, gid=self.tree.gid)
         self.sockdir = tempfile.mkdtemp(prefix="legatto-console-sock-")
         os.chown(self.sockdir, self.tree.uid, self.tree.gid)
         self.socket_path = os.path.join(self.sockdir, "office-console.sock")
@@ -123,7 +129,7 @@ class PanelCase(unittest.TestCase):
             "totp": totp or self.tree.totp(user)})
 
     def action(self, browser, path, form, user="szef"):
-        status, _, html = browser.request("GET", "/console/")
+        status, _, html = browser.request("GET", "/console/haslo")  # renders even before the first-run guide ends
         self.tree.forget_step(user)
         data = dict(form, csrf=browser.csrf(html), totp=self.tree.totp(user))
         return browser.request("POST", path, form=data)
@@ -159,6 +165,10 @@ class EntryChecks(PanelCase):
                                    headers={"Content-Type": "application/x-www-form-urlencoded"})[0], 413)
         status, headers, css = b.request("GET", "/console/static/app.css")
         self.assertEqual((status, headers["Content-Type"]), (200, "text/css; charset=utf-8"))
+        status, headers, _ = b.request("GET", "/console/static/app.js")
+        self.assertEqual((status, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertEqual(b.request("POST", "/console/static/app.js")[0], 405)
 
 
 class Login(PanelCase):
@@ -224,6 +234,20 @@ class Login(PanelCase):
         self.assertEqual(b.request("POST", "/console/wyloguj", form={"csrf": b.csrf(html)})[0], 303)
         b.cookies["__Host-lgc"] = token
         self.assertEqual(b.request("GET", "/console/")[0], 303)
+
+    def test_idle_logout_ping_and_notice(self):
+        b = self.browser()
+        self.assertEqual(b.request("GET", "/console/ping")[0], 401)
+        self.login(b)
+        self.assertEqual(b.request("GET", "/console/ping")[0], 204)
+        _, _, html = b.request("GET", "/console/")
+        self.assertIn(f'data-idle="{web.IDLE_LOGOUT_SECONDS}"', html)
+        status, headers, _ = b.request("POST", "/console/wyloguj", form={"csrf": b.csrf(html), "powod": "bezczynnosc"})
+        self.assertEqual((status, headers["Location"]), (303, "/console/logowanie?powod=bezczynnosc"))
+        self.assertEqual(b.request("GET", "/console/ping")[0], 401)
+        _, _, html = b.request("GET", headers["Location"])
+        self.assertIn("Wylogowano automatycznie po 5 minutach", html)
+        self.assertGreater(web.SESSION_IDLE_SECONDS, web.IDLE_LOGOUT_SECONDS)  # server never ends a session first
 
 
 class Actions(PanelCase):
@@ -381,7 +405,7 @@ class Pages(PanelCase):
         b = self.browser()
         self.login(b)
         expectations = {
-            "/console/": ["Status serwera", "1.4.0", "podpis poprawny"],
+            "/console/": ["Status serwera", "1.4.0", "podpis poprawny", "Pakiet odzyskiwania nie jest zapisany"],
             "/console/wydania": ["Wydanie 1.5.0", "api.example.com", "Zatwierdź wydanie", "&lt;script&gt;",
                                  "Wyłącz automatyczne poprawki", "Zatwierdź i zainstaluj teraz",
                                  "Nie omija obowiązkowego opóźnienia kanału"],
@@ -389,10 +413,12 @@ class Pages(PanelCase):
             "/console/dostep/okno/w1": ["v-jan", "/usr/bin/systemctl status", "SHA256:abc"],
             "/console/funkcje": ["Asystent AI", "Kalendarze ICS", "obserwacja", "1.5.0"],
             "/console/urzadzenia": ["biuro-laptop", "anna.nowak", "Utwórz klucz rejestracji"],
-            "/console/odzyskiwanie": ["Wygeneruj nowy pakiet"],
+            "/console/odzyskiwanie": ["Zanim zaczniesz", "Proces jest jednorazowy", "zgłoś dostawcy"],
             "/console/kontakty": ["UODO", "Inspektor Ochrony Danych"],
             "/console/konta": ["szef", "anna", "Dodaj konto"],
             "/console/haslo": ["Obecne hasło"],
+            "/console/bezpieczenstwo": ["Blokada tymczasowa", "Czarna skrzynka", "nie jest skonfigurowana"],
+            "/console/eksport": ["Pełny eksport serwera", f"https://{harness.ADMIN_HOST}/admin/eksport-danych"],
         }
         for path, needles in expectations.items():
             with self.subTest(path=path):
@@ -476,6 +502,131 @@ class Setup(PanelCase):
         self.assertEqual(b.request("GET", "/console/konfiguracja")[0], 303)  # configured now
         status, headers, _ = self.login(b, user="szef.biura", password="bardzo dlugie haslo")
         self.assertEqual((status, headers["Location"]), (303, "/console/"))
+
+
+class Flows(PanelCase):
+    """Guided flows: first-run guide, one-time recovery pack, lockdown and black box, export."""
+
+    def test_first_run_guide_gates_the_panel_until_contacts_and_finish(self):
+        os.unlink(self.tree.p(contract.ONBOARDING_FILE))
+        b = self.browser()
+        self.login(b)
+        for path in ("/console/", "/console/wydania", "/console/eksport"):
+            status, headers, _ = b.request("GET", path)
+            self.assertEqual((status, headers["Location"]), (303, "/console/start/witaj"))
+        for path in ("/console/start/ustawienia", "/console/bezpieczenstwo", "/console/odzyskiwanie"):
+            self.assertEqual(b.request("GET", path)[0], 200, path)
+        _, _, html = b.request("GET", "/console/start/ustawienia")
+        self.assertIn("włączone domyślnie", html)  # defaults are labelled as such
+        status, headers, _ = self.action(b, "/console/start/zakoncz", {})
+        self.assertEqual((status, headers["Location"]), (303, "/console/start/koniec"))  # contacts missing
+        self.assertFalse(os.path.exists(self.tree.p(contract.ONBOARDING_FILE)))
+        status, headers, _ = self.action(b, "/console/kontakty", {
+            "primary_name": "Jan Kowalski", "primary_email": "jan@example.pl", "primary_phone": "",
+            "back": "start/kontakty"})
+        status, headers, _ = self.follow(b, headers["Location"])
+        self.assertEqual((status, headers["Location"]), (303, "/console/start/kontakty"))  # the guide continues
+        status, headers, _ = self.action(b, "/console/start/zakoncz", {})
+        status, headers, _ = self.follow(b, headers["Location"])
+        self.assertEqual((status, headers["Location"]), (303, "/console/"))
+        self.assertEqual(b.request("GET", "/console/wydania")[0], 200)
+
+    def test_recovery_pack_guided_once(self):
+        b = self.browser()
+        self.login(b)
+        status, headers, _ = b.request("GET", "/console/odzyskiwanie/kod")
+        self.assertEqual((status, headers["Location"]), (303, "/console/odzyskiwanie"))  # info step first
+        self.assertEqual(b.request("GET", "/console/odzyskiwanie/kod?rozumiem=1")[0], 200)
+        status, headers, _ = self.action(b, "/console/odzyskiwanie", {"rozumiem": "1"})
+        location = headers["Location"]
+        status, _, html = self.follow(b, location)
+        self.assertIn('class="secret words blurred"', html)  # passphrase hidden until revealed
+        self.assertIn("data-autodownload", html)
+        rid = location.rsplit("/", 1)[1]
+        status, headers, _ = b.request("GET", f"/console/zadania/{rid}/plik/zip")
+        self.assertEqual((status, headers["Content-Type"]), (200, "application/zip"))
+        archive = zipfile.ZipFile(io.BytesIO(b.raw))
+        names = archive.namelist()
+        self.assertEqual(len(names), 3, names)
+        self.assertNotIn(b"jeden dwa trzy", b"".join(archive.read(n) for n in names))  # never the passphrase
+        sha = self.tree.result(rid)["data"]["sha256"]
+        status, headers, _ = self.action(b, "/console/odzyskiwanie/potwierdz", {"sha256": sha, "rid": rid})
+        self.assertEqual(headers["Location"], f"/console/zadania/{rid}")  # checkbox missing: stay on the page
+        status, headers, _ = self.action(b, "/console/odzyskiwanie/potwierdz",
+                                         {"sha256": sha, "rid": rid, "zapisane": "1"})
+        status, headers, _ = self.follow(b, headers["Location"])
+        self.assertEqual(headers["Location"], "/console/odzyskiwanie")
+        _, _, html = b.request("GET", "/console/odzyskiwanie")
+        self.assertIn("Ponowne uruchomienie procesu nie jest możliwe", html)
+        self.assertNotIn("Zanim zaczniesz", html)
+        self.assertEqual(b.request("GET", f"/console/zadania/{rid}/plik/zip")[0], 404)
+
+    def test_lockdown_banner_and_black_box_confirmation(self):
+        self.tree.write_json(contract.STATUS_DIR + "/lockdown.json", {
+            "v": 1, "component": "lockdown", "ts": "2026-12-01T10:00:00Z", "ok": True, "mode": "normal",
+            "blackbox_available": True})
+        self.tree.fake(contract.CLI_LOCKDOWN, {"blackbox": {"rc": 0, "stdout": {"mode": "blackbox", "state": "sealing"}}})
+        b = self.browser()
+        self.login(b)
+        _, _, html = b.request("GET", "/console/bezpieczenstwo/czarna-skrzynka")
+        self.assertIn("Czy na pewno chcesz włączyć tryb czarnej skrzynki?", html)
+        self.assertIn("Nikt nie może się zalogować", html)
+        before = self.spool_count()
+        status, headers, _ = self.action(b, "/console/bezpieczenstwo/czarna-skrzynka",
+                                         {"office": "inne", "reason": "Atak na serwer biura"})
+        self.assertEqual(headers["Location"], "/console/bezpieczenstwo/czarna-skrzynka")
+        self.assertEqual(self.spool_count(), before)  # a wrong slug never reaches the executor
+        self.action(b, "/console/bezpieczenstwo/czarna-skrzynka", {"office": "Example", "reason": "Atak na serwer biura"})
+        self.assertEqual(self.tree.calls(contract.CLI_LOCKDOWN)[-1]["argv"][:3], ["blackbox", "--office", "example"])
+        self.tree.write_json(contract.STATUS_DIR + "/lockdown.json", {
+            "v": 1, "component": "lockdown", "ts": "2026-12-01T10:00:00Z", "ok": False, "mode": "blackbox",
+            "since": "2026-12-01T10:00:00Z", "blackbox": {"state": "sealing"}})
+        status, headers, html = b.request("GET", "/console/")
+        self.assertEqual(status, 503)
+        self.assertIn("trybie czarnej skrzynki", html)
+        self.assertEqual(self.browser().request("GET", "/console/logowanie")[0], 503)  # nobody signs in
+        self.tree.write_json(contract.STATUS_DIR + "/lockdown.json", {
+            "v": 1, "component": "lockdown", "ts": "2026-12-01T10:00:00Z", "ok": False, "mode": "lockdown",
+            "since": "2026-12-01T10:00:00Z", "reason": "Phishing", "blackbox_available": True})
+        self.assertEqual(b.request("GET", "/console/")[0], 303)  # every session ended with the black box
+        self.login(b)
+        _, _, html = b.request("GET", "/console/urzadzenia")
+        self.assertIn("Blokada tymczasowa od", html)
+        _, _, html = b.request("GET", "/console/bezpieczenstwo")
+        self.assertIn("Zdejmij blokadę", html)
+
+    def test_export_progress_and_download_only_for_its_owner(self):
+        b = self.browser()
+        self.login(b)
+        status, headers, _ = self.action(b, "/console/eksport", {})
+        status, headers, _ = self.follow(b, headers["Location"])
+        eid = headers["Location"].rsplit("/", 1)[1]
+        self.assertEqual(headers["Location"], f"/console/eksport/{eid}")
+        directory = contract.EXPORT_DIR + "/" + eid
+        self.tree.write_json(directory + "/result.json", {"v": 1, "id": eid, "state": "running"}, mode=0o640,
+                             gid=self.tree.gid)
+        _, _, html = b.request("GET", f"/console/eksport/{eid}")
+        self.assertIn('http-equiv="refresh"', html)
+        payload = b"age-encrypted-export" * 1000
+        with open(self.tree.p(directory + "/legatto-eksport.tar.age"), "wb") as handle:
+            handle.write(payload)
+        os.chown(self.tree.p(directory + "/legatto-eksport.tar.age"), 0, self.tree.gid)
+        os.chmod(self.tree.p(directory + "/legatto-eksport.tar.age"), 0o640)
+        self.tree.write_json(directory + "/result.json", {
+            "v": 1, "id": eid, "state": "ready", "file": "legatto-eksport.tar.age", "bytes": len(payload),
+            "sha256": "a" * 64, "password": "raz dwa trzy cztery piec szesc siedem osiem dziewiec dziesiec",
+            "finished_at": "2026-12-01T10:00:00Z"}, mode=0o640, gid=self.tree.gid)
+        _, _, html = b.request("GET", f"/console/eksport/{eid}")
+        self.assertIn("raz dwa trzy", html)
+        status, headers, body = b.request("GET", f"/console/eksport/{eid}/plik")
+        self.assertEqual((status, int(headers["Content-Length"])), (200, len(payload)))
+        other = self.browser(STAFF_IP)
+        self.login(other, user="anna")
+        for path in (f"/console/eksport/{eid}", f"/console/eksport/{eid}/plik"):
+            status, _, html = other.request("GET", path)
+            self.assertEqual(status, 404)
+            self.assertNotIn("raz dwa trzy", html)
+
 
 
 class SessionStore(unittest.TestCase):
