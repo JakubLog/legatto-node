@@ -1027,7 +1027,7 @@ class View:
                 '<div class="card danger-zone"><div class="card-head"><h2>Czarna skrzynka</h2>'
                 f'{self.badge("nieodwracalna z panelu", "bad")}</div>'
                 '<p>Na wypadek trwającego ataku albo nieuprawnionego dostępu do danych. Serwer natychmiast zatrzymuje '
-                'usługi, odcina dostęp i szyfruje bazę danych kluczem, który ma wyłącznie dostawca (klucz sprzętowy).</p>'
+                'usługi, odcina dostęp i szyfruje bazę danych kluczem, który ma wyłącznie dostawca (przechowywany offline).</p>'
                 + (f'<div class="actions"><a class="btn danger" href="{BASE}/bezpieczenstwo/czarna-skrzynka">'
                    "Przejdź do włączenia czarnej skrzynki…</a></div>" if available else
                    f'<div class="flash warn">{icon("alert")}<div>Czarna skrzynka nie jest skonfigurowana na tym serwerze '
@@ -1049,7 +1049,7 @@ class View:
                 "<li>Wszystkie usługi zostają zatrzymane: CRM, formularz strony, publikacja, kopie zapasowe.</li>"
                 "<li>Baza danych, pliki i lokalne kopie są szyfrowane kluczem dostawcy; niezaszyfrowane dane i klucze "
                 "zostają usunięte z serwera.</li>"
-                "<li>Odszyfrować i przywrócić pracę może <strong>tylko dostawca</strong> swoim kluczem sprzętowym — "
+                "<li>Odszyfrować i przywrócić pracę może <strong>tylko dostawca</strong> swoim kluczem przechowywanym offline — "
                 "biuro nie ma tej możliwości. Dostawca dostaje alarm natychmiast.</li>"
                 "<li>Kopie zapasowe Hetzner sprzed włączenia zostają bez zmian (decyzję o nich podejmuje właściciel "
                 "projektu Hetzner po incydencie). Nowe kopie zawierają już tylko szyfrogram.</li>"
@@ -1078,7 +1078,7 @@ class View:
                 'usługi zatrzymane, a dane zaszyfrowane kluczem dostawcy.</p>'
                 f'<dl class="kv"><dt>Od</dt><dd>{self.t(doc.get("since"))}</dd><dt>Stan</dt><dd>{h(state)}</dd></dl>'
                 '<p class="muted">Logowanie jest wyłączone. Przywrócenie pracy wymaga dostawcy oprogramowania i jego '
-                'klucza sprzętowego. Skontaktuj się z dostawcą; jeśli dane osobowe mogły wyciec, pamiętaj o zgłoszeniu '
+                'klucza przechowywanego offline. Skontaktuj się z dostawcą; jeśli dane osobowe mogły wyciec, pamiętaj o zgłoszeniu '
                 "naruszenia do UODO w ciągu 72 godzin.</p></div>")
         return self.single("Czarna skrzynka", body, extra_class="blackbox")
 
