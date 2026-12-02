@@ -40,6 +40,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -57,6 +58,10 @@ LEFTOVER_RE = re.compile(r"@@[A-Z_]+[^@\n]*@@")
 # Node toolchain for the Worker build (same digest as .github/workflows/worker.yml):
 # node 22.23.5, bookworm (has openssl for the Worker tool tests), image index digest.
 NODE_IMAGE = "docker.io/library/node:22-bookworm@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb"
+# BuildKit of the egress-proxy build, the same on the control machine and in CI (as legatto-app
+# scripts/release/buildkit-image): the BuildKit of the local Docker engine and of the CI runner
+# write other layer bytes, so the CI reference of 0.1.1 had another egress-proxy digest.
+BUILDKIT_IMAGE = "docker.io/moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
 DEFAULT_HEALTHCHECKS = ["compose:all-healthy", "http:crm:/healthz", "sql:migration-level", "egress:selftest"]
 SPEC_KEYS = {"type", "sequence", "min_installed", "min_contract_version", "advisories", "channels",
              "healthchecks", "expires_days"}
@@ -409,7 +414,13 @@ class Build:
         owner_repo = self.repo.split("/", 1)[1].lower()
         ref = "ghcr.io/%s/egress-proxy:src-%s" % (owner_repo, tree[:12])
         tar_path = os.path.join(self.work, "egress-proxy.oci.tar")
-        rc.run(["docker", "buildx", "build", "--platform", "linux/amd64", "--provenance=false", "--sbom=false",
+        builder = "legatto-node-release-" + BUILDKIT_IMAGE.rsplit(":", 1)[1][:12]
+        if subprocess.run(["docker", "buildx", "inspect", builder], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode != 0:
+            rc.run(["docker", "buildx", "create", "--name", builder, "--driver", "docker-container",
+                    "--driver-opt", "image=" + BUILDKIT_IMAGE])
+        rc.run(["docker", "buildx", "build", "--builder", builder, "--no-cache", "--platform", "linux/amd64",
+                "--provenance=false", "--sbom=false",
                 "--build-arg", "SOURCE_DATE_EPOCH=%d" % epoch,
                 "--output", "type=oci,dest=%s,name=%s,rewrite-timestamp=true" % (tar_path, ref), context],
                env={"SOURCE_DATE_EPOCH": str(epoch)})
