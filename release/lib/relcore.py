@@ -465,6 +465,8 @@ class Store:
                               credentials from R2_ACCOUNT_ID, R2_ACCESS_KEY_ID,
                               R2_SECRET_ACCESS_KEY in the process environment
                               (never in argv: curl reads them from stdin);
+                              R2_JURISDICTION=eu for a bucket in the EU
+                              jurisdiction (<account>.eu.r2.cloudflarestorage.com);
                               R2_ENDPOINT/R2_REGION override the endpoint (tests).
     file:///<directory>       local mirror (test offices, tests).
 
@@ -493,7 +495,10 @@ class Store:
                 account = os.environ.get("R2_ACCOUNT_ID", "")
                 if not re.match(r"^[0-9a-f]{32}$", account):
                     missing.append("R2_ACCOUNT_ID")
-                endpoint = "https://%s.r2.cloudflarestorage.com" % account
+                jurisdiction = os.environ.get("R2_JURISDICTION", "")
+                if jurisdiction not in ("", "eu", "fedramp"):
+                    raise ReleaseError("niepoprawne R2_JURISDICTION: %r (eu, fedramp albo puste)" % jurisdiction, 2)
+                endpoint = "https://%s%s.r2.cloudflarestorage.com" % (account, "." + jurisdiction if jurisdiction else "")
             if missing:
                 raise ReleaseError("brak zmiennych %s (token R2 tylko w środowisku procesu)" % ", ".join(missing), 4)
             self.endpoint = endpoint.rstrip("/")
