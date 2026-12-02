@@ -251,6 +251,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 fail(f"claim failed (exit {code})")
             job = out.get("job")
             if job is None:
+                # Before the first publish job (the MP has not published the site yet) the
+                # status file did not exist and monitoring/verify saw no publisher at all.
+                if not _state().get("state"):
+                    _save({**_state(), "state": "idle"}, True)
                 if time.time() - float(_state().get("drift_checked_at", 0)) >= DRIFT_INTERVAL_SECONDS:
                     common.emit({"ok": True, "job": None, "drift": drift(actor, image, creds)})
                 else:

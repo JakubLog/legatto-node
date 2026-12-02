@@ -141,6 +141,13 @@ class PublishTest(Harness):
         self.assertIn("publish.drift", [a["event"] for a in self.jsonl("audit.jsonl")])
         self.assertEqual(self.status("publish")["state"], "drift")
 
+    def test_no_job_before_the_first_publish_reports_idle(self) -> None:
+        self.with_worker_bundle()
+        code, out, err = self.tool("legatto-site-publish", "run")
+        self.assertEqual((code, out["job"]), (0, None), err)
+        status = self.status("publish")
+        self.assertEqual((status["state"], status["ok"]), ("idle", True))
+
 
 if __name__ == "__main__":
     unittest.main()
