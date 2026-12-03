@@ -373,6 +373,11 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             state["backlog"] = out.get("backlog")
         counts = gate(dirs, state)
         _audit_quarantine(actor, counts["quarantined"], counts["reasons"], "host")
+        # Nothing waits for the processor: the queue was read and the pipeline is idle, so the
+        # intake is as fresh as now. Only processing sets it while messages are in flight, so a
+        # stuck processor still ages in_age (a quiet office went DOWN after 15 min otherwise).
+        if fetch_ok and not state["inflight"]:
+            state["last_ok_at"] = common.utc_now()
         _save_state(dirs, state)
         _write_status(dirs, state, fetch_ok)
         pending = state["inflight"] != {}

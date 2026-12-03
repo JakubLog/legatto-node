@@ -108,6 +108,18 @@ class IntakeTest(Harness):
         self.assertTrue(self.queue_messages()["m1"]["acked"])
         self.assertEqual(len(self.fake_json("db.json")["cases"]), 1)
 
+    def test_idle_queue_keeps_the_intake_fresh_but_a_stuck_message_does_not(self) -> None:
+        code, _, err = self.fetch()  # empty queue: nothing to process, the pipeline is healthy
+        self.assertEqual(code, 0, err)
+        idle_ok = self.status("intake")["last_ok_at"]
+        self.assertRegex(idle_ok, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.push(make_envelope(), "m1")
+        self.flag("process_crash")
+        time.sleep(1.1)
+        self.fetch()
+        self.fetch()  # message still in flight: the fetch alone must not refresh the age
+        self.assertEqual(self.status("intake")["last_ok_at"], idle_ok)
+
     def test_duplicate_envelope_is_rejected(self) -> None:
         body = make_envelope()
         self.push(body, "m1")
