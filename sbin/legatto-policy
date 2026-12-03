@@ -48,6 +48,9 @@ LOCKDOWN_STATE = os.path.join(ln.LOCKDOWN_DIR, "state.json")
 LOCK = os.path.join(ln.RUN_DIR, "policy.lock")
 VARIANTS = ("normal", "breakglass", "lockdown", "lockdown-breakglass", "blackbox")
 # variant -> (lockdown mode, break-glass grants)
+# Tailscale node capabilities the template may hand to tag:server (structural_check).
+NODE_ATTRS_ALLOWED = {"disable-captive-portal-detection"}
+
 VARIANT_SHAPE = {
     "normal": ("normal", False),
     "breakglass": ("normal", True),
@@ -248,6 +251,12 @@ def structural_check(variant: str, policy: object, static: dict) -> None:
         raise ln.ToolError(f"{variant}: Tailscale SSH rules are not allowed")
     if "tests" in policy:
         raise ln.ToolError(f"{variant}: a 'tests' block must not reach production (see template header)")
+    # Node attributes hand capabilities to nodes (e.g. funnel): only the allowlisted ones,
+    # only to the server.
+    for entry in policy.get("nodeAttrs", []):
+        if (not isinstance(entry, dict) or entry.get("target") != [static["tags"]["server"]]
+                or not set(entry.get("attr", [])) <= NODE_ATTRS_ALLOWED):
+            raise ln.ToolError(f"{variant}: node attribute outside the allowlist: {entry}")
     vendor_group = static["groups"]["vendor"]
     for grant in policy.get("grants", []):
         srcs = grant.get("src", [])

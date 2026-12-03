@@ -85,6 +85,10 @@ class PolicyRenderTest(ToolTestCase):
                                                   '{%- endif %}',
                                                   '"dst": ["ssh", "admin"], "ip": [{{ ("tcp:" ~ ports.ssh) | tojson }}]},'
                                                   '\n{%- endif %}', 1),
+            "node attribute to staff": original.replace('{"target": [{{ tags.server | tojson }}]',
+                                                        '{"target": ["group:staff"]', 1),
+            "node attribute not allowlisted": original.replace('"attr": ["disable-captive-portal-detection"]',
+                                                               '"attr": ["funnel"]', 1),
         }
         for label, text in cases.items():
             with self.subTest(case=label):

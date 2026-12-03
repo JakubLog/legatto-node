@@ -72,4 +72,9 @@
   "ssh": [],
   // Keep WireGuard on the fixed port 41641 (firewall rule).
   "randomizeClientPort": false,
+  // The server sits on a datacenter network: no captive portal to detect. Its tailscaled
+  // probes went to port 80 of the DERP servers and were counted as egress denials.
+  "nodeAttrs": [
+    {"target": [{{ tags.server | tojson }}], "attr": ["disable-captive-portal-detection"]},
+  ],
 }
