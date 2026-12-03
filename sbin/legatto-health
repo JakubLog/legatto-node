@@ -381,7 +381,8 @@ def gather(now: datetime) -> dict[str, str | None]:
             value = as_int(intake.get(src))
             raw[key] = ERR if value is None else str(value)
     publish = status_file("publish")
-    if publish is not None:
+    if publish is not None and not (publish.get("state") == "idle" and publish.get("last_ok_at") is None):
+        # "idle" without last_ok_at: the MP has never published the site; no age to report.
         age = age_seconds(publish.get("last_ok_at"), now)
         raw["pub_age"] = ERR if age is None else str(age)
 

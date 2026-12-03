@@ -252,6 +252,14 @@ class HealthPayload(unittest.TestCase):
         for key in ("in_age", "in_q", "in_fail", "pub_age", "cert", "egress", "eg_deny", "bg", "lk"):
             self.assertNotIn(key, fields)
 
+    def test_site_never_published_has_no_pub_age(self) -> None:
+        self.box.put("publish", state="idle", last_ok_at=None)
+        payload = self.box.dry()
+        self.assertNotIn("pub_age", self.assert_clean(payload))
+        self.assertEqual(payload["status"], "up")
+        self.box.put("publish", state="failed", last_ok_at=None)
+        self.assertEqual(self.assert_clean(self.box.dry())["pub_age"], "ERR")
+
     def test_collect_writes_health_json(self) -> None:
         proc = self.box.run("collect")
         self.assertEqual(proc.returncode, 0, proc.stderr)
