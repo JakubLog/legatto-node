@@ -99,7 +99,7 @@ Z internetu na serwerze widać tylko Headscale: `443/tcp` (HTTPS i DERP), `3478/
 ### 3.1 Sieć i dostęp
 
 - **Firewall:** własna tabela nftables `inet legatto` z polityką drop. Nie korzysta z łańcucha `DOCKER-USER`; Docker zostaje przy backendzie iptables. Każda podmiana reguł idzie przez `legatto-fw-apply` z automatycznym wycofaniem po 120 s, jeśli nowe połączenie jej nie potwierdzi.
-- **Tailnet:** Headscale 0.29.7 na tym samym serwerze, własny DERP, MagicDNS w domenie `tn.<domena>`. Serwer jest węzłem z tagiem `tag:server`. Rejestracja urządzeń wyłącznie jednorazowymi kluczami pre-auth (ważność 30 min) z panelu biura. Rejestracja urządzenia wygasa po 180 dniach (`legatto_node_expiry`).
+- **Tailnet:** Headscale 0.29.8 na tym samym serwerze, własny DERP, MagicDNS w domenie `tn.<domena>`. Serwer jest węzłem z tagiem `tag:server`. Rejestracja urządzeń wyłącznie jednorazowymi kluczami pre-auth (ważność 30 min) z panelu biura. Rejestracja urządzenia wygasa po 180 dniach (`legatto_node_expiry`).
 - **Polityka ACL** (`headscale/acl.hujson.j2`, renderowana na serwerze przez `legatto-policy`):
   - `group:staff` → `app` (IPv4 serwera, `tcp/443`);
   - `tag:office-device` → `app` i `admin` (IPv6 serwera, `tcp/443`);

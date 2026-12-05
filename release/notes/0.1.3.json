@@ -1,0 +1,7 @@
+{
+  "type": "feature",
+  "sequence": 3,
+  "min_installed": "0.1.0",
+  "min_contract_version": 1,
+  "advisories": []
+}

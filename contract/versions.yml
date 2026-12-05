@@ -22,10 +22,13 @@ legatto_target_platform: linux/amd64
 # --- Debian packages installed with `apt install ./<file>.deb` ----------------------------
 legatto_debs:
   headscale:
-    version: "0.29.7"            # security release 2026-10-30; upgrade path one minor at a time
-    url: https://github.com/juanfont/headscale/releases/download/v0.29.7/headscale_0.29.7_linux_amd64.deb
-    sha256: d230c5fc8db06cf1868f4ec0077b89e5e2ccf3b22a3259efa6d080db2d5f921c
-    size: 20183728
+    # 0.29.8: peers carry their own capability version; with 0.29.7 a Tailscale 1.106 client
+    # (iOS office device, auto-updated) picked the hybrid ML-KEM handshake towards the 1.104
+    # server and never connected (headscale#3724, canary 2026-12-05).
+    version: "0.29.8"
+    url: https://github.com/juanfont/headscale/releases/download/v0.29.8/headscale_0.29.8_linux_amd64.deb
+    sha256: 11033dcbf681ff0d143fa1f4f9360ac69fe87d52e09228d4bd51c5d68577be50
+    size: 20184162
     upstream_signature: none     # Headscale publishes no signatures or attestations
     verified:
       - GitHub release asset digest (API)
