@@ -1,0 +1,31 @@
+---
+# Daily: the pinned Headscale + Tailscale of every office server against the newest stable
+# Tailscale client, which office phones and laptops install by themselves (tests/compat).
+# A red run means a client update is about to cut office devices off their server: pin a
+# fixed Headscale/Tailscale and release before the update reaches the offices.
+name: compat
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [contract/versions.yml, tests/compat/**, .github/workflows/compat.yml]
+  pull_request:
+    paths: [contract/versions.yml, tests/compat/**, .github/workflows/compat.yml]
+permissions: {}
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/compat (pinned and latest Tailscale client)
+        run: tests/compat/run.sh pinned latest
