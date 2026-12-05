@@ -38,17 +38,23 @@ cfg["dns"]["nameservers"] = {"global": []}
 cfg["policy"] = {"mode": "file", "path": "/etc/headscale/policy.hujson"}
 yaml.safe_dump(cfg, open("/etc/headscale/config.yaml", "w"))
 EOF
-  # One unreachable relay region: nodes on the container network connect directly.
-  cat > /etc/headscale/derp.yaml <<'EOF'
+  # No relay: one STUN-only node on this container (tests/compat/stun.py). Nodes on the
+  # container network connect directly; netcheck gets its STUN answer and does not rebind.
+  python3 /compat/stun.py "$ip" >/var/log/stun.log 2>&1 &
+  cat > /etc/headscale/derp.yaml <<EOF
 regions:
   900:
     regionid: 900
     regioncode: test
-    regionname: unreachable test relay
+    regionname: test STUN only
     nodes:
       - name: 900a
         regionid: 900
-        hostname: derp.invalid
+        hostname: compat-stun
+        ipv4: $ip
+        ipv6: none
+        stunport: 3478
+        stunonly: true
 EOF
   # Same shape as the office policy: office devices reach the server, never the reverse.
   cat > /etc/headscale/policy.hujson <<'EOF'
