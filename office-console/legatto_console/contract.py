@@ -111,7 +111,7 @@ TAG_OFFICE_DEVICE = "tag:office-device"  # contract: legatto_tailnet_tags.office
 TAG_SERVER = "tag:server"  # contract: legatto_tailnet_tags.server
 STATUS_FILES = (  # contract: legatto_status_files
     "update", "breakglass", "backup", "restore-test", "intake", "publish", "worker", "egress", "audit", "tls",
-    "health", "lockdown", "export",
+    "health", "lockdown", "export", "tailnet",
 )
 LOCKDOWN_REASON_MIN = 10  # legatto-lockdown: same limits as a break-glass reason
 LOCKDOWN_REASON_MAX = 500

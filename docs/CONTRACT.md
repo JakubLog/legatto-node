@@ -50,7 +50,7 @@ Wpis (jedna linia JSON, UTF-8):
 - `actor.kind`: `office-admin` (login konsoli, `node` = nazwa węzła z `tailscale whois`), `vendor` (konto `v-*`), `system` (`id` = nazwa narzędzia), `bootstrap`.
 - `params`: tylko dane techniczne. Bez treści spraw, nazwisk wyborców, e-maili, haseł, kodów TOTP i kluczy pre-auth. `reason` okna break-glass jest dozwolony (tekst wpisany przez admina biura).
 - Kategorie (`cat` = prefiks `event` do pierwszej kropki): `legatto_audit.categories`. Zdarzenia obowiązkowe:
-  - net: `breakglass.enable|disable|shorten|expire|error|drift`, `ssh.login|logout|fail`, `sudo.command`, `admin.http`, `fw.apply|confirm|rollback`, `device.enroll|revoke`, `ansible.check|apply` (wpisy wywołuje playbook przez `legatto-audit append`);
+  - net: `breakglass.enable|disable|shorten|expire|error|drift`, `ssh.login|logout|fail`, `sudo.command`, `admin.http`, `fw.apply|confirm|rollback`, `device.enroll|revoke`, `device.unreachable` (`legatto-tailnet probe`, tylko przy zmianie zbioru `alarm`: `alarm`, `added`, `cleared`, `online`; best effort), `ansible.check|apply` (wpisy wywołuje playbook przez `legatto-audit append`);
   - updater: `update.fetched|verified|rejected|pending|approved|declined|installing|installed|rolled_back|rollback_failed|stale|clock_jump|autosecurity|attested|installed_yanked` (`installed_yanked` raz na zmianę stanu: zainstalowane wydanie zostało wycofane w indeksie);
   - console (pisze executor; konsola nie pisze audytu): `console.request`, `console.login`, `console.login_failed`, `console.contacts.set` (typ żądania w spoolu to `contacts.set`), `console.user.{add,remove,reset_totp,password,setup,setup_code,emergency_rotate}`, `console.recovery.{confirm,reset}`;
   - egress: `egress.applied|widening_held|denied` (`denied` zbiorczo, liczniki — bez nazw hostów spoza allowlisty);
@@ -151,6 +151,7 @@ Katalog `/var/lib/legatto/status/` (`0750 root:legatto-status`), pliki `<nazwa>.
 | `restore-test.json` | ops | `state` (`ok\|fail\|none`), `mode` (`local\|hetzner`), `last_run_at`, `hetzner_last_ok_at`, `duration_s`, `checks{<nazwa>:bool}` |
 | `export.json` | ops | `state` (`idle\|running\|ready\|failed`), `id`, `started_at`, `finished_at`, `bytes` — najnowszy eksport z `/var/lib/legatto/export/`; `ok` = `state` ≠ `failed`; nigdy hasło |
 | `health.json` | ops | `status` (`up\|down`), `msg` (dokładnie to, co poszło do centrali monitoringu), `fields{…}` |
+| `tailnet.json` | net | `online` (liczba węzłów `tag:office-device` online według Headscale), `reachable` (ile z nich odpowiedziało na ping TSMP przez WireGuard), `failing[]` (id węzłów bez odpowiedzi w tym przebiegu), `alarm[]` (id węzłów bez odpowiedzi w dwóch przebiegach z rzędu); bez nazw i adresów. `ok` = `alarm` pusty. Pisze `legatto-tailnet probe` (timer `legatto_units.tailnet_probe`, co 5 min); Headscale niedostępny → `online`/`reachable` = `null`, `alarm` z poprzedniego przebiegu |
 | `intake.json` | publicsite | `last_ok_at`, `backlog`, `failed`, `quarantined` |
 | `publish.json` | publicsite | `state`, `last_ok_at`, `deployment_id` |
 | `worker.json` | publicsite | `state`, `release`, `version_id`, `deployed_at` |
@@ -179,8 +180,9 @@ Szczegóły oczekujących wydań (changelog, różnica allowlisty egress) update
 | `egress`, `eg_deny` | `egress.json` | `^(observe\|enforce)$`, `^[0-9]{1,6}$` |
 | `in_age`, `in_q`, `in_fail`, `pub_age` | `intake.json`, `publish.json` | `^[0-9]{1,7}$` |
 | `lk` | `lockdown.json` | `^(n\|l\|b)$` (`normal`, `lockdown`, `blackbox`; inna wartość → `ERR`) |
+| `tn`, `tn_bad` | `tailnet.json` | `^[0-9]{1,3}/[0-9]{1,3}$` (`reachable/online`), `^[0-9]{1,3}$` (liczba węzłów w `alarm`); plik starszy niż 15 min → `ERR` |
 
-`status=down`, gdy: `sig=bad`; `upd` ∈ {`failed`,`rb`,`rej`,`vuln`,`stale`,`yanked`}; `chk_age` > 86400; kontener unhealthy; `bk_age` > 26 h; dysk > 90 %; `in_age` > 900; `cert` < 14; łańcuch audytu uszkodzony; `lk` ≠ `n` (blokada albo czarna skrzynka — to jest powiadomienie centrali; powód `lockdown` w `health.json`).
+`status=down`, gdy: `sig=bad`; `upd` ∈ {`failed`,`rb`,`rej`,`vuln`,`stale`,`yanked`}; `chk_age` > 86400; kontener unhealthy; `bk_age` > 26 h; dysk > 90 %; `in_age` > 900; `cert` < 14; łańcuch audytu uszkodzony; `lk` ≠ `n` (blokada albo czarna skrzynka — to jest powiadomienie centrali; powód `lockdown` w `health.json`); `tn_bad` ≥ 1 (urządzenie biura online w Headscale, ale bez sesji WireGuard z serwerem w dwóch próbach z rzędu; powód `tailnet`). Urządzenia offline nie są sprawdzane i nigdy nie dają alarmu.
 
 ### 4.6 CLI narzędzi hosta
 
@@ -222,7 +224,7 @@ Blokada (`legatto-lockdown`): każde `legatto-policy apply` wywołane przez `dis
 
 **`legatto-policy`** (net; root): `render`, `check`, `apply`, `assert [--expect normal|breakglass|lockdown|lockdown-breakglass|blackbox]`. Warianty (`/etc/legatto/policy/<wariant>.hujson`): `normal` (staff → crm, urządzenia biura → crm + admin), `breakglass` (+ `group:vendor` → ssh, admin), `lockdown` (CRM zamknięty dla wszystkich; urządzenia biura → admin), `lockdown-breakglass` (lockdown + okno dostawcy), `blackbox` (wyłącznie `group:vendor` → ssh; okno ignorowane). Aktywny wariant wynika z `/var/lib/legatto/lockdown/state.json` (brak pliku = `normal`; nieczytelny plik = kod 4, zainstalowana polityka zostaje) i stanu okna break-glass. `apply` sprawdza `headscale policy check` także dla wariantów, do których się wraca (bez okna, `normal`). Kody: 22 `headscale policy check` odrzucił politykę, 23 asercja PacketFilter nieudana.
 
-**`legatto-tailnet`** (net; root): `enroll --kind staff|office-device [--login L] --json` (wynik zawiera klucz pre-auth — tylko do pliku wyniku executora), `revoke --node-id N`, `staff-set --file F`, `nodes --json`. Kod 24: login lub węzeł nie istnieje.
+**`legatto-tailnet`** (net; root): `enroll --kind staff|office-device [--login L] --json` (wynik zawiera klucz pre-auth — tylko do pliku wyniku executora), `revoke --node-id N`, `staff-set --file F`, `nodes --json`, `probe [--json]` (timer: `tailscale ping --tsmp -c 1 --timeout 5s` do każdego węzła `tag:office-device` online, do 3 prób; TSMP odpowiada tailscaled urządzenia, więc działa mimo że polityka nie pozwala `tag:server` otwierać połączeń; stan poprzedniego przebiegu w `legatto_paths.tailnet/probe.json`; wynik = treść `tailnet.json` §4.4). Kod 24: login lub węzeł nie istnieje.
 
 **`legatto-fw-apply NEW` / `legatto-fw-confirm NEW` / `legatto-fw-rollback`** (net; root): bezpieczna podmiana reguł z rollbackiem po 120 s (`legatto_breakglass.fw_confirm_timeout_seconds`). Kod 25: `nft -c` odrzucił plik.
 

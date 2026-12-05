@@ -259,7 +259,7 @@ legatto_paths:
   breakglass: /var/lib/legatto/breakglass    # state.json, summaries/
   lockdown: /var/lib/legatto/lockdown        # 0700 root: state.json (authoritative), blackbox-<UTC>.tar.age
   lockdown_recipients: /etc/legatto/lockdown/recipients.txt  # 0644 root (Ansible): age1… black box recipients
-  tailnet: /var/lib/legatto/tailnet          # staff.json (from console)
+  tailnet: /var/lib/legatto/tailnet          # staff.json (from console), probe.json (0600 root: last failing nodes)
   features: /var/lib/legatto/office/features.json  # admin-controlled feature flags
   incident_contacts: /var/lib/legatto/office/contacts.json  # UODO/IOD contacts (U10), 0640 root:legatto-console
   egress_etc: /etc/legatto/egress            # pinned.json (Ansible); rendered proxy ACLs
@@ -328,6 +328,7 @@ legatto_units:
   breakglass_reconcile: legatto-breakglass-reconcile.timer
   audit_ssh: legatto-audit-ssh.service
   audit_verify: legatto-audit-verify.timer                  # every 5 min: verify chain -> status/audit.json
+  tailnet_probe: legatto-tailnet-probe.timer                # every 5 min: ping office devices -> status/tailnet.json
   # platform
   caddy: legatto-caddy.service
   acme: legatto-acme.timer
@@ -492,9 +493,9 @@ legatto_appliers: [sql-migrations, deb, binary, env-template, egress, systemd-un
 # --- Monitoring (Kuma-compatible push to the vendor monitoring hub, no PII) ------
 legatto_kuma_interval: 5min
 legatto_kuma_fields: [v, ch, sig, chk_age, upd, disk, ram, bk, bk_age, rt, err, ct, ctbad, bg, aseq, ahead,
-                      cert, egress, eg_deny, in_age, in_q, in_fail, pub_age, lk]
+                      cert, egress, eg_deny, in_age, in_q, in_fail, pub_age, lk, tn, tn_bad]
 legatto_status_files: [update, breakglass, backup, restore-test, intake, publish, worker, egress, audit, tls, health,
-                       lockdown, export]
+                       lockdown, export, tailnet]
 
 # --- Break-glass ----------------------------------------------------------------------
 legatto_breakglass:

@@ -190,6 +190,17 @@ def tailscale(argv):
         if argv[:2] == ["whois", "--json"]:
             print(json.dumps({"Node": {"ComputedName": "fake-node"}}))
             return 0
+        if argv[:1] == ["ping"]:
+            # ping_fail: addresses that never answer; ping_flaky: {address: unanswered pings before a pong}
+            address = argv[-1]
+            flaky = st.setdefault("ping_flaky", {})
+            if address in st.get("ping_fail", []) or flaky.get(address, 0) > 0:
+                if address in flaky:
+                    flaky[address] -= 1
+                print("no reply", file=sys.stderr)
+                return 1
+            print(f"pong from fake-node ({address}) via TSMP in 12ms")
+            return 0
     return 2
 
 

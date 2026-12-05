@@ -231,7 +231,7 @@ Szczegóły łańcucha wydań: §5.
 
 ```mermaid
 flowchart LR
-  status["/var/lib/legatto/status/*.json<br/>update, breakglass, backup, restore-test,<br/>intake, publish, worker, egress, audit, tls"]
+  status["/var/lib/legatto/status/*.json<br/>update, breakglass, backup, restore-test,<br/>intake, publish, worker, egress, audit, tls,<br/>lockdown, tailnet"]
   collect["legatto-health collect<br/>root, co 5 min"]
   hjson["status/health.json<br/>msg z allowlisty pól"]
   push["legatto-health push<br/>użytkownik legatto-mon"]
@@ -241,9 +241,10 @@ flowchart LR
   status --> collect --> hjson --> push --> proxy --> kuma
 ```
 
-- Payload (format Uptime Kuma push) składa się wyłącznie z pól `legatto_kuma_fields` (wersja, kanał, wynik podpisu, wiek sprawdzenia, stan aktualizacji, dysk, RAM, backup, test odtworzenia, liczba błędów, kontenery, break-glass, kotwica audytu, certyfikat, egress, liczniki formularza). Wartość niepasująca do wyrażenia z kontraktu zamienia się na `ERR`. Treść logów nie jest czytana, liczona jest tylko liczba wpisów o priorytecie 0–3.
-- `status=down`, gdy m.in.: zły podpis wydania, nieudana instalacja lub rollback, brak udanego sprawdzenia wydań od ponad 24 h, kontener unhealthy, dump starszy niż 26 h, dysk > 90 %, kolejka formularza nieodebrana > 15 min, certyfikat < 14 dni, łańcuch audytu uszkodzony.
-- Centrala monitoringu to Cloudflare Worker dostawcy pod `status.legatto.pl`, zgodny z protokołem Uptime Kuma push: przyjmuje tylko klucze `legatto_kuma_fields`, token sprawdza po SHA-256, trzyma historię i kotwicę logu audytu (`aseq`/`ahead`) i alarmuje dostawcę przy zmianie stanu, ciszy dłuższej niż 15 min, zmianie wersji, break-glass i cofnięciu logu audytu. Podgląd floty jest tylko za Cloudflare Access. Codzienne podsumowanie o 06:00 UTC jest nadzorem samej centrali: jego brak oznacza jej awarię.
+- Payload (format Uptime Kuma push) składa się wyłącznie z pól `legatto_kuma_fields` (wersja, kanał, wynik podpisu, wiek sprawdzenia, stan aktualizacji, dysk, RAM, backup, test odtworzenia, liczba błędów, kontenery, break-glass, kotwica audytu, certyfikat, egress, liczniki formularza, tryb blokady, urządzenia biura osiągalne przez WireGuard). Wartość niepasująca do wyrażenia z kontraktu zamienia się na `ERR`. Treść logów nie jest czytana, liczona jest tylko liczba wpisów o priorytecie 0–3.
+- Push idzie przez internet, nie przez tailnet, więc centrala nie widzi sama, czy urządzenia biura dochodzą do serwera. Dlatego `legatto-tailnet probe` (co 5 min) wysyła ping TSMP do każdego urządzenia biura, które Headscale widzi online; urządzenie bez odpowiedzi w dwóch próbach z rzędu trafia do `tn_bad` (incydent 2026-12-05: telefon online, pingi disco działały, ale bez handshake WireGuard CRM był niedostępny przez ~28 h).
+- `status=down`, gdy m.in.: zły podpis wydania, nieudana instalacja lub rollback, brak udanego sprawdzenia wydań od ponad 24 h, kontener unhealthy, dump starszy niż 26 h, dysk > 90 %, kolejka formularza nieodebrana > 15 min, certyfikat < 14 dni, łańcuch audytu uszkodzony, blokada albo czarna skrzynka, urządzenie biura online bez połączenia WireGuard z serwerem.
+- Centrala monitoringu to Cloudflare Worker dostawcy pod `status.legatto.pl`, zgodny z protokołem Uptime Kuma push: przyjmuje tylko klucze `legatto_kuma_fields`, token sprawdza po SHA-256, trzyma historię i kotwicę logu audytu (`aseq`/`ahead`) i alarmuje dostawcę przy zmianie stanu, ciszy dłuższej niż 15 min, zmianie wersji, break-glass, blokadzie, urządzeniach biura bez połączenia z serwerem i cofnięciu logu audytu. Podgląd floty jest tylko za Cloudflare Access. Codzienne podsumowanie o 06:00 UTC jest nadzorem samej centrali: jego brak oznacza jej awarię.
 
 ### 4.5 Backup
 

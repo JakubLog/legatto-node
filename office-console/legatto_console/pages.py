@@ -127,7 +127,7 @@ STATUS_LABELS = {"update": "Aktualizacje", "breakglass": "Dostęp serwisowy", "b
                  "restore-test": "Test odtworzenia", "intake": "Formularz strony", "publish": "Publikacja strony",
                  "worker": "Worker strony", "egress": "Ruch wychodzący", "audit": "Dziennik audytu",
                  "tls": "Certyfikat TLS", "health": "Monitoring", "lockdown": "Tryb bezpieczeństwa",
-                 "export": "Eksport danych"}
+                 "export": "Eksport danych", "tailnet": "Urządzenia biura w sieci"}
 
 
 class View:
@@ -480,6 +480,11 @@ class View:
         elif name == "lockdown":
             add("Od", validate.local_display(d.get("since"), self.tz) if d.get("since") else "—")
             add("Czarna skrzynka", "gotowa do użycia" if d.get("blackbox_available") else "nieskonfigurowana")
+        elif name == "tailnet":
+            counts = ["—" if d.get(k) is None else d[k] for k in ("reachable", "online")]
+            add("Połączone / włączone", f"{counts[0]} / {counts[1]}")
+            if d.get("alarm"):
+                add("Bez połączenia z serwerem", f"{len(d['alarm'])} — dostawca dostał powiadomienie")
         elif name == "export":
             add("Stan", {"idle": "brak", "running": "w toku", "ready": "gotowy do pobrania", "failed": "nieudany"}
                 .get(d.get("state"), d.get("state", "—")))

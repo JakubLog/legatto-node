@@ -82,6 +82,8 @@ KUMA_FIELDS = (
     ("in_fail", _NUM7),
     ("pub_age", _NUM7),
     ("lk", r"^(n|l|b)$"),
+    ("tn", r"^[0-9]{1,3}/[0-9]{1,3}$"),
+    ("tn_bad", r"^[0-9]{1,3}$"),
 )
 FIELD_RE = {key: re.compile(expr) for key, expr in KUMA_FIELDS}
 ERR = "ERR"
@@ -93,7 +95,7 @@ DISK_MAX = 90
 IN_AGE_MAX = 900
 CERT_MIN_DAYS = 14
 # Reason codes stored in health.json (fixed set, never free text).
-REASONS = ("sig", "upd", "chk_age", "containers", "backup", "disk", "intake", "cert", "audit", "lockdown")
+REASONS = ("sig", "upd", "chk_age", "containers", "backup", "disk", "intake", "cert", "audit", "lockdown", "tailnet")
 LOCKDOWN_CODES = {"normal": "n", "lockdown": "l", "blackbox": "b"}
 
 KUMA_HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -390,6 +392,16 @@ def gather(now: datetime) -> dict[str, str | None]:
     if lockdown is not None:
         raw["lk"] = LOCKDOWN_CODES.get(lockdown.get("mode"), ERR)
 
+    tailnet = status_file("tailnet")
+    if tailnet is not None:
+        # A stopped probe (legatto-tailnet-probe.timer) must not keep reporting its last answer.
+        age = age_seconds(tailnet.get("ts"), now)
+        fresh = age is not None and age <= STALE_SECONDS
+        online, reachable = as_int(tailnet.get("online")), as_int(tailnet.get("reachable"))
+        alarm = tailnet.get("alarm")
+        raw["tn"] = f"{reachable}/{online}" if fresh and online is not None and reachable is not None else ERR
+        raw["tn_bad"] = str(len(alarm)) if fresh and isinstance(alarm, list) else ERR
+
     raw["_audit_ok"] = "1" if audit is not None and audit.get("chain_ok") is True else "0"
     return raw
 
@@ -440,6 +452,9 @@ def down_reasons(fields: dict[str, str], audit_ok: bool) -> list[str]:
         reasons.append("audit")
     if fields.get("lk") not in (None, "n"):
         reasons.append("lockdown")  # lockdown or black box (or an unreadable mode): notify the vendor hub
+    tn_bad = _num(fields, "tn_bad")
+    if tn_bad is not None and tn_bad >= 1:
+        reasons.append("tailnet")  # an online office device has had no WireGuard session for two probes
     return reasons
 
 

@@ -11,6 +11,10 @@
         users, removes nodes and users of dropped staff, applies the policy
   nodes [--json]
         node list for the console
+  probe [--json]
+        timer (legatto-tailnet-probe.timer, every 5 min): TSMP ping of every online
+        tag:office-device node over WireGuard -> status/tailnet.json; a node that
+        fails two runs in a row is in `alarm` (monitoring field tn_bad)
 
 Ansible only (break-glass window):
   vendors-set --file F --actor J     F = {"vendors":[v-<name>...]}: Headscale users of vendors
@@ -26,6 +30,7 @@ import argparse
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 if os.environ.get("LEGATTO_TEST_ROOT") and os.environ.get("LEGATTO_NET_LIB"):
     sys.path.insert(0, os.environ["LEGATTO_NET_LIB"])
@@ -37,6 +42,13 @@ STAFF_FILE = os.path.join(ln.TAILNET_DIR, "staff.json")
 LOCK = os.path.join(ln.RUN_DIR, "tailnet.lock")
 PREAUTH_TTL = "30m"  # contract: legatto_preauth_key_ttl
 MAX_INPUT_BYTES = 65536
+SYSTEM_ACTOR = {"kind": "system", "id": "legatto-tailnet"}
+PROBE_STATE = os.path.join(ln.TAILNET_DIR, "probe.json")
+PROBE_LOCK = os.path.join(ln.RUN_DIR, "tailnet-probe.lock")
+# The first TSMP ping may time out while the WireGuard session is set up; the next one answers.
+PROBE_ATTEMPTS = 3
+PROBE_TIMEOUT = "5s"
+PROBE_WORKERS = 8
 
 
 def load_staff() -> list:
@@ -227,6 +239,58 @@ def cmd_nodes(_args: argparse.Namespace) -> dict:
     return {"nodes": nodes}
 
 
+def node_order(node_id: str) -> int:
+    return int(node_id) if node_id.isdigit() else 0
+
+
+def ping_node(node: dict) -> bool:
+    """TSMP ping, carried inside WireGuard (direct or relayed over DERP): a pong proves a working
+    session. tailscaled of the device answers it although the policy never lets tag:server open a
+    connection. Disco pings alone (2026-12-05: online, disco OK, no handshake) prove nothing."""
+    address = node["ip4"] or node["ip6"]
+    if not address:
+        return False
+    for _ in range(PROBE_ATTEMPTS):
+        try:
+            proc = ln.run(["tailscale", "ping", "--tsmp", "-c", "1", "--timeout", PROBE_TIMEOUT, address],
+                          check=False, timeout=20)
+        except ln.ToolError:
+            continue
+        if proc.returncode == 0:
+            return True
+    return False
+
+
+def cmd_probe(_args: argparse.Namespace) -> dict:
+    with ln.FileLock(PROBE_LOCK):
+        state = ln.read_json(PROBE_STATE, default={})
+        state = state if isinstance(state, dict) else {}
+        previous = {i for i in state.get("failing") or [] if isinstance(i, str)}
+        alarm_before = sorted({i for i in state.get("alarm") or [] if isinstance(i, str)}, key=node_order)
+        try:
+            nodes = ln.headscale_nodes()
+        except ln.ToolError:
+            # Nothing to compare against: keep the last alarm (no false recovery), counts unknown.
+            ln.write_status("tailnet", False, {"online": None, "reachable": None, "failing": [],
+                                               "alarm": alarm_before})
+            raise
+        # Offline devices (phone off, Tailscale disabled) are never probed and never alarm.
+        online = [n for n in nodes if n["online"] and ln.TAG_OFFICE in n["tags"]]
+        with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+            answered = list(pool.map(ping_node, online))
+        failing = sorted((n["id"] for n, ok in zip(online, answered) if not ok), key=node_order)
+        alarm = [i for i in failing if i in previous]
+        if alarm != alarm_before:
+            ln.audit_best_effort("device", "device.unreachable", SYSTEM_ACTOR, {
+                "alarm": alarm, "added": [i for i in alarm if i not in alarm_before],
+                "cleared": [i for i in alarm_before if i not in alarm], "online": len(online)})
+        ln.write_json(PROBE_STATE, {"v": 1, "failing": failing, "alarm": alarm, "ts": ln.fmt_ts(ln.now())}, 0o600)
+        result = {"online": len(online), "reachable": len(online) - len(failing), "failing": failing,
+                  "alarm": alarm}
+        ln.write_status("tailnet", not alarm, result)
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="legatto-tailnet", description="tailnet membership")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -253,6 +317,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--login", required=True)
     p.add_argument("--actor", required=True)
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("probe")
+    p.add_argument("--json", action="store_true")
     return parser
 
 
@@ -262,7 +328,7 @@ def main(argv: list) -> int:
     except SystemExit as exc:
         return ln.EXIT_ARGS if exc.code else ln.EXIT_OK
     handlers = {"enroll": cmd_enroll, "revoke": cmd_revoke, "staff-set": cmd_staff_set, "nodes": cmd_nodes,
-                "vendors-set": cmd_vendors_set, "vendor-key": cmd_vendor_key}
+                "vendors-set": cmd_vendors_set, "vendor-key": cmd_vendor_key, "probe": cmd_probe}
     try:
         ln.require_root()
         result = handlers[args.cmd](args)

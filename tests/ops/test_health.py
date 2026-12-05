@@ -100,6 +100,7 @@ class Sandbox:
         self.put("publish", state="ok", last_ok_at=ts(timedelta(days=2)))
         self.put("lockdown", mode="normal", since=None, actor=None, reason=None, blackbox_available=True,
                  blackbox=None)
+        self.put("tailnet", online=2, reachable=2, failing=[], alarm=[])
 
     def run(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
         self.lines_file.write_text(str(self.journal_lines))
@@ -158,6 +159,7 @@ class HealthPayload(unittest.TestCase):
         self.assertEqual(fields["ahead"], "ab" * 8)
         self.assertEqual(fields["ram"], "50")
         self.assertEqual(fields["lk"], "n")
+        self.assertEqual((fields["tn"], fields["tn_bad"]), ("2/2", "0"))
         self.assertNotIn("ERR", payload["msg"])
 
     def test_application_log_with_pii_only_counts(self) -> None:
@@ -211,6 +213,8 @@ class HealthPayload(unittest.TestCase):
             ("lockdown", lambda b: b.put("lockdown", ok=False, mode="blackbox", since=ts(), reason="Incydent",
                                          blackbox_available=True, blackbox={"state": "sealed"})),
             ("lockdown", lambda b: b.put("lockdown", ok=False, mode="Jan Kowalski", since=ts())),
+            # an online office device without a WireGuard session in two probes in a row
+            ("tailnet", lambda b: b.put("tailnet", ok=False, online=2, reachable=1, failing=["3"], alarm=["3"])),
         ]
         for reason, mutate in cases:
             with self.subTest(reason=reason):
@@ -245,11 +249,29 @@ class HealthPayload(unittest.TestCase):
                 self.assertEqual(self.assert_clean(payload)["lk"], code)
                 self.assertEqual(payload["status"], "up" if code == "n" else "down")
 
+    def test_tailnet_fields(self) -> None:
+        # one failed probe is not an alarm yet
+        self.box.put("tailnet", online=2, reachable=1, failing=["3"], alarm=[])
+        payload = self.box.dry()
+        self.assertEqual(self.assert_clean(payload)["tn"], "1/2")
+        self.assertEqual(payload["status"], "up")
+        # a stopped probe timer must not keep reporting its last (good) answer
+        self.box.put("tailnet", online=2, reachable=2, failing=[], alarm=[])
+        doc = json.loads((self.box.status / "tailnet.json").read_text())
+        doc["ts"] = ts(timedelta(minutes=20))
+        (self.box.status / "tailnet.json").write_text(json.dumps(doc))
+        fields = self.assert_clean(self.box.dry())
+        self.assertEqual((fields["tn"], fields["tn_bad"]), ("ERR", "ERR"))
+        # headscale unreachable during the probe: counts unknown, the last alarm stays
+        self.box.put("tailnet", ok=False, online=None, reachable=None, failing=[], alarm=["3"])
+        payload = self.box.dry()
+        self.assertEqual((self.assert_clean(payload)["tn"], payload["status"]), ("ERR", "down"))
+
     def test_uninstalled_components_are_omitted(self) -> None:
-        for name in ("intake", "publish", "tls", "egress", "breakglass", "lockdown"):
+        for name in ("intake", "publish", "tls", "egress", "breakglass", "lockdown", "tailnet"):
             (self.box.status / f"{name}.json").unlink()
         fields = self.assert_clean(self.box.dry())
-        for key in ("in_age", "in_q", "in_fail", "pub_age", "cert", "egress", "eg_deny", "bg", "lk"):
+        for key in ("in_age", "in_q", "in_fail", "pub_age", "cert", "egress", "eg_deny", "bg", "lk", "tn", "tn_bad"):
             self.assertNotIn(key, fields)
 
     def test_site_never_published_has_no_pub_age(self) -> None:
