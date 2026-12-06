@@ -77,15 +77,24 @@ ONBOARDING_STEPS = (
 RECOVERY_STEPS = ("Informacja", "Kod TOTP", "Hasło i pliki", "Potwierdzenie", "Gotowe")
 
 FEATURE_INFO = {
-    "ai": ("Asystent AI", "Treść zapytań trafia do zewnętrznego dostawcy modelu AI (możliwy transfer poza UE). "
-                          "Włączaj tylko po decyzji administratora danych."),
+    "ai": ("Asystent AI", "Treść zapytań i dokumentów trafia do wybranego niżej dostawcy modelu AI. Włączaj tylko po "
+                          "decyzji administratora danych; zgoda dotyczy wyłącznie zaznaczonych dostawców."),
     "mcp": ("Serwer MCP", "Narzędzia AI na urządzeniach biura (Claude Code, Cursor, VS Code) łączą się z CRM w tailnecie. "
                           "Działa tylko przy włączonym asystencie AI."),
     "email": ("Powiadomienia e-mail", "Wysyłka e-maili z domeny biura przez dostawcę poczty."),
-    "getresponse": ("GetResponse", "Synchronizacja odbiorców newslettera z kontem GetResponse."),
+    "newsletter": ("Newsletter", "Wysyłka newslettera i synchronizacja odbiorców u wybranego niżej dostawcy; lista "
+                                 "odbiorców i treść wysyłek trafiają do zaznaczonych dostawców."),
     "push": ("Powiadomienia push", "Powiadomienia w przeglądarce przez usługi push producentów przeglądarek."),
     "ics": ("Kalendarze ICS", "Pobieranie zewnętrznych kalendarzy wyłącznie z hostów podanych niżej."),
     "hibp": ("Sprawdzanie haseł (HIBP)", "Sprawdza, czy hasło konta CRM wyciekło; wysyłany jest tylko fragment skrótu."),
+}
+
+# Providers of the features in contract.FEATURE_PROVIDERS: name, where the data goes.
+PROVIDER_INFO = {
+    "anthropic": ("Anthropic (USA)", "api.anthropic.com; dane trafiają do USA (przekazanie poza EOG)."),
+    "mistral": ("Mistral AI (UE, Francja)", "api.mistral.ai; dane przetwarzane w UE."),
+    "getresponse": ("GetResponse", "api.getresponse.com; odbiorcy i treść wysyłek u operatora GetResponse."),
+    "resend": ("Resend (USA)", "api.resend.com; odbiorcy i treść wysyłek trafiają do USA (przekazanie poza EOG)."),
 }
 
 PENDING_STATE = {
@@ -741,6 +750,18 @@ class View:
                                       "Zapisz listę hostów", style="secondary", busy="Zapisywanie…", back=back)
                 else:
                     inner += textarea
+            elif name in contract.FEATURE_PROVIDERS:
+                stored = doc.get(f"{name}_providers")
+                chosen = [p for p in contract.FEATURE_PROVIDERS[name] if isinstance(stored, list) and p in stored]
+                boxes = self.provider_boxes(name, chosen)
+                if enabled:
+                    active = ", ".join(PROVIDER_INFO[p][0] for p in chosen) or "brak (ruch zablokowany)"
+                    extra = (f"<p>Dostawcy z Twoją zgodą: {h(active)}</p>"
+                             + self.form("funkcje", f'<input type="hidden" name="feature" value="{h(name)}">'
+                                                    '<input type="hidden" name="enabled" value="true">' + boxes,
+                                         "Zapisz dostawców", style="secondary", busy="Zapisywanie…", back=back))
+                else:
+                    inner += boxes
             rows.append(f'<div class="toggle-row"><div class="t"><strong>{h(label)}</strong> '
                         + self.badge(("włączone" if enabled else "wyłączone")
                                      + (" domyślnie" if back and back.startswith("start/") else ""),
@@ -750,6 +771,18 @@ class View:
                                     style="danger" if enabled else "secondary",
                                     busy="Wyłączanie…" if enabled else "Włączanie…", back=back) + "</div>")
         return "".join(rows)
+
+    @staticmethod
+    def provider_boxes(feature: str, chosen: list[str]) -> str:
+        """Checkboxes of a provider feature; web.act_feature reads <feature>_provider_<name>."""
+        boxes = "".join(
+            f'<label class="check"><input type="checkbox" name="{h(feature)}_provider_{h(p)}" value="1"'
+            f'{" checked" if p in chosen else ""}> <span><strong>{h(PROVIDER_INFO[p][0])}</strong>: '
+            f"{h(PROVIDER_INFO[p][1])}</span></label>"
+            for p in contract.FEATURE_PROVIDERS[feature])
+        return (f'<input type="hidden" name="{h(feature)}_providers" value="1">'
+                f'<fieldset class="providers"><legend>Dostawcy (zgoda na ruch wychodzący do każdego z nich)</legend>'
+                f"{boxes}</fieldset>")
 
     def features(self, doc: dict | None, egress: dict | None, widening: list[dict]) -> str:
         parts = []

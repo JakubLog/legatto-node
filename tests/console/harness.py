@@ -70,9 +70,10 @@ class ServerTree:
         with open(self._mk(contract.OFFICE_ENV), "w", encoding="utf-8") as handle:
             handle.write(f"LEGATTO_SLUG=example\nLEGATTO_OFFICE_TITLE=Biuro testowe\n"
                          f"LEGATTO_HOST_ADMIN={ADMIN_HOST}\nLEGATTO_TZ=Europe/Warsaw\n")
-        self.write_json(contract.FEATURES, {"v": 1, "updated_at": "2026-11-21T00:00:00Z",
+        self.write_json(contract.FEATURES, {"v": 2, "updated_at": "2026-11-21T00:00:00Z",
                                             "features": {n: n == "hibp" for n in contract.FEATURE_NAMES},
-                                            "ics_hosts": []}, mode=0o640, gid=self.gid)
+                                            "ics_hosts": [], "ai_providers": [], "newsletter_providers": []},
+                        mode=0o640, gid=self.gid)
         self.clock_offset = 0.0
         self.ex = executor.Executor(clock=self.now)
 

@@ -164,14 +164,14 @@ Panel → Kontakty incydentów: osoba zgłaszająca do UODO (wymagana), zastępc
 
 ## 8. Funkcje i co oznaczają dla danych
 
-Panel → Funkcje. Włączenie funkcji jest zgodą biura na ruch wychodzący do wskazanej usługi (serwer od razu dopisuje jej adresy do listy dozwolonych połączeń). Klucze API usług (Anthropic, Resend, GetResponse) wpisuje administrator w ustawieniach CRM; aplikacja przechowuje je w Vault bazy.
+Panel → Funkcje. Włączenie funkcji jest zgodą biura na ruch wychodzący do wskazanej usługi (serwer od razu dopisuje jej adresy do listy dozwolonych połączeń). Przy asystencie AI i newsletterze zgoda dotyczy konkretnego dostawcy: zaznaczasz dostawców, a serwer otwiera ruch tylko do nich (funkcji nie da się włączyć bez zaznaczenia choćby jednego). CRM pokazuje w integracjach tylko dostawców z Twoją zgodą. Klucze API usług (Anthropic, Mistral AI, Resend, GetResponse) wpisuje administrator w ustawieniach CRM; aplikacja przechowuje je w Vault bazy.
 
 | Funkcja | Domyślnie | Dokąd wychodzi ruch | Co to oznacza dla danych |
 |---|---|---|---|
-| Asystent AI (`ai`) | wyłączone | `api.anthropic.com` | treść zapytań i przetwarzanych dokumentów trafia do dostawcy modelu w USA (transfer poza EOG); możliwe dane szczególnych kategorii (art. 9 RODO). Włączaj tylko po decyzji administratora danych i ocenie podstawy transferu |
+| Asystent AI (`ai`) | wyłączone | zaznaczeni dostawcy: Anthropic `api.anthropic.com`, Mistral AI `api.mistral.ai` | treść zapytań i przetwarzanych dokumentów trafia do dostawcy modelu: Anthropic — USA (transfer poza EOG), Mistral AI — UE (Francja); możliwe dane szczególnych kategorii (art. 9 RODO). Włączaj tylko po decyzji administratora danych i ocenie podstawy transferu |
 | Serwer MCP (`mcp`) | wyłączone | brak nowych adresów; działa tylko w sieci biura | narzędzia AI na urządzeniach biura (Claude Code, Cursor, VS Code, Claude Desktop z rozszerzeniem `.mcpb`) czytają CRM; dane trafiają do dostawcy modelu, z którego korzysta to narzędzie. Wymaga włączonego asystenta AI. claude.ai w przeglądarce i w aplikacji mobilnej nie jest obsługiwane |
 | Powiadomienia e-mail (`email`) | wyłączone | `api.resend.com` | treść powiadomień i adresy odbiorców przechodzą przez Resend (USA) |
-| GetResponse (`getresponse`) | wyłączone | `api.getresponse.com` | lista odbiorców newslettera i treść wysyłek u operatora GetResponse |
+| Newsletter (`newsletter`) | wyłączone | zaznaczeni dostawcy: GetResponse `api.getresponse.com`, Resend `api.resend.com` | lista odbiorców newslettera i treść wysyłek u wybranego dostawcy; Resend — USA (transfer poza EOG) |
 | Powiadomienia push (`push`) | wyłączone | usługi push Google, Mozilla, Apple, Microsoft | treść powiadomienia przechodzi przez usługę producenta przeglądarki |
 | Kalendarze ICS (`ics`) | wyłączone | tylko hosty wpisane przez biuro | serwer pobiera kalendarze z tych hostów; operator hosta widzi adres serwera |
 | Sprawdzanie haseł HIBP (`hibp`) | **włączone** | `api.pwnedpasswords.com` | wysyłany jest tylko 5-znakowy prefiks skrótu hasła (k-anonimowość) |

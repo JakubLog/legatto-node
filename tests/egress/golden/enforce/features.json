@@ -1,13 +1,15 @@
 {
+  "ai_providers": [],
   "features": {
     "ai": false,
     "email": false,
-    "getresponse": false,
     "hibp": true,
     "ics": false,
     "mcp": false,
+    "newsletter": false,
     "push": false
   },
   "ics_hosts": [],
-  "v": 1
+  "newsletter_providers": [],
+  "v": 2
 }

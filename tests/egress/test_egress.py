@@ -11,7 +11,9 @@ Environment:
 
 fixtures/role holds config.json, pinned.json and features.json as the
 deployment role renders them for the example office (the private deployment
-tooling checks that the role output still equals this fixture).
+tooling checks that the role output still equals this fixture). release-a is
+the reference release (manifest.egress version 2), release-v1 a release of
+contract 1 (version 1 data, still read for the installed release and rollback).
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ REPO = Path(os.environ.get("REPO", "/repo"))
 WORK = Path(os.environ.get("WORK", "/work"))
 TOOL = REPO / "egress" / "legatto-egress"
 FIXTURE = REPO / "tests" / "egress" / "fixtures" / "release-a"
+FIXTURE_V1 = REPO / "tests" / "egress" / "fixtures" / "release-v1"
 ROLE_OUT = REPO / "tests" / "egress" / "fixtures" / "role"
 GOLDEN = REPO / "tests" / "egress" / "golden"
 TARGET_IP = os.environ.get("TARGET_IP", "")
@@ -115,9 +118,11 @@ class Sandbox:
         self.cfg["mode"] = mode
         self.write_config()
 
-    def set_features(self, flags: dict, ics_hosts: list | None = None) -> None:
-        data = {"v": 1, "updated_at": "2026-11-21T10:00:00Z",
+    def set_features(self, flags: dict, ics_hosts: list | None = None, providers: dict | None = None) -> None:
+        data = {"v": 2, "updated_at": "2026-11-21T10:00:00Z",
                 "features": {**self.cfg["feature_defaults"], **flags}, "ics_hosts": ics_hosts or []}
+        for name in self.cfg["feature_providers"]:
+            data[f"{name}_providers"] = (providers or {}).get(name, [])
         Path(self.cfg["paths"]["features"]).write_text(json.dumps(data))
 
     def run(self, *args: str, user: int | None = None) -> subprocess.CompletedProcess:
@@ -135,6 +140,10 @@ class Sandbox:
 
 def fixture_egress() -> dict:
     return json.loads((FIXTURE / "manifest.json").read_text())["egress"]
+
+
+def fixture_egress_v1() -> dict:
+    return json.loads((FIXTURE_V1 / "manifest.json").read_text())["egress"]
 
 
 def load_base_table() -> None:
@@ -231,6 +240,34 @@ class DataTests(unittest.TestCase):
         eg = fixture_egress()
         eg["features"]["telemetry"] = {}
         self.assertEqual(self.validate(eg).returncode, 42, "unknown feature")
+        eg = fixture_egress()
+        eg["features"]["ai"]["providers"]["openai"] = {"app": [{"host": "api.openai.com", "port": 443,
+                                                                 "purpose": "x"}]}
+        self.assertEqual(self.validate(eg).returncode, 42, "unknown provider")
+        eg = fixture_egress()
+        eg["features"]["newsletter"] = eg["features"]["newsletter"]["providers"]["getresponse"]
+        self.assertEqual(self.validate(eg).returncode, 42, "provider feature without providers")
+        eg = fixture_egress()
+        eg["features"]["push"] = {"providers": {"fcm": eg["features"]["push"]}}
+        self.assertEqual(self.validate(eg).returncode, 42, "providers on a plain feature")
+        self.assertEqual(self.validate(fixture_egress_v1()).returncode, 42, "new release data must be version 2")
+
+    def test_features_file_rejected(self):
+        rel = self.sb.release(fixture_egress())
+        path = Path(self.sb.cfg["paths"]["features"])
+        role_doc = json.loads((ROLE_OUT / "features.json").read_text())
+        cases = {
+            "version 1": {**role_doc, "v": 1},
+            "unknown provider": {**role_doc, "ai_providers": ["openai"]},
+            "provider of another feature": {**role_doc, "newsletter_providers": ["mistral"]},
+            "providers not a list": {**role_doc, "ai_providers": "anthropic"},
+            "old feature name": {**role_doc, "features": {**role_doc["features"], "getresponse": True}},
+        }
+        for name, doc in cases.items():
+            with self.subTest(case=name):
+                path.write_text(json.dumps(doc))
+                res = self.sb.run("render", "--release-dir", str(rel), "--out", str(self.sb.root / "out"))
+                self.assertEqual(res.returncode, 42, res.stderr)
 
     def test_ip_in_ics_hosts_rejected(self):
         rel = self.sb.release(fixture_egress())
@@ -305,20 +342,70 @@ class RenderTests(unittest.TestCase):
         self.assertIn('resolver_addresses: ["9.9.9.9:53"]', cfg)
         self.assertIn('acl_file: "/etc/smokescreen/acl.yaml"', cfg)
 
-        self.sb.set_features({"push": True, "ics": True, "getresponse": True, "hibp": False},
-                             ["calendar.example.org"])
+        self.sb.set_features({"push": True, "ics": True, "newsletter": True, "hibp": False},
+                             ["calendar.example.org"], {"newsletter": ["getresponse"], "ai": ["mistral"]})
         out = self.render("enforce")
         app = (out / "proxy/app/acl.yaml").read_text()
         for name in ("fcm.googleapis.com", "*.push.apple.com", "calendar.example.org", "api.getresponse.com"):
             self.assertIn(f'"{name}"', app)
-        self.assertIn('"api.getresponse.com"', (out / "proxy/functions/acl.yaml").read_text())
+        self.assertNotIn("mistral", app, "a chosen provider of a disabled feature opens nothing")
+        functions = (out / "proxy/functions/acl.yaml").read_text()
+        self.assertIn('"api.getresponse.com"', functions)
+        self.assertNotIn("api.resend.com", functions, "only the chosen newsletter provider")
         self.assertIn("allowed_domains: []", (out / "proxy/auth/acl.yaml").read_text())
         nft = (out / "egress.nft").read_text()
         self.assertIn("ip saddr 172.30.255.4 tcp dport { 443 } accept", nft)
         self.assertNotIn("ip saddr 172.30.255.3 tcp", nft)
         allow = json.loads((out / "allowlist.json").read_text())
-        self.assertEqual(allow["features_active"], ["getresponse", "push", "ics"])
+        self.assertEqual(allow["features_active"], ["newsletter", "push", "ics"])
+        self.assertEqual(allow["providers_active"], {"newsletter": ["getresponse"]})
         self.assertNotIn("auth", allow["roles_active"])
+        sources = {(e["role"], e["host"]): e["sources"] for e in allow["entries"]}
+        self.assertEqual(sources[("functions", "api.getresponse.com")], ["feature:newsletter/getresponse"])
+        rendered = json.loads((out / "features.json").read_text())
+        self.assertEqual((rendered["v"], rendered["newsletter_providers"], rendered["ai_providers"]),
+                         (2, ["getresponse"], ["mistral"]))
+
+    def test_providers(self):
+        """Only hosts of the chosen providers of an enabled feature; none chosen = nothing opens."""
+        cases = [
+            ({"ai": True}, {"ai": ["mistral"]}, {"app": ["api.mistral.ai"]}, ["api.anthropic.com"]),
+            ({"ai": True}, {"ai": ["anthropic", "mistral"]}, {"app": ["api.anthropic.com", "api.mistral.ai"]}, []),
+            ({"ai": True}, {}, {}, ["api.anthropic.com", "api.mistral.ai"]),
+            ({"newsletter": True}, {"newsletter": ["resend"]}, {"functions": ["api.resend.com"]},
+             ["api.getresponse.com"]),
+        ]
+        for flags, providers, expect, absent in cases:
+            with self.subTest(flags=flags, providers=providers):
+                self.sb.set_features(flags, None, providers)
+                out = self.render("enforce")
+                text = {r: (out / f"proxy/{r}/acl.yaml").read_text() for r in ("app", "functions")}
+                for role, hosts in expect.items():
+                    for host in hosts:
+                        self.assertIn(f'"{host}"', text[role])
+                for host in absent:
+                    self.assertNotIn(host, text["app"] + text["functions"])
+
+    def test_release_v1_data(self):
+        """A contract 1 release: `getresponse` is newsletter/getresponse, `ai` is ai/anthropic."""
+        rel = self.sb.release(fixture_egress_v1(), version="1.3.0")
+        self.sb.set_features({"ai": True, "newsletter": True}, None,
+                             {"ai": ["anthropic"], "newsletter": ["getresponse"]})
+        out = self.sb.root / "out-v1"
+        res = self.sb.run("render", "--release-dir", str(rel), "--out", str(out), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        allow = json.loads((out / "allowlist.json").read_text())
+        self.assertEqual(allow["egress"]["features"]["newsletter"]["providers"]["getresponse"]["functions"][0]["host"],
+                         "api.getresponse.com")
+        sources = {(e["role"], e["host"]): e["sources"] for e in allow["entries"]}
+        self.assertEqual(sources[("app", "api.anthropic.com")], ["feature:ai/anthropic"])
+        self.assertEqual(sources[("functions", "api.getresponse.com")], ["feature:newsletter/getresponse"])
+        self.assertEqual(self.sb.run("check", "--dir", str(out)).returncode, 0)
+        self.sb.set_features({"ai": True}, None, {"ai": ["mistral"]})
+        res = self.sb.run("render", "--release-dir", str(rel), "--out", str(out), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("anthropic", (out / "proxy/app/acl.yaml").read_text(),
+                         "without consent for Anthropic the old ai entries stay closed")
 
     def test_check(self):
         out = self.render("observe")
@@ -379,13 +466,19 @@ class DiffTests(unittest.TestCase):
             eg["roles"]["app"] = [{"host": "*.mail.resend.com", "port": 443, "purpose": "wildcard"}]
 
         def disabled_feature(eg):
-            eg["features"]["ai"]["app"].append({"host": "files.anthropic.com", "port": 443, "purpose": "x"})
+            eg["features"]["ai"]["providers"]["anthropic"]["app"].append(
+                {"host": "files.anthropic.com", "port": 443, "purpose": "x"})
+
+        def new_provider_entry(eg):
+            eg["features"]["newsletter"]["providers"]["getresponse"]["app"].append(
+                {"host": "app.getresponse.com", "port": 443, "purpose": "x"})
 
         def feature_to_base(eg):
             eg["roles"]["app"].append({"host": "api.anthropic.com", "port": 443, "purpose": "now always on"})
 
         for name, change in {"host": add_host, "port": add_port, "role": add_role, "wildcard": wildcard,
-                             "disabled feature": disabled_feature, "feature to base": feature_to_base}.items():
+                             "disabled feature": disabled_feature, "provider entry": new_provider_entry,
+                             "feature to base": feature_to_base}.items():
             with self.subTest(case=name):
                 eg = fixture_egress()
                 change(eg)
@@ -397,6 +490,31 @@ class DiffTests(unittest.TestCase):
         disabled_feature(eg)
         _, out = self.diff(eg)
         self.assertFalse(out["added"][0]["active"], "ai is disabled by default")
+        self.assertEqual(out["added"][0]["source"], "feature:ai/anthropic")
+
+    def test_active_follows_chosen_providers(self):
+        self.sb.set_features({"newsletter": True}, None, {"newsletter": ["getresponse"]})
+        eg = fixture_egress()
+        for provider in ("getresponse", "resend"):
+            eg["features"]["newsletter"]["providers"][provider]["functions"].append(
+                {"host": f"extra.{provider}.example.org", "port": 443, "purpose": "x"})
+        rc, out = self.diff(eg)
+        self.assertEqual(rc, 40, out)
+        active = {r["source"]: r["active"] for r in out["added"]}
+        self.assertEqual(active, {"feature:newsletter/getresponse": True, "feature:newsletter/resend": False})
+
+    def test_from_release_v1(self):
+        """Contract 1 release -> version 2 data: only the new providers' entries are additions."""
+        rc, out = self.diff(fixture_egress(), old=self.sb.release(fixture_egress_v1(), "1.3.0"))
+        self.assertEqual(rc, 40, out)
+        self.assertEqual({(r["source"], r["role"], r["host"]) for r in out["added"]},
+                         {("feature:ai/mistral", "app", "api.mistral.ai"),
+                          ("feature:newsletter/resend", "app", "api.resend.com"),
+                          ("feature:newsletter/resend", "functions", "api.resend.com")})
+        self.assertEqual({(r["role"], r["host"]) for r in out["widening_entries"]},
+                         {("app", "api.mistral.ai"), ("functions", "api.resend.com")},
+                         "role app reaches api.resend.com already (base)")
+        self.assertEqual(out["removed"], [])
 
     def test_not_widening(self):
         eg = fixture_egress()
@@ -583,6 +701,85 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(out["roles_active"], ["host", "intake", "publish"])
 
 
+# --------------------------------------------------------------------------- migrate-features
+
+
+class MigrateTests(unittest.TestCase):
+    V1 = {"v": 1, "updated_at": "2026-11-30T08:00:00Z",
+          "features": {"ai": True, "mcp": False, "email": False, "getresponse": True, "push": False,
+                       "ics": True, "hibp": False},
+          "ics_hosts": ["calendar.example.org"]}
+
+    def setUp(self):
+        self.sb = Sandbox()
+        self.path = Path(self.sb.cfg["paths"]["features"])
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def write_v1(self, doc: dict) -> None:
+        self.path.write_text(json.dumps(doc))
+        os.chown(self.path, 0, TEST_GROUPS["legatto-console"])
+        self.path.chmod(0o640)
+
+    def migrate(self, *extra: str) -> tuple[int, dict]:
+        res = self.sb.run("migrate-features", "--json", "--actor", '{"kind":"vendor","id":"v-test"}', *extra)
+        return res.returncode, (json.loads(res.stdout) if res.stdout.strip() else {"stderr": res.stderr})
+
+    def test_keeps_every_consent(self):
+        self.write_v1(self.V1)
+        rc, out = self.migrate("--check")
+        self.assertEqual((rc, out["migrated"], out["check"]), (0, True, True), out)
+        self.assertEqual(json.loads(self.path.read_text())["v"], 1, "--check writes nothing")
+        rc, out = self.migrate()
+        self.assertEqual((rc, out["migrated"]), (0, True), out)
+        self.assertEqual(out["providers_active"], {"ai": ["anthropic"], "newsletter": ["getresponse"]})
+        doc = json.loads(self.path.read_text())
+        self.assertEqual(doc, {
+            "v": 2, "updated_at": "2026-11-30T08:00:00Z",
+            "features": {"ai": True, "mcp": False, "email": False, "newsletter": True, "push": False,
+                         "ics": True, "hibp": False},
+            "ics_hosts": ["calendar.example.org"], "ai_providers": ["anthropic"],
+            "newsletter_providers": ["getresponse"]})
+        st = self.path.stat()
+        self.assertEqual((st.st_mode & 0o777, st.st_uid, st.st_gid), (0o640, 0, TEST_GROUPS["legatto-console"]))
+        audit = [json.loads(line) for line in self.sb.audit_log.read_text().splitlines()]
+        self.assertEqual(audit[-1][:5], ["append", "--cat", "egress", "--event", "egress.features_migrated"])
+        rc, out = self.migrate()
+        self.assertEqual((rc, out["migrated"], out["reason"]), (0, False, "current"))
+        self.assertEqual(len(self.sb.audit_log.read_text().splitlines()), len(audit), "no second audit entry")
+        # The migrated file opens exactly what the version 1 flags opened.
+        rel = self.sb.release(fixture_egress())
+        out_dir = self.sb.root / "out"
+        res = self.sb.run("render", "--release-dir", str(rel), "--out", str(out_dir))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        app = (out_dir / "proxy/app/acl.yaml").read_text()
+        for host in ("api.anthropic.com", "api.getresponse.com", "calendar.example.org"):
+            self.assertIn(f'"{host}"', app)
+        self.assertNotIn("mistral", app)
+        self.assertNotIn("api.resend.com", (out_dir / "proxy/functions/acl.yaml").read_text())
+
+    def test_disabled_features_get_no_provider(self):
+        self.write_v1({**self.V1, "features": {**self.V1["features"], "ai": False, "getresponse": False}})
+        rc, out = self.migrate()
+        self.assertEqual((rc, out["migrated"]), (0, True), out)
+        doc = json.loads(self.path.read_text())
+        self.assertEqual((doc["features"]["newsletter"], doc["ai_providers"], doc["newsletter_providers"]),
+                         (False, [], []))
+
+    def test_refusals(self):
+        self.path.unlink()
+        self.assertEqual(self.migrate(), (0, {"path": str(self.path), "migrated": False, "reason": "missing"}))
+        for doc in ({**self.V1, "features": {**self.V1["features"], "telemetry": True}},
+                    {**self.V1, "features": {**self.V1["features"], "ai": "yes"}},
+                    {**self.V1, "v": 7}):
+            with self.subTest(doc=doc):
+                self.write_v1(doc)
+                self.assertEqual(self.migrate()[0], 42)
+                self.assertEqual(json.loads(self.path.read_text()), doc, "nothing written")
+        self.assertEqual(self.sb.run("migrate-features", user=65534).returncode, 4)
+
+
 # --------------------------------------------------------------------------- contract
 
 
@@ -618,6 +815,15 @@ class ContractTests(unittest.TestCase):
         self.assertIn(f"CONTRACT_ROLES = ({roles})  # contract: legatto_egress_roles", src)
         feats = ", ".join(f'"{f}"' for f in contract["legatto_feature_names"])
         self.assertIn(f"CONTRACT_FEATURES = ({feats})  # contract: legatto_feature_names", src)
+        self.assertEqual(cfg["feature_providers"], contract["legatto_feature_providers"])
+        self.assertIn(f"CONTRACT_FEATURE_PROVIDERS = {json.dumps(contract['legatto_feature_providers'])}  "
+                      "# contract: legatto_feature_providers", src)
+        # The release schema accepts exactly the contract's features and providers.
+        schema = json.loads((REPO / "release" / "schema" / "manifest.schema.json").read_text())
+        props = schema["properties"]["egress"]["properties"]["features"]["properties"]
+        self.assertEqual(list(props), contract["legatto_feature_names"])
+        for name, providers in contract["legatto_feature_providers"].items():
+            self.assertEqual(props[name]["properties"]["providers"]["propertyNames"]["enum"], providers)
         pinned = json.loads((ROLE_OUT / "pinned.json").read_text())["entries"]
         self.assertEqual(len(pinned), len(contract["legatto_egress_pinned"]))
 

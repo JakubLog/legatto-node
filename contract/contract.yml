@@ -15,7 +15,7 @@
 # here; they live in legatto-offices/inventories/<slug>/ and are listed in
 # legatto_office_required_vars below.
 
-legatto_contract_version: 1
+legatto_contract_version: 2
 
 # --- Per-office input variables (defined in the office inventory) -----------
 legatto_office_required_vars:
@@ -177,8 +177,13 @@ legatto_egress_pinned:
   - {role: host, host: download.docker.com, port: 443, purpose: docker-engine-updates}
 legatto_egress_modes: [observe, enforce]
 legatto_egress_roles: [host, app, auth, functions, intake, publish]
-legatto_feature_names: [ai, mcp, email, getresponse, push, ics, hibp]
-legatto_feature_defaults: {ai: false, mcp: false, email: false, getresponse: false, push: false, ics: false, hibp: true}
+legatto_feature_names: [ai, mcp, email, newsletter, push, ics, hibp]
+legatto_feature_defaults: {ai: false, mcp: false, email: false, newsletter: false, push: false, ics: false, hibp: true}
+# Features whose egress the office admin grants per provider (console: features.set
+# with <feature>_providers). features.json keeps the choice in <feature>_providers;
+# legatto-egress opens only the hosts of the chosen providers of an enabled feature,
+# the env templates receive the list as ${features:<feature>_providers}.
+legatto_feature_providers: {ai: [anthropic, mistral], newsletter: [getresponse, resend]}
 
 # --- Compose services ------------------------------------------------------------
 legatto_compose_services: [db, auth, rest, realtime, storage, functions, api-gw, app,

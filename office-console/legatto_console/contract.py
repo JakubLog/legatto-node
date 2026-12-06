@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 
-CONTRACT_VERSION = 1  # contract: legatto_contract_version
+CONTRACT_VERSION = 2  # contract: legatto_contract_version
 
 # --- Paths -------------------------------------------------------------------
 CONSOLE_APP = "/opt/legatto/console"  # contract: legatto_paths.console_app
@@ -100,7 +100,8 @@ SENSITIVE_RESULT_TTL_SECONDS = 600  # CONTRACT §4.3: sensitive results are dele
 ARCHIVE_RETENTION_DAYS = 30  # CONTRACT §4.3: archive retention
 
 # --- Other limits ---------------------------------------------------------------
-FEATURE_NAMES = ("ai", "mcp", "email", "getresponse", "push", "ics", "hibp")  # contract: legatto_feature_names
+FEATURE_NAMES = ("ai", "mcp", "email", "newsletter", "push", "ics", "hibp")  # contract: legatto_feature_names
+FEATURE_PROVIDERS = {"ai": ["anthropic", "mistral"], "newsletter": ["getresponse", "resend"]}  # contract: legatto_feature_providers
 BREAKGLASS_HOURS_MIN = 1  # contract: legatto_breakglass.hours_min
 BREAKGLASS_HOURS_MAX = 8  # contract: legatto_breakglass.hours_max
 BREAKGLASS_REASON_MIN = 10  # contract: legatto_breakglass.reason_min_chars

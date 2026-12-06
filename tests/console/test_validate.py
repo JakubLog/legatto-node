@@ -25,7 +25,10 @@ VALID = {
     "device.enroll": [{"kind": "office-device"}, {"kind": "staff", "login": "anna.nowak"}],
     "device.revoke": [{"node_id": "12"}],
     "staff.set": [{"staff": []}, {"staff": ["anna.nowak", "jan-kowalski", "ab"]}],
-    "features.set": [{"feature": "ai", "enabled": True}, {"feature": "hibp", "enabled": False},
+    "features.set": [{"feature": "ai", "enabled": True, "ai_providers": ["anthropic"]},
+                     {"feature": "ai", "enabled": False}, {"feature": "hibp", "enabled": False},
+                     {"feature": "newsletter", "enabled": True, "newsletter_providers": ["getresponse", "resend"]},
+                     {"feature": "newsletter", "enabled": False, "newsletter_providers": []},
                      {"feature": "ics", "enabled": True, "ics_hosts": ["kalendarz.example.pl"]},
                      {"feature": "ics", "enabled": False}],
     "recovery.generate": [{}],
@@ -70,6 +73,14 @@ INVALID = {
     "staff.set": [{"staff": "anna"}, {"staff": ["anna", "anna"]}, {"staff": ["Anna"]}, {"staff": ["x" * 42]},
                   {"staff": ["a" + str(i) for i in range(201)]}],
     "features.set": [{"feature": "tracking", "enabled": True}, {"feature": "ai", "enabled": "yes"},
+                     {"feature": "getresponse", "enabled": True},
+                     {"feature": "ai", "enabled": True}, {"feature": "ai", "enabled": True, "ai_providers": []},
+                     {"feature": "ai", "enabled": True, "ai_providers": ["openai"]},
+                     {"feature": "ai", "enabled": True, "ai_providers": ["getresponse"]},
+                     {"feature": "ai", "enabled": True, "ai_providers": "anthropic"},
+                     {"feature": "ai", "enabled": True, "ai_providers": ["mistral", "mistral"]},
+                     {"feature": "ai", "enabled": True, "newsletter_providers": ["resend"]},
+                     {"feature": "push", "enabled": True, "push_providers": ["fcm"]},
                      {"feature": "ai", "enabled": True, "ics_hosts": []},
                      {"feature": "ics", "enabled": True, "ics_hosts": []},
                      {"feature": "ics", "enabled": True, "ics_hosts": ["192.168.1.10"]},
@@ -131,6 +142,11 @@ class RequestTypes(unittest.TestCase):
         self.assertEqual(validate.params_for("staff.set", {"staff": ["b.b", "a.a"]}), {"staff": ["a.a", "b.b"]})
         self.assertEqual(validate.params_for("breakglass.disable", {}), {"reason": ""})
         approve = {"release": "1.5.0", "manifest_sha256": SHA}
+        self.assertEqual(validate.params_for("features.set", {"feature": "ai", "enabled": True,
+                                                              "ai_providers": ["mistral", "anthropic"]}),
+                         {"feature": "ai", "enabled": True, "ai_providers": ["anthropic", "mistral"]})
+        self.assertEqual(validate.params_for("features.set", {"feature": "ai", "enabled": False}),
+                         {"feature": "ai", "enabled": False})
         self.assertEqual(validate.params_for("update.approve", {**approve, "install_now": True}),
                          {**approve, "install_now": True})
         self.assertEqual(validate.params_for("update.approve", {**approve, "install_now": False}), approve)

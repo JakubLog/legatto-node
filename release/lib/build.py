@@ -647,9 +647,9 @@ class Build:
     def egress(self) -> Dict[str, Any]:
         base = rc.yaml_to_json(os.path.join(self.src, "bundle", "egress", "base.yml"))
         feats = rc.yaml_to_json(os.path.join(self.src, "bundle", "egress", "features.yml"))
-        if base.get("version") != 1 or feats.get("version") != 1:
-            raise rc.ReleaseError("bundle/egress: version musi być 1")
-        egress = {"version": 1, "roles": base.get("roles") or {}, "features": feats.get("features") or {}}
+        if base.get("version") != 2 or feats.get("version") != 2:
+            raise rc.ReleaseError("bundle/egress: version musi być 2 (manifest.egress.version)")
+        egress = {"version": 2, "roles": base.get("roles") or {}, "features": feats.get("features") or {}}
         tool = os.path.join(self.src, "egress", "legatto-egress")
         if not os.path.isfile(tool):
             raise rc.ReleaseError("brak egress/legatto-egress (walidator allowlisty)")

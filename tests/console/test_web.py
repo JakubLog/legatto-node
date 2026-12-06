@@ -477,6 +477,23 @@ class Pages(PanelCase):
         doc = harness.store.read_json(self.tree.p(contract.FEATURES))
         self.assertEqual(doc["ics_hosts"], ["kalendarz.example.pl", "sejm.example.pl"])
         self.assertTrue(doc["features"]["ics"])
+        _, _, html = b.request("GET", "/console/funkcje")
+        for name in ("ai_provider_anthropic", "ai_provider_mistral", "newsletter_provider_getresponse",
+                     "newsletter_provider_resend"):
+            self.assertIn(f'name="{name}"', html)
+        self.assertIn("Mistral AI (UE, Francja)", html)
+        before = self.spool_count()
+        self.action(b, "/console/funkcje", {"feature": "ai", "enabled": "true", "ai_providers": "1"})
+        _, _, html = b.request("GET", "/console/funkcje")
+        self.assertIn("co najmniej jednego dostawcę", html)
+        self.assertEqual(self.spool_count(), before, "no provider ticked: nothing reaches the executor")
+        self.action(b, "/console/funkcje", {"feature": "ai", "enabled": "true", "ai_providers": "1",
+                                            "ai_provider_mistral": "1"})
+        doc = harness.store.read_json(self.tree.p(contract.FEATURES))
+        self.assertEqual((doc["features"]["ai"], doc["ai_providers"]), (True, ["mistral"]))
+        _, _, html = b.request("GET", "/console/funkcje")
+        self.assertIn("Dostawcy z Twoją zgodą: Mistral AI (UE, Francja)", html)
+        self.assertIn('name="ai_provider_mistral" value="1" checked', html)
 
 
 class Setup(PanelCase):

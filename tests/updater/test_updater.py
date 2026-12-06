@@ -525,7 +525,7 @@ class IntegrityTests(Base):
     def test_pinned_egress_removed(self):
         self.bootstrap()
         r2 = self.next_release()
-        r2.egress = {"version": 1, "roles": {"app": [{"host": "api.resend.com", "port": 443, "purpose": "mail"}]},
+        r2.egress = {"version": 2, "roles": {"app": [{"host": "api.resend.com", "port": 443, "purpose": "mail"}]},
                      "features": {}}
         r2.build(self.m)
         self.m.index(2)

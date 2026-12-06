@@ -127,10 +127,11 @@ def allowed_signers(keys: Keys, release_a="release-a", release_b="release-b", ca
     return "\n".join(lines) + "\n"
 
 
-DEFAULT_EGRESS = {"version": 1,
+DEFAULT_EGRESS = {"version": 2,
                   "roles": {"host": [{"host": "updates.legatto.pl", "port": 443, "purpose": "updates"}],
                             "app": [{"host": "api.resend.com", "port": 443, "purpose": "mail"}]},
-                  "features": {"ai": {"app": [{"host": "api.anthropic.com", "port": 443, "purpose": "ai"}]}}}
+                  "features": {"ai": {"providers": {
+                      "anthropic": {"app": [{"host": "api.anthropic.com", "port": 443, "purpose": "ai"}]}}}}}
 
 UNIT_STACK = """[Unit]
 Description=Legatto stack

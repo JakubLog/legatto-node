@@ -184,10 +184,15 @@ class T2Render(unittest.TestCase):
 
     def test_values(self):
         app, auth, compose = self.env("app.env"), self.env("auth.env"), self.env("compose.env")
+        functions = self.env("functions.env")
         self.assertEqual(app["INSTANCE_MCP"], "on")
         self.assertEqual(app["INSTANCE_AI"], "off")
         self.assertEqual(app["INSTANCE_ICS"], "on")
         self.assertEqual(app["ICS_ALLOWED_HOSTS"], "calendar.example.org,ics.example.net")
+        self.assertEqual(app["AI_PROVIDERS"], "", "a feature that is off offers no provider")
+        for env in (app, functions):
+            self.assertEqual(env["INSTANCE_NEWSLETTER"], "on")
+            self.assertEqual(env["NEWSLETTER_PROVIDERS"], "getresponse,resend", "contract order")
         self.assertEqual(app["OAUTH_ISSUER"], "https://" + CRM)
         self.assertEqual(app["SUPABASE_ANON_KEY"], open("/etc/legatto/secrets/anon_key").read())
         self.assertEqual(auth["GOTRUE_PASSWORD_HIBP_ENABLED"], "false")
@@ -210,6 +215,17 @@ class T2Render(unittest.TestCase):
         self.assertEqual(len(errors), 7, errors)
         good = run([SECRETS, "render", "--check", "--templates", REPO + "/bundle/env"])
         self.assertEqual(good.returncode, 0, good.stderr)
+
+    def test_template_of_contract_1(self):
+        """Templates of a 0.1.x release (installed or rollback target) still render."""
+        old, out = "/tmp/v1-templates", "/tmp/v1-env"
+        os.makedirs(old, exist_ok=True)
+        with open(old + "/app.env.tmpl", "w") as fh:
+            fh.write("INSTANCE_GETRESPONSE=${feature:getresponse}\nGR=${feature_bool:getresponse}\n")
+        proc = run([SECRETS, "render", "--no-keys", "--templates", old, "--out", out])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rendered = open(out + "/app.env").read()
+        self.assertIn("INSTANCE_GETRESPONSE=on\nGR=true\n", rendered, "newsletter on with provider getresponse")
 
 
 # --- legatto-acme ---------------------------------------------------------------------------

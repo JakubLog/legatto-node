@@ -14,7 +14,8 @@
 #   - role: host | app | auth | functions | intake | publish.
 # Office-specific names (monitoring hub host, the MP's site) are not release
 # data: Ansible writes them to pinned.json / config.json on the server.
-version: 1
+# `version` is manifest.egress.version (the same in features.yml).
+version: 2
 roles:
   host:
     # legatto-update (root) -> signed index, manifests and artifacts.

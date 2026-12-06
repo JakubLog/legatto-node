@@ -385,7 +385,7 @@ flowchart LR
 - Kontenery nie mają trasy na zewnątrz (sieci `internal`); wychodzą tylko przez proxy swojej roli. Proxy roli z pustą listą działa, ale ma ACL odrzucający wszystko i brak reguły uplinku w nft.
 - DNS kontenerów wskazuje adres, pod którym nic nie odpowiada; Caddy i panel mają odcięty lokalny resolver (`IPAddressDeny`, `InaccessiblePaths`) **[VPS]**. Adres metadanych `169.254.169.254` jest zawsze odcięty.
 - Allowlista bazowa (`bundle/egress/base.yml`): host — `updates.legatto.pl`, `archive.ubuntu.com` i `security.ubuntu.com` (port 80), `download.docker.com`, `acme-v02.api.letsencrypt.org`, `api.cloudflare.com`; `app` — `api.resend.com` (e-maile Auth z domeny biura); `intake` i `publish` — `api.cloudflare.com`.
-- Funkcje opcjonalne (`bundle/egress/features.yml`) otwierają ruch dopiero po włączeniu w panelu: `ai` (`api.anthropic.com`), `email` (`api.resend.com`), `getresponse`, `push` (usługi push producentów przeglądarek), `ics` (hosty wpisane przez biuro), `hibp` (`api.pwnedpasswords.com`, domyślnie włączone). `mcp` nie otwiera żadnego hosta.
+- Funkcje opcjonalne (`bundle/egress/features.yml`) otwierają ruch dopiero po włączeniu w panelu: `ai` (dostawcy: Anthropic `api.anthropic.com`, Mistral AI `api.mistral.ai`), `email` (`api.resend.com`), `newsletter` (dostawcy: GetResponse `api.getresponse.com`, Resend `api.resend.com`; role `app` i `functions`), `push` (usługi push producentów przeglądarek), `ics` (hosty wpisane przez biuro), `hibp` (`api.pwnedpasswords.com`, domyślnie włączone). `mcp` nie otwiera żadnego hosta. Przy `ai` i `newsletter` biuro zaznacza dostawców (`features.json` → `<funkcja>_providers`); otwierane są tylko hosty zaznaczonych, a aplikacja dostaje listę w `AI_PROVIDERS` / `NEWSLETTER_PROVIDERS`.
 - Wpisy przypięte (`pinned.json`, renderowane przez rolę `egress`, nigdy z paczki): serwer wydań, centrala monitoringu, repozytoria Ubuntu. Wydanie, które próbuje je usunąć, jest odrzucane (kod 41).
 - Tryby: `observe` (loguje, nie blokuje; F2–F5) i `enforce` (blokuje; wymagany na produkcji). Tryb jest parametrem biura `legatto_egress_mode`.
 - Ograniczenie: ACL Smokescreena nie filtruje portów, więc proxy hosta dopuszcza porty 80 i 443 dla wszystkich hostów roli host; zbiór portów ogranicza nft.
@@ -413,7 +413,7 @@ flowchart TB
   subgraph b4["Podmioty trzecie"]
     hz["Hetzner: dysk, pamięć, konsola, backup"]
     cf["Cloudflare: strona, Worker, kolejka"]
-    ext["Resend, opcjonalnie Anthropic,<br/>GetResponse, usługi push"]
+    ext["Resend, opcjonalnie Anthropic / Mistral AI,<br/>GetResponse / Resend, usługi push"]
   end
 
   admin -->|"zgoda: break-glass, feature, egress"| exec

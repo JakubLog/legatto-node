@@ -113,6 +113,9 @@ summary:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 input.totp{width:8.5rem;letter-spacing:.3em;font-variant-numeric:tabular-nums;text-align:center;font-size:1.05rem}
 .check{display:flex;gap:.6rem;align-items:flex-start;font-weight:500;margin:.25rem 0 1rem;max-width:40rem}
 .check input{width:18px;height:18px;margin:.15rem 0 0;flex:none;accent-color:var(--primary)}
+fieldset.providers{border:0;padding:0;margin:.6rem 0 0;min-width:0}
+fieldset.providers legend{padding:0;margin-bottom:.4rem;font-size:.85rem;color:var(--muted)}
+fieldset.providers .check{margin:.2rem 0 .5rem}
 .actions{display:flex;flex-wrap:wrap;align-items:flex-end;gap:.65rem;margin-top:1rem}
 .actions .field{margin:0}
 .totp-field label{font-size:.82rem;color:var(--muted)}

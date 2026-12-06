@@ -2,7 +2,7 @@
   "schema": "legatto-release/1",
   "version": "1.4.0",
   "egress": {
-    "version": 1,
+    "version": 2,
     "roles": {
       "host": [
         {"host": "updates.legatto.pl", "port": 443, "purpose": "release server"},
@@ -22,12 +22,25 @@
       ]
     },
     "features": {
-      "ai": {"app": [{"host": "api.anthropic.com", "port": 443, "purpose": "Anthropic"}]},
+      "ai": {
+        "providers": {
+          "anthropic": {"app": [{"host": "api.anthropic.com", "port": 443, "purpose": "Anthropic"}]},
+          "mistral": {"app": [{"host": "api.mistral.ai", "port": 443, "purpose": "Mistral AI"}]}
+        }
+      },
       "mcp": {},
       "email": {"app": [{"host": "api.resend.com", "port": 443, "purpose": "notifications"}]},
-      "getresponse": {
-        "app": [{"host": "api.getresponse.com", "port": 443, "purpose": "GetResponse"}],
-        "functions": [{"host": "api.getresponse.com", "port": 443, "purpose": "GetResponse"}]
+      "newsletter": {
+        "providers": {
+          "getresponse": {
+            "app": [{"host": "api.getresponse.com", "port": 443, "purpose": "GetResponse"}],
+            "functions": [{"host": "api.getresponse.com", "port": 443, "purpose": "GetResponse"}]
+          },
+          "resend": {
+            "app": [{"host": "api.resend.com", "port": 443, "purpose": "Resend newsletter"}],
+            "functions": [{"host": "api.resend.com", "port": 443, "purpose": "Resend newsletter"}]
+          }
+        }
       },
       "push": {
         "app": [

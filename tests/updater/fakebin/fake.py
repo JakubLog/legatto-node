@@ -161,9 +161,12 @@ def triples(manifest_dir):
     out = set()
     for role, entries in eg["roles"].items():
         out |= {("base", role, e["host"], e["port"]) for e in entries}
-    for feat, roles in eg["features"].items():
-        for role, entries in roles.items():
-            out |= {("feature:" + feat, role, e["host"], e["port"]) for e in entries}
+    for feat, data in eg["features"].items():
+        scopes = ({"feature:%s/%s" % (feat, p): roles for p, roles in data["providers"].items()}
+                  if "providers" in data else {"feature:" + feat: data})
+        for scope, roles in scopes.items():
+            for role, entries in roles.items():
+                out |= {(scope, role, e["host"], e["port"]) for e in entries}
     return out
 
 

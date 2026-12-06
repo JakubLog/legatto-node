@@ -1,11 +1,12 @@
 # Kontrakt serwera biura
 
-Nazwy, ścieżki, formaty i interfejsy wspólne dla narzędzi działających na serwerze biura. Wartości (nazwy, adresy, porty, ścieżki, użytkownicy, jednostki) są w `contract/contract.yml`, przypięte wersje w `contract/versions.yml` — tu jest ich znaczenie i formaty wymiany danych. Kontrakt v1 (`legatto_contract_version: 1`). Numeracja sekcji jest stała, bo odwołuje się do niej kod (`CONTRACT §4.x`).
+Nazwy, ścieżki, formaty i interfejsy wspólne dla narzędzi działających na serwerze biura. Wartości (nazwy, adresy, porty, ścieżki, użytkownicy, jednostki) są w `contract/contract.yml`, przypięte wersje w `contract/versions.yml` — tu jest ich znaczenie i formaty wymiany danych. Kontrakt v2 (`legatto_contract_version: 2`). Numeracja sekcji jest stała, bo odwołuje się do niej kod (`CONTRACT §4.x`).
 
 ## 1. Zasady
 
 1. **Jedno źródło nazw.** Kod nie wpisuje na sztywno nazwy sieci, adresu, portu, ścieżki, użytkownika ani jednostki. Kod na serwerze (Python, szablony w paczce) dostaje je przez `/etc/legatto/office.env`, pliki konfiguracyjne instalowane przy wdrożeniu albo stałe w kodzie z komentarzem `# contract: legatto_paths.status` (testy sprawdzają zgodność ze `contract.yml`).
 2. **Zmiany kontraktu.** Zmiana niekompatybilna podbija `legatto_contract_version`, a manifest wydania wymagający nowego kontraktu ustawia `min_contract_version`.
+   - v2: funkcja `getresponse` → `newsletter`; `ai` i `newsletter` z wyborem dostawców (`legatto_feature_providers`, `features.json` w formacie 2, `manifest.egress.version: 2`). Wydania od tej zmiany mają `min_contract_version: 2`. Narzędzia hosta v2 czytają jeszcze dane wydań 0.1.x (kontrakt 1): `manifest.egress` w wersji 1 (`legatto-egress`) i `${feature:getresponse}` w szablonach env (`legatto-secrets`) — zainstalowane wydanie do czasu następnego i cel wycofania. Do usunięcia, gdy żadne biuro nie przechowuje wydania 0.1.x.
 5. **Narzędzia hosta** (updater, office-console, executor, break-glass, audyt, polityka ACL, egress, monitoring, pakiet odzyskiwania): Python 3.12, tylko biblioteka standardowa Ubuntu 24.04. Hasła: `hashlib.scrypt`. TOTP: RFC 6238 na `hmac` (SHA-1, 6 cyfr, krok 30 s, okno ±1 krok). Wyjątki:
    - `legatto-policy` renderuje `headscale/acl.hujson.j2` przez `python3-jinja2` z Ubuntu main, wyłącznie w `jinja2.sandbox.SandboxedEnvironment` z `StrictUndefined`; żadne inne narzędzie nie importuje jinja2;
    - `legatto-recovery-pack` woła binaria z APT noble universe: `age` (`age -p`, szyfrowanie pakietu) i `qrencode` (kody QR karty); `legatto-export` — `age` i `age-keygen` (eksport pod `age -p`, efemeryczny odbiorca X25519 dla zrzutu bazy). Działają tylko lokalnie na danych serwera, bez wejścia z sieci; universe nie ma gwarantowanych poprawek bezpieczeństwa bez Ubuntu Pro — ryzyko zaakceptowane z tego powodu.
@@ -53,7 +54,7 @@ Wpis (jedna linia JSON, UTF-8):
   - net: `breakglass.enable|disable|shorten|expire|error|drift`, `ssh.login|logout|fail`, `sudo.command`, `admin.http`, `fw.apply|confirm|rollback`, `device.enroll|revoke`, `device.unreachable` (`legatto-tailnet probe`, tylko przy zmianie zbioru `alarm`: `alarm`, `added`, `cleared`, `online`; best effort), `ansible.check|apply` (wpisy wywołuje playbook przez `legatto-audit append`);
   - updater: `update.fetched|verified|rejected|pending|approved|declined|installing|installed|rolled_back|rollback_failed|stale|clock_jump|autosecurity|attested|installed_yanked` (`installed_yanked` raz na zmianę stanu: zainstalowane wydanie zostało wycofane w indeksie);
   - console (pisze executor; konsola nie pisze audytu): `console.request`, `console.login`, `console.login_failed`, `console.contacts.set` (typ żądania w spoolu to `contacts.set`), `console.user.{add,remove,reset_totp,password,setup,setup_code,emergency_rotate}`, `console.recovery.{confirm,reset}`;
-  - egress: `egress.applied|widening_held|denied` (`denied` zbiorczo, liczniki — bez nazw hostów spoza allowlisty);
+  - egress: `egress.applied|widening_held|denied|features_migrated` (`denied` zbiorczo, liczniki — bez nazw hostów spoza allowlisty; `features_migrated` — jednorazowa konwersja `features.json` 1 → 2, z aktywnymi funkcjami i dostawcami);
   - ops: `backup.pgdump`, `backup.restore_test`, `backup.recovery_pack`, `backup.export` (`params.result` ∈ `start|ready|failed`, `id`; przy `ready` także `file`, `bytes`, `sha256`, `storage_files`, `duration_s`; przy `failed` — `error`; nigdy hasło);
   - lockdown (`legatto-lockdown`; audyt nie blokuje działania ochronnego — wpis po fakcie, best effort): `lockdown.enable` (`reason`, `sessions_revoked`, `breakglass_closed`, `policy_ok`), `lockdown.disable` (`reason`, `since`, `policy_ok`), `lockdown.blackbox` (`reason`, `office`, `previous_mode`), `lockdown.sealed` (`file`, `bytes`, `sha256`, `members`), `lockdown.seal_failed` (`error`, `file`), `lockdown.unseal` (`file`, `sha256`, `files`, `policy_ok`);
   - publicsite: `intake.quarantine`, `publish.deployed|failed`, `publish.worker_deployed|worker_failed|drift`.
@@ -107,7 +108,7 @@ Typy (`legatto_requests.types`) i parametry:
 | `device.enroll` | `kind` `staff`\|`office-device`, `login` (dla `staff`) | `legatto-tailnet enroll` → wynik z jednorazowym kluczem pre-auth (TTL 30 min) |
 | `device.revoke` | `node_id` | `legatto-tailnet revoke` |
 | `staff.set` | `staff`: lista loginów `^[a-z][a-z0-9.-]{1,40}$` | `legatto-tailnet staff-set` + `legatto-policy apply` |
-| `features.set` | `feature` ∈ `legatto_feature_names`, `enabled` bool, `ics_hosts` (dla `ics`) | zapis `features.json` + `legatto-egress apply` |
+| `features.set` | `feature` ∈ `legatto_feature_names`, `enabled` bool, `ics_hosts` (dla `ics`), `<feature>_providers` (dla funkcji z `legatto_feature_providers`: lista dostawców z katalogu; włączenie wymaga co najmniej jednego — zgoda na ruch wychodzący jest per dostawca) | zapis `features.json` + `legatto-egress apply` |
 | `recovery.generate` | — | `legatto-recovery-pack generate` |
 | `console.user.add` | `login`, `display_name` | nowy seed TOTP; wynik z URI `otpauth://` |
 | `console.user.remove` | `login` (nie ostatni aktywny) | |
@@ -232,7 +233,7 @@ Blokada (`legatto-lockdown`): każde `legatto-policy apply` wywołane przez `dis
 
 | Podkomenda | Działanie |
 |---|---|
-| `render --release-dir D --out DIR` | ACL Smokescreen (host i role), `egress.nft` z danych paczki, `features.json` i `pinned.json` |
+| `render --release-dir D --out DIR` | ACL Smokescreen (host i role), `egress.nft` z danych paczki, `features.json` i `pinned.json`. Funkcja z `legatto_feature_providers` otwiera tylko wpisy dostawców wybranych w `features.json` |
 | `check --dir DIR` | `nft -c`, walidacja ACL |
 | `diff --from D1 --to D2 --json` | różnica skutecznej allowlisty; wynik `{"widening":bool,"added":[…],"removed":[…]}` |
 | `apply --release-dir D` | render + check + atomowa podmiana + restart proxy |
@@ -241,6 +242,10 @@ Blokada (`legatto-lockdown`): każde `legatto-policy apply` wywołane przez `dis
 | `validate-data (--egress-json F \| --base F --features F)` | walidacja danych allowlisty przed złożeniem paczki (używa `release/build.sh`); wejście tylko JSON (`--egress-json`: manifest albo sam obiekt `egress`); YAML z `bundle/egress/` konwertuje CI (`yq`) — serwer nie ma parsera YAML |
 
 `apply` przyjmuje opcjonalny `--actor J` (zmiana z panelu: `features.set`). `pinned.json` nie jest w paczce: renderuje go rola `egress` z `legatto_egress_pinned`.
+
+`migrate-features [--check] [--actor J] [--json]` (root): konwersja `features.json` z formatu 1 (kontrakt 1) do 2 pod blokadą egress, bez utraty zgody: `getresponse` → `newsletter` z `newsletter_providers: ["getresponse"]`, gdy było włączone; włączone `ai` dostaje `ai_providers: ["anthropic"]` (dotychczasowy zasięg). Plik w formacie 2 i brak pliku — bez zmian. Wynik `{"migrated":bool,…}`; audyt `egress.features_migrated`. Woła rola `egress` po instalacji narzędzia, przed `apply`.
+
+`features.json` (`legatto_paths.features`, `0640 root:legatto-console`; pisze executor konsoli, startowy plik rola `egress`): `{"v":2,"updated_at":"<UTC>","features":{<legatto_feature_names>: bool},"ics_hosts":[…],"ai_providers":[…],"newsletter_providers":[…]}` (`<feature>_providers` dla każdej funkcji z `legatto_feature_providers`, nazwy z katalogu). Szablony env w paczce dostają `${feature:<nazwa>}`, `${feature_bool:<nazwa>}`, `${features:ics_hosts}` i `${features:<feature>_providers}` (lista po przecinku; pusta przy wyłączonej funkcji).
 
 Kody: 40 `diff` wykrył poszerzenie (updater wstrzymuje wydanie do zgody), 41 wydanie usuwa wpis z `pinned.json`, 42 walidacja nieudana, 43 `selftest` nieudany.
 

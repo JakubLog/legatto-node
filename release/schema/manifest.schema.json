@@ -166,7 +166,7 @@
       "additionalProperties": false,
       "required": ["version", "roles", "features"],
       "properties": {
-        "version": { "const": 1 },
+        "version": { "description": "2: features of legatto_feature_providers list their entries per provider.", "const": 2 },
         "roles": {
           "description": "Always-on entries per role.",
           "type": "object",
@@ -174,13 +174,39 @@
           "additionalProperties": { "$ref": "#/$defs/egress_entries" }
         },
         "features": {
-          "description": "Entries active only when the office admin enabled the feature.",
+          "description": "Entries active only when the office admin enabled the feature (contract legatto_feature_names); for ai and newsletter only those of the providers the admin chose (legatto_feature_providers).",
           "type": "object",
-          "propertyNames": { "$ref": "#/$defs/feature" },
-          "additionalProperties": {
-            "type": "object",
-            "propertyNames": { "$ref": "#/$defs/egress_role" },
-            "additionalProperties": { "$ref": "#/$defs/egress_entries" }
+          "additionalProperties": false,
+          "properties": {
+            "ai": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["providers"],
+              "properties": {
+                "providers": {
+                  "type": "object",
+                  "propertyNames": { "enum": ["anthropic", "mistral"] },
+                  "additionalProperties": { "$ref": "#/$defs/egress_role_map" }
+                }
+              }
+            },
+            "mcp": { "$ref": "#/$defs/egress_role_map" },
+            "email": { "$ref": "#/$defs/egress_role_map" },
+            "newsletter": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["providers"],
+              "properties": {
+                "providers": {
+                  "type": "object",
+                  "propertyNames": { "enum": ["getresponse", "resend"] },
+                  "additionalProperties": { "$ref": "#/$defs/egress_role_map" }
+                }
+              }
+            },
+            "push": { "$ref": "#/$defs/egress_role_map" },
+            "ics": { "$ref": "#/$defs/egress_role_map" },
+            "hibp": { "$ref": "#/$defs/egress_role_map" }
           }
         }
       }
@@ -277,7 +303,11 @@
       "maxLength": 255
     },
     "egress_role": { "enum": ["host", "app", "auth", "functions", "intake", "publish"] },
-    "feature": { "enum": ["ai", "mcp", "email", "getresponse", "push", "ics", "hibp"] },
+    "egress_role_map": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/egress_role" },
+      "additionalProperties": { "$ref": "#/$defs/egress_entries" }
+    },
     "egress_entries": {
       "type": "array",
       "uniqueItems": true,

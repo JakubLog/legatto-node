@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-CONTRACT_VERSION = 1  # contract: legatto_contract_version
+CONTRACT_VERSION = 2  # contract: legatto_contract_version
 
 # --- paths ----------------------------------------------------------------------
 P_OFFICE_ENV = "/etc/legatto/office.env"  # contract: legatto_paths.office_env

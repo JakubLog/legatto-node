@@ -8,23 +8,42 @@
 # that adds an entry to any feature, enabled or not, is still a widening and
 # waits for approval.
 #
+# Features in legatto_feature_providers (ai, newsletter) list their entries per
+# provider under `providers`; the admin consents per provider, so the server
+# opens only the providers chosen in features.json (<feature>_providers) of an
+# enabled feature. Every provider of the contract is listed.
+#
 # `ics` has no static hosts: the server adds the office's own list
 # (features.json -> ics_hosts, exact names, port 443) to role `app`.
 # `hibp` is enabled by default (legatto_feature_defaults).
-version: 1
+version: 2
 features:
   ai:
-    app:
-      - {host: api.anthropic.com, port: 443, purpose: "Anthropic API (PoliAI, OCR, reports)"}
+    providers:
+      anthropic:
+        app:
+          - {host: api.anthropic.com, port: 443, purpose: "Anthropic API (PoliAI, OCR, reports)"}
+      mistral:
+        app:
+          - {host: api.mistral.ai, port: 443, purpose: "Mistral AI API (PoliAI, OCR, reports)"}
   mcp: {}
   email:
     app:
       - {host: api.resend.com, port: 443, purpose: "Resend API: notification e-mails"}
-  getresponse:
-    app:
-      - {host: api.getresponse.com, port: 443, purpose: "GetResponse API (briefing)"}
-    functions:
-      - {host: api.getresponse.com, port: 443, purpose: "GetResponse API (getresponse-proxy function)"}
+  newsletter:
+    providers:
+      getresponse:
+        app:
+          - {host: api.getresponse.com, port: 443, purpose: "GetResponse API (briefing)"}
+        functions:
+          - {host: api.getresponse.com, port: 443, purpose: "GetResponse API (newsletter-proxy function)"}
+      resend:
+        # Role app also has api.resend.com in base.yml (Auth e-mails); the entry
+        # here records the newsletter use and is what opens role functions.
+        app:
+          - {host: api.resend.com, port: 443, purpose: "Resend API: newsletter (briefing)"}
+        functions:
+          - {host: api.resend.com, port: 443, purpose: "Resend API: newsletter (newsletter-proxy function)"}
   push:
     app:
       - {host: fcm.googleapis.com, port: 443, purpose: "Web Push: Chrome / Android (FCM)"}

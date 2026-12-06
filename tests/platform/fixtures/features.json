@@ -1,3 +1,4 @@
-{"v": 1, "updated_at": "2026-11-21T10:00:00Z",
- "features": {"ai": false, "mcp": true, "email": false, "getresponse": false, "push": false, "ics": true, "hibp": false},
- "ics_hosts": ["calendar.example.org", "ics.example.net"]}
+{"v": 2, "updated_at": "2026-11-21T10:00:00Z",
+ "features": {"ai": false, "mcp": true, "email": false, "newsletter": true, "push": false, "ics": true, "hibp": false},
+ "ics_hosts": ["calendar.example.org", "ics.example.net"],
+ "ai_providers": ["mistral"], "newsletter_providers": ["resend", "getresponse"]}

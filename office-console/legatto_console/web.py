@@ -872,9 +872,16 @@ class App:
         return "breakglass.disable", {"reason": self._text(form.get("reason", ""))}, {}
 
     def act_feature(self, form: dict, session: Session) -> tuple[str, dict, dict]:
-        params: dict[str, Any] = {"feature": form.get("feature", ""), "enabled": self._bool(form.get("enabled", ""))}
-        if params["feature"] == "ics" and "ics_hosts" in form:
+        feature = form.get("feature", "")
+        params: dict[str, Any] = {"feature": feature, "enabled": self._bool(form.get("enabled", ""))}
+        if feature == "ics" and "ics_hosts" in form:
             params["ics_hosts"] = self._lines(form["ics_hosts"])
+        # Provider checkboxes: the hidden <feature>_providers field marks that the list was sent
+        # (no box ticked = empty list), each ticked box is <feature>_provider_<name>=1.
+        list_key = f"{feature}_providers"
+        if feature in contract.FEATURE_PROVIDERS and list_key in form:
+            params[list_key] = [name for name in contract.FEATURE_PROVIDERS[feature]
+                                if form.get(f"{feature}_provider_{name}") == "1"]
         return "features.set", params, {}
 
     def act_enroll(self, form: dict, session: Session) -> tuple[str, dict, dict]:

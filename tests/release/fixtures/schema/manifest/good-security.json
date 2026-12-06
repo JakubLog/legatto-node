@@ -102,7 +102,33 @@
   ],
   "egress": {
     "features": {
+      "ai": {
+        "providers": {
+          "mistral": {
+            "app": [
+              {
+                "host": "api.mistral.ai",
+                "port": 443,
+                "purpose": "Mistral AI"
+              }
+            ]
+          }
+        }
+      },
       "mcp": {},
+      "newsletter": {
+        "providers": {
+          "resend": {
+            "functions": [
+              {
+                "host": "api.resend.com",
+                "port": 443,
+                "purpose": "Resend newsletter"
+              }
+            ]
+          }
+        }
+      },
       "push": {
         "app": [
           {
@@ -122,7 +148,7 @@
         }
       ]
     },
-    "version": 1
+    "version": 2
   },
   "expires": "2027-01-20T10:00:00Z",
   "functions": [

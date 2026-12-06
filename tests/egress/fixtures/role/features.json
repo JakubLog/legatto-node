@@ -1,14 +1,16 @@
 {
+  "ai_providers": [],
   "features": {
     "ai": false,
     "email": false,
-    "getresponse": false,
     "hibp": true,
     "ics": false,
     "mcp": false,
+    "newsletter": false,
     "push": false
   },
   "ics_hosts": [],
+  "newsletter_providers": [],
   "updated_at": "2026-11-21T10:00:00Z",
-  "v": 1
+  "v": 2
 }

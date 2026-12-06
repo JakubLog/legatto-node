@@ -6,7 +6,7 @@ the appliers are code, never manifest data.
 """
 
 TOOL = "legatto-update"  # contract: legatto_cli.update
-CONTRACT_VERSION = 1  # contract: legatto_contract_version
+CONTRACT_VERSION = 2  # contract: legatto_contract_version
 
 # --- paths ---------------------------------------------------------------
 OPT = "/opt/legatto"  # contract: legatto_paths.opt
@@ -76,7 +76,7 @@ BINARY_ALLOWLIST = ["caddy", "lego", "smokescreen"]  # contract: legatto_binary_
 DEB_ALLOWLIST = ["headscale", "tailscale"]  # contract: legatto_deb_allowlist
 APPLIERS = ["sql-migrations", "deb", "binary", "env-template", "egress", "systemd-unit", "caddy-site",  # contract: legatto_appliers
             "functions", "compose", "worker"]
-FEATURE_NAMES = ["ai", "mcp", "email", "getresponse", "push", "ics", "hibp"]  # contract: legatto_feature_names
+FEATURE_NAMES = ["ai", "mcp", "email", "newsletter", "push", "ics", "hibp"]  # contract: legatto_feature_names
 
 # --- office.env keys (section 4.1) ----------------------------------------------
 OFFICE_ENV_KEYS = ["LEGATTO_CONTRACT_VERSION", "LEGATTO_SLUG", "LEGATTO_ENV", "LEGATTO_OFFICE_TITLE",  # contract: legatto_office_env

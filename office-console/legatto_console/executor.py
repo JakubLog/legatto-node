@@ -47,6 +47,7 @@ LONG_TOOL_TIMEOUT = 1800  # update rollback and recovery pack
 TOOL_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8"}
 ARCHIVE_REDACT = ("scrypt",)  # params never kept in the archive
+FEATURES_FILE_VERSION = 2  # features.json format (CONTRACT §4.6, legatto-egress migrate-features)
 
 
 class Rejected(Exception):
@@ -616,6 +617,9 @@ class Executor:
             out = {"feature": params["feature"], "enabled": params["enabled"]}
             if "ics_hosts" in params:
                 out["ics_hosts_count"] = len(params["ics_hosts"])
+            for key in (f"{name}_providers" for name in contract.FEATURE_PROVIDERS):
+                if key in params:
+                    out[key] = params[key]  # provider names only: the egress consent being given
             return out
         allowed = ("hours", "release", "manifest_sha256", "not_before", "install_now", "to", "enabled", "kind",
                    "node_id", "login", "office")
@@ -789,13 +793,20 @@ class Executor:
             return Outcome("error", "precondition", "Brak pliku funkcji biura na serwerze. Zgłoś to dostawcy.")
         if not isinstance(doc, dict) or not isinstance(doc.get("features"), dict):
             return Outcome("error", "precondition", "Plik funkcji biura jest uszkodzony. Zgłoś to dostawcy.")
+        if doc.get("v") != FEATURES_FILE_VERSION:
+            return Outcome("error", "precondition", "Plik funkcji biura ma nieaktualny format (wymaga prac "
+                                                    "serwisowych dostawcy). Zgłoś to dostawcy.")
         feature, enabled = ctx.params["feature"], ctx.params["enabled"]
-        updated = {"v": 1, "updated_at": self.now_utc(),
+        updated = {"v": FEATURES_FILE_VERSION, "updated_at": self.now_utc(),
                    "features": {name: bool(doc["features"].get(name, False)) for name in contract.FEATURE_NAMES},
                    "ics_hosts": [h for h in doc.get("ics_hosts") or [] if isinstance(h, str)]}
+        for name, catalog in contract.FEATURE_PROVIDERS.items():
+            chosen = doc.get(f"{name}_providers")
+            updated[f"{name}_providers"] = [p for p in catalog if isinstance(chosen, list) and p in chosen]
         updated["features"][feature] = enabled
-        if "ics_hosts" in ctx.params:
-            updated["ics_hosts"] = ctx.params["ics_hosts"]
+        for key in ["ics_hosts"] + [f"{name}_providers" for name in contract.FEATURE_PROVIDERS]:
+            if key in ctx.params:
+                updated[key] = ctx.params[key]
         self.write_console_file(location, updated)
         rc, out, _ = self.run_tool(contract.CLI_EGRESS, ["apply", "--actor", ctx.actor_json, "--json"],
                                    timeout=LONG_TOOL_TIMEOUT)

@@ -3,8 +3,9 @@
 
 Mechanism lives on the host (installed by the Ansible role `egress` in a
 break-glass window); the signed release carries only data: `manifest.egress`
-with hostnames per role and per feature. This tool turns that data, the office
-feature flags and the Ansible-owned pinned entries into:
+with hostnames per role, per feature and, for features the office grants per
+provider, per provider. This tool turns that data, the office feature flags and
+chosen providers (features.json) and the Ansible-owned pinned entries into:
 
   * Smokescreen configs and ACLs: the host proxy (127.0.0.1:4750) and one
     proxy per container role (egress-<role>, compose);
@@ -42,7 +43,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 GENERATOR = f"legatto-egress {VERSION}"
 
 # contract: legatto_paths.egress_etc + "/config.json" (rendered by role egress)
@@ -95,7 +96,22 @@ ICS_PURPOSE = "office calendar (ICS) source"
 # Used only by validate-data, which runs on the release machine without
 # config.json; on the server the values come from config.json.
 CONTRACT_ROLES = ("host", "app", "auth", "functions", "intake", "publish")  # contract: legatto_egress_roles
-CONTRACT_FEATURES = ("ai", "mcp", "email", "getresponse", "push", "ics", "hibp")  # contract: legatto_feature_names
+CONTRACT_FEATURES = ("ai", "mcp", "email", "newsletter", "push", "ics", "hibp")  # contract: legatto_feature_names
+CONTRACT_FEATURE_PROVIDERS = {"ai": ["anthropic", "mistral"], "newsletter": ["getresponse", "resend"]}  # contract: legatto_feature_providers
+
+# manifest.egress format of new releases: features of legatto_feature_providers
+# hold {"providers": {provider: role map}}, the others a role map.
+EGRESS_VERSION = 2
+# Releases built for contract 1 (0.1.x) carry manifest.egress version 1: flat role
+# maps, `getresponse` instead of `newsletter`, `ai` meaning Anthropic. The installed
+# release, the source of a diff and a rollback target can be such a release, so
+# load_release reads it as version 2 data through this mapping. Remove together with
+# V1_FEATURE_NAMES once no office keeps a 0.1.x release.
+V1_FEATURE_NAMES = ("ai", "mcp", "email", "getresponse", "push", "ics", "hibp")
+V1_PROVIDER_FEATURES = {"ai": ("ai", "anthropic"), "getresponse": ("newsletter", "getresponse")}
+# features.json format (CONTRACT §4.6); migrate-features turns a version 1 file
+# (contract 1) into this version once, in the break-glass run of the egress role.
+FEATURES_FILE_VERSION = 2
 
 
 class EgressError(Exception):
@@ -194,6 +210,8 @@ class Config:
             self.roles: list[str] = list(raw["roles"])
             self.feature_names: list[str] = list(raw["feature_names"])
             self.feature_defaults: dict[str, bool] = dict(raw["feature_defaults"])
+            self.feature_providers: dict[str, list[str]] = {
+                name: list(providers) for name, providers in dict(raw["feature_providers"]).items()}
             self.ics_role: str = raw["ics_role"]
             self.office_entries: list[dict] = list(raw["office_entries"])
             self.paths: dict[str, str] = dict(raw["paths"])
@@ -214,6 +232,8 @@ class Config:
             raise precondition(f"{path}: mode {self.mode!r} not in {self.modes}")
         if set(self.container_proxies) | {"host"} != set(self.roles):
             raise precondition(f"{path}: container_proxies + host must equal roles")
+        if not set(self.feature_providers) <= set(self.feature_names):
+            raise precondition(f"{path}: feature_providers names a feature outside feature_names")
         for entry in self.office_entries:
             validate_entry(self, entry, "config office_entries")
 
@@ -302,24 +322,61 @@ def validate_role_map(cfg: Config | None, data: Any, where: str) -> dict[str, li
 
 
 def validate_egress(cfg: Config | None, egress: Any, where: str = "egress") -> dict:
-    """Validate a manifest.egress object; returns {"roles": …, "features": …}."""
+    """Validate a version 2 manifest.egress object; returns {"roles": …, "features": …}."""
     if not isinstance(egress, dict):
         raise invalid(f"{where}: must be an object")
     if set(egress) != {"version", "roles", "features"}:
         raise invalid(f"{where}: keys must be version, roles, features")
-    if egress["version"] != 1 or isinstance(egress["version"], bool):
-        raise invalid(f"{where}.version: must be 1")
+    if egress["version"] != EGRESS_VERSION or isinstance(egress["version"], bool):
+        raise invalid(f"{where}.version: must be {EGRESS_VERSION}")
     roles = validate_role_map(cfg, egress["roles"], f"{where}.roles")
     feats = egress["features"]
     if not isinstance(feats, dict):
         raise invalid(f"{where}.features: must be an object")
     names = cfg.feature_names if cfg else list(CONTRACT_FEATURES)
-    features: dict[str, dict[str, list[dict]]] = {}
-    for name, role_map in feats.items():
+    catalog = cfg.feature_providers if cfg else CONTRACT_FEATURE_PROVIDERS
+    features: dict[str, dict] = {}
+    for name, data in feats.items():
         if name not in names:
             raise invalid(f"{where}.features: unknown feature {name!r}")
-        features[name] = validate_role_map(cfg, role_map, f"{where}.features.{name}")
+        if name not in catalog:
+            features[name] = validate_role_map(cfg, data, f"{where}.features.{name}")
+            continue
+        if not isinstance(data, dict) or set(data) != {"providers"} or not isinstance(data["providers"], dict):
+            raise invalid(f"{where}.features.{name}: must be {{\"providers\": {{provider: role map}}}}")
+        providers: dict[str, dict[str, list[dict]]] = {}
+        for provider, role_map in data["providers"].items():
+            if provider not in catalog[name]:
+                raise invalid(f"{where}.features.{name}: unknown provider {provider!r}")
+            providers[provider] = validate_role_map(cfg, role_map, f"{where}.features.{name}.providers.{provider}")
+        features[name] = {"providers": providers}
     return {"roles": roles, "features": features}
+
+
+def upgrade_v1_egress(egress: Any, where: str) -> Any:
+    """manifest.egress version 1 (releases of contract 1) as version 2 data (V1_PROVIDER_FEATURES)."""
+    if not isinstance(egress, dict) or egress.get("version") != 1 or not isinstance(egress.get("features"), dict):
+        return egress
+    features: dict[str, Any] = {}
+    for name, role_map in egress["features"].items():
+        if name not in V1_FEATURE_NAMES:
+            raise invalid(f"{where}.features: unknown feature {name!r}")
+        if name in V1_PROVIDER_FEATURES:
+            feature, provider = V1_PROVIDER_FEATURES[name]
+            features[feature] = {"providers": {provider: role_map}}
+        else:
+            features[name] = role_map
+    return {**egress, "version": EGRESS_VERSION, "features": features}
+
+
+def feature_scopes(egress: dict) -> Iterable[tuple[str, str, str | None, dict[str, list[dict]]]]:
+    """(source, feature, provider or None, role map) of every feature entry group of validated egress."""
+    for name, data in egress["features"].items():
+        if "providers" in data:
+            for provider, role_map in data["providers"].items():
+                yield f"feature:{name}/{provider}", name, provider, role_map
+        else:
+            yield f"feature:{name}", name, None, data
 
 
 EMPTY_EGRESS: dict = {"roles": {}, "features": {}}
@@ -342,20 +399,57 @@ def load_release(cfg: Config, release_dir: str | None) -> tuple[str | None, dict
     version = manifest.get("version")
     if not isinstance(version, str) or not SEMVER_RE.match(version):
         raise invalid(f"{manifest_path}: bad version")
-    return version, validate_egress(cfg, manifest["egress"], f"{manifest_path}:egress")
+    where = f"{manifest_path}:egress"
+    return version, validate_egress(cfg, upgrade_v1_egress(manifest["egress"], where), where)
 
 
-def load_features(cfg: Config) -> tuple[dict[str, bool], list[str]]:
+class OfficeFeatures:
+    """features.json (version FEATURES_FILE_VERSION): flags, ICS hosts, chosen providers."""
+
+    def __init__(self, cfg: Config, flags: dict[str, bool], ics_hosts: list[str],
+                 providers: dict[str, list[str]]):
+        self.cfg = cfg
+        self.flags = flags
+        self.ics_hosts = ics_hosts
+        self.providers = providers
+
+    def active(self, feature: str, provider: str | None = None) -> bool:
+        """An enabled feature; for a provider feature also a provider the admin chose."""
+        if not self.flags.get(feature):
+            return False
+        return provider is None or provider in self.providers.get(feature, [])
+
+    @property
+    def names_active(self) -> list[str]:
+        return [f for f in self.cfg.feature_names if self.flags.get(f)]
+
+    @property
+    def providers_active(self) -> dict[str, list[str]]:
+        return {f: self.providers[f] for f in self.cfg.feature_providers if self.flags.get(f)}
+
+    def document(self) -> dict:
+        doc: dict[str, Any] = {"v": FEATURES_FILE_VERSION, "features": self.flags, "ics_hosts": self.ics_hosts}
+        for name in self.cfg.feature_providers:
+            doc[f"{name}_providers"] = self.providers[name]
+        return doc
+
+
+def load_features(cfg: Config) -> OfficeFeatures:
     path = cfg.p("features")
     try:
         raw = read_json(path, "features")
     except FileNotFoundError:
-        return dict(cfg.feature_defaults), []
-    if not isinstance(raw, dict) or raw.get("v") != 1:
-        raise invalid(f"{path}: expected {{\"v\":1,…}}")
+        return OfficeFeatures(cfg, dict(cfg.feature_defaults), [], {name: [] for name in cfg.feature_providers})
+    return parse_features(cfg, raw, path)
+
+
+def parse_features(cfg: Config, raw: Any, path: Path) -> OfficeFeatures:
+    if not isinstance(raw, dict) or raw.get("v") != FEATURES_FILE_VERSION:
+        raise invalid(f"{path}: expected {{\"v\":{FEATURES_FILE_VERSION},…}} (older file: legatto-egress migrate-features)")
     flags = raw.get("features")
     if not isinstance(flags, dict):
         raise invalid(f"{path}: features must be an object")
+    providers: dict[str, list[str]] = {}
     out = dict(cfg.feature_defaults)
     for name, value in flags.items():
         if name not in cfg.feature_names:
@@ -373,7 +467,61 @@ def load_features(cfg: Config) -> tuple[dict[str, bool], list[str]]:
             raise invalid(f"{path}: ics_hosts: {problem}")
         if h not in hosts:
             hosts.append(h)
-    return out, hosts
+    for name, catalog in cfg.feature_providers.items():
+        key = f"{name}_providers"
+        chosen = raw.get(key, [])
+        if not isinstance(chosen, list) or not all(isinstance(p, str) for p in chosen):
+            raise invalid(f"{path}: {key} must be a list of provider names")
+        unknown = sorted(set(chosen) - set(catalog))
+        if unknown:
+            raise invalid(f"{path}: {key}: unknown providers {unknown} (known: {catalog})")
+        providers[name] = [p for p in catalog if p in chosen]
+    return OfficeFeatures(cfg, out, hosts, providers)
+
+
+def migrate_features(cfg: Config, actor: dict, check_only: bool) -> dict:
+    """features.json version 1 (contract 1) -> version 2 without losing a consent.
+
+    `getresponse` becomes `newsletter` with newsletter_providers ["getresponse"] when it
+    was on; `ai` on keeps exactly its former reach with ai_providers ["anthropic"]
+    (V1_PROVIDER_FEATURES). A version 2 file is left alone. Run by the Ansible role
+    egress after it installed this tool and before `apply`.
+    """
+    path = cfg.p("features")
+    with locked(cfg):
+        try:
+            raw = read_json(path, "features")
+        except FileNotFoundError:
+            return {"path": str(path), "migrated": False, "reason": "missing"}
+        if isinstance(raw, dict) and raw.get("v") == FEATURES_FILE_VERSION:
+            parse_features(cfg, raw, path)
+            return {"path": str(path), "migrated": False, "reason": "current"}
+        if not isinstance(raw, dict) or raw.get("v") != 1 or not isinstance(raw.get("features"), dict):
+            raise invalid(f"{path}: neither version 1 nor version {FEATURES_FILE_VERSION}")
+        old = raw["features"]
+        flags: dict[str, Any] = {}
+        for name, value in old.items():
+            if name not in V1_FEATURE_NAMES:
+                raise invalid(f"{path}: unknown version 1 feature {name!r}")
+            flags[V1_PROVIDER_FEATURES[name][0] if name in V1_PROVIDER_FEATURES else name] = value
+        doc: dict[str, Any] = {"v": FEATURES_FILE_VERSION, "updated_at": raw.get("updated_at") or utc_now(),
+                               "features": flags, "ics_hosts": raw.get("ics_hosts", [])}
+        for name in cfg.feature_providers:
+            doc[f"{name}_providers"] = []
+        for v1_name, (name, provider) in V1_PROVIDER_FEATURES.items():
+            if old.get(v1_name) is True:
+                doc[f"{name}_providers"] = [provider]
+        migrated = parse_features(cfg, doc, path)
+        result = {"path": str(path), "migrated": True, "check": check_only,
+                  "features_active": migrated.names_active, "providers_active": migrated.providers_active}
+        if check_only:
+            return result
+        st = path.stat()
+        write_atomic(path, canonical(doc), st.st_mode & 0o777, st.st_gid)
+        audit(cfg, "egress.features_migrated", actor, {"from": 1, "to": FEATURES_FILE_VERSION,
+                                                       "features_active": result["features_active"],
+                                                       "providers_active": result["providers_active"]})
+    return result
 
 
 def load_pinned(cfg: Config) -> list[dict]:
@@ -390,9 +538,8 @@ def load_pinned(cfg: Config) -> list[dict]:
 # --------------------------------------------------------------------------- allowlist
 
 
-def effective_entries(cfg: Config, egress: dict, flags: dict[str, bool], ics_hosts: list[str],
-                      pinned: list[dict]) -> list[dict]:
-    """Union of base, enabled features, ICS hosts, office entries and pinned entries."""
+def effective_entries(cfg: Config, egress: dict, features: OfficeFeatures, pinned: list[dict]) -> list[dict]:
+    """Union of base, enabled features (chosen providers only), ICS hosts, office and pinned entries."""
     merged: dict[tuple[str, str, int], dict] = {}
 
     def add(role: str, host: str, port: int, purpose: str, source: str) -> None:
@@ -405,15 +552,18 @@ def effective_entries(cfg: Config, egress: dict, flags: dict[str, bool], ics_hos
     for role, entries in egress["roles"].items():
         for e in entries:
             add(role, e["host"], e["port"], e["purpose"], "base")
-    for name in cfg.feature_names:
-        if not flags.get(name):
+    order = {name: i for i, name in enumerate(cfg.feature_names)}
+    scopes = sorted(feature_scopes(egress), key=lambda s: (
+        order[s[1]], cfg.feature_providers.get(s[1], []).index(s[2]) if s[2] else 0))
+    for source, name, provider, role_map in scopes:
+        if not features.active(name, provider):
             continue
-        for role, entries in egress["features"].get(name, {}).items():
+        for role, entries in role_map.items():
             for e in entries:
-                add(role, e["host"], e["port"], e["purpose"], f"feature:{name}")
-        if name == "ics":
-            for h in ics_hosts:
-                add(cfg.ics_role, h, 443, ICS_PURPOSE, "feature:ics")
+                add(role, e["host"], e["port"], e["purpose"], source)
+    if features.active("ics"):
+        for h in features.ics_hosts:
+            add(cfg.ics_role, h, 443, ICS_PURPOSE, "feature:ics")
     for e in cfg.office_entries:
         add(e["role"], e["host"], e["port"], e["purpose"], "office")
     for e in pinned:
@@ -560,9 +710,9 @@ def nft_text(cfg: Config, release: str | None, roles: dict[str, list[dict]]) -> 
 
 def render(cfg: Config, release_dir: str | None, out: Path) -> dict:
     release, egress = load_release(cfg, release_dir)
-    flags, ics_hosts = load_features(cfg)
+    features = load_features(cfg)
     pinned = load_pinned(cfg)
-    entries = effective_entries(cfg, egress, flags, ics_hosts, pinned)
+    entries = effective_entries(cfg, egress, features, pinned)
     roles = by_role(cfg, entries)
     nft, warnings = nft_text(cfg, release, roles)
 
@@ -571,14 +721,15 @@ def render(cfg: Config, release_dir: str | None, out: Path) -> dict:
         "generator": GENERATOR,
         "release": release,
         "mode": cfg.mode,
-        "features_active": [f for f in cfg.feature_names if flags.get(f)],
+        "features_active": features.names_active,
+        "providers_active": features.providers_active,
         "roles_active": [r for r in cfg.roles if roles[r]],
         "entries": entries,
         "egress": egress,
     }
     files: dict[str, bytes] = {
         "allowlist.json": canonical(allowlist),
-        "features.json": canonical({"v": 1, "features": flags, "ics_hosts": ics_hosts}),
+        "features.json": canonical(features.document()),
         "pinned.json": canonical({"v": 1, "entries": pinned}),
         "egress.nft": nft.encode("utf-8"),
     }
@@ -594,7 +745,7 @@ def render(cfg: Config, release_dir: str | None, out: Path) -> dict:
         log(f"warning: {w}")
     return {"release": release, "mode": cfg.mode, "out": str(out), "files": sorted(files),
             "roles_active": allowlist["roles_active"], "features_active": allowlist["features_active"],
-            "entries": len(entries), "warnings": warnings}
+            "providers_active": allowlist["providers_active"], "entries": len(entries), "warnings": warnings}
 
 
 # --------------------------------------------------------------------------- check
@@ -631,7 +782,7 @@ def check(cfg: Config, d: Path) -> dict:
         raise invalid(f"{d}/allowlist.json: unsupported version")
     if allow.get("mode") != cfg.mode:
         raise invalid(f"{d}: rendered for mode {allow.get('mode')!r}, config says {cfg.mode!r}")
-    validate_egress(cfg, {"version": 1, **allow["egress"]}, f"{d}/allowlist.json:egress")
+    validate_egress(cfg, {"version": EGRESS_VERSION, **allow["egress"]}, f"{d}/allowlist.json:egress")
     entries = allow.get("entries")
     if not isinstance(entries, list):
         raise invalid(f"{d}/allowlist.json: entries missing")
@@ -689,23 +840,26 @@ def triples(egress: dict) -> dict[tuple[str, str, str, int], dict]:
     for role, entries in egress["roles"].items():
         for e in entries:
             out[("base", role, e["host"], e["port"])] = e
-    for name, role_map in egress["features"].items():
+    for source, _name, _provider, role_map in feature_scopes(egress):
         for role, entries in role_map.items():
             for e in entries:
-                out[(f"feature:{name}", role, e["host"], e["port"])] = e
+                out[(source, role, e["host"], e["port"])] = e
     return out
 
 
 def diff(cfg: Config, from_dir: str, to_dir: str) -> tuple[dict, int]:
     _, old = load_release(cfg, from_dir)
     new_version, new = load_release(cfg, to_dir)
-    flags, _ = load_features(cfg)
+    features = load_features(cfg)
     pinned = load_pinned(cfg)
     old_t, new_t = triples(old), triples(new)
     old_base = {(r, h, p) for (s, r, h, p) in old_t if s == "base"}
 
     def active(scope: str) -> bool:
-        return scope == "base" or bool(flags.get(scope.split(":", 1)[1]))
+        if scope == "base":
+            return True
+        name, _, provider = scope.split(":", 1)[1].partition("/")
+        return features.active(name, provider or None)
 
     def row(key: tuple[str, str, str, int]) -> dict:
         scope, role, host, port = key
@@ -930,12 +1084,13 @@ def apply(cfg: Config, release_dir: str | None, actor: dict) -> dict:
             shutil.rmtree(staging, ignore_errors=True)
         now = utc_now()
         state = {"v": 1, "release": rendered["release"], "mode": cfg.mode, "at": now, "ok": True,
-                 "roles_active": rendered["roles_active"], "features_active": rendered["features_active"]}
+                 "roles_active": rendered["roles_active"], "features_active": rendered["features_active"],
+                 "providers_active": rendered["providers_active"]}
         write_state(cfg, "applied.json", state)
         audit(cfg, "egress.applied", actor, {
             "release": rendered["release"], "mode": cfg.mode, "entries": rendered["entries"],
             "roles_active": rendered["roles_active"], "features_active": rendered["features_active"],
-            "restarted": changed,
+            "providers_active": rendered["providers_active"], "restarted": changed,
         })
         write_status(cfg, denied=None)
     return {**rendered, "applied_at": now, "restarted": changed, "notes": notes}
@@ -1301,9 +1456,9 @@ def validate_data(args: argparse.Namespace) -> dict:
         feats = read_json(Path(args.features), "features")
         if not isinstance(base, dict) or not isinstance(feats, dict):
             raise invalid("base and features must be objects")
-        if base.get("version") != 1 or feats.get("version") != 1:
-            raise invalid("base.version and features.version must be 1")
-        egress = {"version": 1, "roles": base.get("roles"), "features": feats.get("features")}
+        if base.get("version") != EGRESS_VERSION or feats.get("version") != EGRESS_VERSION:
+            raise invalid(f"base.version and features.version must be {EGRESS_VERSION}")
+        egress = {"version": EGRESS_VERSION, "roles": base.get("roles"), "features": feats.get("features")}
     v = validate_egress(None, egress)
     return {"ok": True, "roles": {r: len(e) for r, e in v["roles"].items()},
             "features": sorted(v["features"])}
@@ -1335,6 +1490,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("apply", help="render + check + atomic switch + proxy restart")
     s.add_argument("--release-dir", help="release directory (default: the current release)")
+    s.add_argument("--actor", help="audit actor JSON")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("migrate-features",
+                       help=f"convert features.json version 1 to version {FEATURES_FILE_VERSION} (keeps every consent)")
+    s.add_argument("--check", action="store_true", help="only report whether a migration is due")
     s.add_argument("--actor", help="audit actor JSON")
     s.add_argument("--json", action="store_true")
 
@@ -1374,12 +1535,16 @@ def main(argv: list[str] | None = None) -> int:
             result = validate_data(args)
             emit(args, result, "allowlist data valid")
             return EXIT_OK
-        if args.cmd in ("apply", "selftest") or (args.cmd == "status" and args.write):
+        if args.cmd in ("apply", "selftest", "migrate-features") or (args.cmd == "status" and args.write):
             require_root()
         cfg = Config(Path(args.config))
         if args.cmd == "render":
             result = render(cfg, args.release_dir, Path(args.out))
             emit(args, result, f"rendered {len(result['files'])} files to {args.out}")
+            return EXIT_OK
+        if args.cmd == "migrate-features":
+            result = migrate_features(cfg, parse_actor(args.actor), args.check)
+            emit(args, result, f"{result['path']}: " + ("migrated" if result["migrated"] else "nothing to migrate"))
             return EXIT_OK
         if args.cmd == "check":
             result = check(cfg, Path(args.dir))

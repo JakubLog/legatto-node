@@ -336,15 +336,35 @@ class Handlers(TreeCase):
         doc = store.read_json(self.tree.p(contract.FEATURES))
         self.assertTrue(doc["features"]["ics"])
         self.assertEqual(doc["ics_hosts"], ["kalendarz.example.pl"])
-        self.assertEqual(set(doc), {"v", "updated_at", "features", "ics_hosts"})
+        self.assertEqual(set(doc), {"v", "updated_at", "features", "ics_hosts", "ai_providers", "newsletter_providers"})
+        self.assertEqual(doc["v"], 2)
         st = os.stat(self.tree.p(contract.FEATURES))
         self.assertEqual((st.st_gid, st.st_mode & 0o777), (self.tree.gid, 0o640))
         self.assertEqual(self.last_argv(contract.CLI_EGRESS)[:2], ["apply", "--actor"])
+        res = self.call("features.set", {"feature": "ai", "enabled": True, "ai_providers": ["mistral"]})
+        self.assertEqual(res["status"], "ok")
+        doc = store.read_json(self.tree.p(contract.FEATURES))
+        self.assertEqual((doc["features"]["ai"], doc["ai_providers"], doc["ics_hosts"]),
+                         (True, ["mistral"], ["kalendarz.example.pl"]))
+        audit = [e for e in self.tree.audit_entries() if e.get("params", {}).get("feature") == "ai"]
+        self.assertEqual(audit[-1]["params"]["ai_providers"], ["mistral"])
+        # Turning a feature off keeps the choice for the next time; egress opens nothing while it is off.
+        self.assertEqual(self.call("features.set", {"feature": "ai", "enabled": False})["status"], "ok")
+        doc = store.read_json(self.tree.p(contract.FEATURES))
+        self.assertEqual((doc["features"]["ai"], doc["ai_providers"]), (False, ["mistral"]))
         before = Path(self.tree.p(contract.FEATURES)).read_bytes()
         self.tree.fake(contract.CLI_EGRESS, {"apply": {"rc": 42, "stdout": None}})
-        res = self.call("features.set", {"feature": "ai", "enabled": True})
+        res = self.call("features.set", {"feature": "newsletter", "enabled": True,
+                                         "newsletter_providers": ["getresponse", "resend"]})
         self.assertEqual(res["code"], "egress_invalid")
         self.assertEqual(Path(self.tree.p(contract.FEATURES)).read_bytes(), before)  # rolled back
+
+    def test_features_file_of_contract_1(self):
+        self.tree.write_json(contract.FEATURES, {"v": 1, "features": {"getresponse": True}, "ics_hosts": []},
+                             mode=0o640, gid=self.tree.gid)
+        res = self.call("features.set", {"feature": "push", "enabled": True})
+        self.assertEqual((res["status"], res["code"]), ("error", "precondition"))
+        self.assertEqual(self.tree.calls(contract.CLI_EGRESS), [])
 
     def test_recovery_pack_and_pruning(self):
         res = self.call("recovery.generate", {})

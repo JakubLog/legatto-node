@@ -21,7 +21,7 @@ Dostawca potwierdza zgłoszenie, ocenia je i wydaje poprawkę jako wydanie `secu
 | Dostawca Legatto | wytwórca oprogramowania i podmiot przetwarzający; podpisuje wydania, utrzymuje hosting wydań i monitoring; dostęp do serwera tylko w oknie od biura |
 | Hetzner | dostawca VPS i backupu; ma dysk, pamięć i kopie |
 | Cloudflare | hosting strony posła, Workera, kolejki (konto biura) i hostingu wydań (konto dostawcy) |
-| Usługi zewnętrzne | Resend (zawsze: e-maile logowania), opcjonalnie Anthropic, GetResponse, usługi push — tylko po włączeniu przez biuro |
+| Usługi zewnętrzne | Resend (zawsze: e-maile logowania), opcjonalnie Anthropic lub Mistral AI, GetResponse lub Resend (newsletter), usługi push — tylko po włączeniu przez biuro; przy AI i newsletterze tylko dostawcy zaznaczeni przez biuro |
 
 ## 3. Co dostawca może, a czego nie może bez zgody biura
 
@@ -68,10 +68,13 @@ Mechanizmy:
 | Usługa | Kiedy | Dane |
 |---|---|---|
 | Resend (USA) | **zawsze** — e-maile logowania do CRM (potwierdzenia, reset hasła) z domeny biura; dodatkowo powiadomienia, gdy biuro włączy `email` | adresy e-mail personelu, treść wiadomości systemowych i powiadomień |
-| Anthropic (USA) | tylko po włączeniu `ai` przez biuro | treść zapytań i dokumentów przetwarzanych przez asystenta; możliwe dane szczególnych kategorii (art. 9 RODO) |
-| GetResponse | tylko po włączeniu `getresponse` | odbiorcy i treść newslettera |
+| Anthropic (USA) | tylko po włączeniu `ai` z dostawcą Anthropic | treść zapytań i dokumentów przetwarzanych przez asystenta; możliwe dane szczególnych kategorii (art. 9 RODO) |
+| Resend (USA), newsletter | tylko po włączeniu `newsletter` z dostawcą Resend | odbiorcy i treść newslettera |
+| GetResponse | tylko po włączeniu `newsletter` z dostawcą GetResponse | odbiorcy i treść newslettera |
 | Usługi push (Google, Mozilla, Apple, Microsoft) | tylko po włączeniu `push` | treść powiadomień |
 | Cloudflare | zawsze (strona, Worker, kolejka) | szyfrogramy zgłoszeń i metadane techniczne; Cloudflare widzi adres IP wyborcy, do serwera trafia tylko jego skrót (limity) |
+
+Mistral AI (UE, Francja) — po włączeniu `ai` z dostawcą Mistral AI — dostaje treść zapytań i dokumentów (możliwe dane art. 9 RODO); dostawca z UE, przetwarzanie w UE, więc poza tabelą transferów.
 
 Decyzja o włączeniu funkcji z transferem należy do biura jako administratora danych (panel → Funkcje). Alternatywa dla Resend na później: AWS SES.
 

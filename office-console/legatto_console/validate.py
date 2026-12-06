@@ -262,10 +262,9 @@ def params_for(rtype: str, params: Any) -> dict[str, Any]:
         feature = p.get("feature")
         if feature not in contract.FEATURE_NAMES:
             raise Invalid("bad_params", "Nieznana funkcja.")
-        if feature == "ics":
-            _exact_keys(p, {"feature", "enabled"}, {"ics_hosts"})
-        else:
-            _exact_keys(p, {"feature", "enabled"})
+        list_key = "ics_hosts" if feature == "ics" else (
+            f"{feature}_providers" if feature in contract.FEATURE_PROVIDERS else None)
+        _exact_keys(p, {"feature", "enabled"}, {list_key} if list_key else set())
         out: dict[str, Any] = {"feature": feature, "enabled": boolean(p["enabled"], "enabled")}
         if feature == "ics":
             hosts = p.get("ics_hosts", [])
@@ -277,6 +276,19 @@ def params_for(rtype: str, params: Any) -> dict[str, Any]:
             if out["enabled"] and not names:
                 raise Invalid("bad_params", "Włączenie kalendarzy ICS wymaga co najmniej jednego hosta.")
             out["ics_hosts"] = sorted(names)
+        elif list_key:
+            # Consent to egress is per provider: enabling needs at least one chosen provider.
+            catalog = contract.FEATURE_PROVIDERS[feature]
+            chosen = p.get(list_key, [])
+            if not isinstance(chosen, list) or not all(isinstance(x, str) and x in catalog for x in chosen):
+                raise Invalid("bad_params", f"Pole {list_key} musi być listą dostawców spośród: {', '.join(catalog)}.")
+            if len(set(chosen)) != len(chosen):
+                raise Invalid("bad_params", "Lista dostawców zawiera powtórzenia.")
+            if out["enabled"] and not chosen:
+                raise Invalid("bad_params", "Zaznacz co najmniej jednego dostawcę: zgoda na ruch wychodzący "
+                                            "dotyczy konkretnego dostawcy.")
+            if list_key in p:
+                out[list_key] = [x for x in catalog if x in chosen]
         return out
     if rtype == "console.user.add":
         _exact_keys(p, {"login", "display_name"})
