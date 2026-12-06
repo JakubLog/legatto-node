@@ -215,7 +215,7 @@ class DataTests(unittest.TestCase):
     def test_rejected_entries(self):
         bad_hosts = ["1.2.3.4", "10.0.0.1", "2001:db8::1", "[::1]", "*.workers.dev", "*.com", "*.co.uk",
                      "*.s3.amazonaws.com", "API.resend.com", "api.resend.com:443", "a*.example.com",
-                     "*.*.example.com", "example", "http://api.resend.com"]
+                     "*.*.example.com", "example", "http://api.resend.com", "api.example.org\n"]
         for host in bad_hosts:
             with self.subTest(host=host):
                 eg = fixture_egress()
@@ -271,7 +271,7 @@ class DataTests(unittest.TestCase):
 
     def test_ip_in_ics_hosts_rejected(self):
         rel = self.sb.release(fixture_egress())
-        for host in ("192.0.2.10", "*.calendar.example.org", "Calendar.example.org"):
+        for host in ("192.0.2.10", "*.calendar.example.org", "Calendar.example.org", "calendar.example.org\n"):
             with self.subTest(host=host):
                 self.sb.set_features({"ics": True}, [host])
                 res = self.sb.run("render", "--release-dir", str(rel), "--out", str(self.sb.root / "out"))

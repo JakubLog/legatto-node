@@ -6,6 +6,8 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
+import subprocess
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +16,24 @@ from harness import ToolTestCase
 
 ACTOR = json.dumps({"kind": "system", "id": "legatto-test"})
 LOG = "var/log/legatto/audit.log"
+
+
+def vendor_uid() -> str:
+    """uid of v-jan; the test container is throw-away (same account as in test_breakglass)."""
+    subprocess.run(["groupadd", "-f", "legatto-ops"], check=True)
+    if subprocess.run(["id", "v-jan"], capture_output=True).returncode != 0:
+        subprocess.run(["useradd", "-M", "-G", "legatto-ops", "v-jan"], check=True)
+    return str(pwd.getpwnam("v-jan").pw_uid)
+
+
+def sudo_record(uid: str, message: str, exe: str | None = "/usr/bin/sudo", comm: str = "sudo") -> dict:
+    """A journald record as Ubuntu 24.04 stores a sudo 1.9.15 syslog line: _UID is the real uid of
+    the invoking user (not 0), _EXE/_COMM come from /proc and are missing when the sender is gone."""
+    record = {"_TRANSPORT": "syslog", "_UID": uid, "_GID": uid, "_COMM": comm, "SYSLOG_IDENTIFIER": "sudo",
+              "MESSAGE": message}
+    if exe is not None:
+        record["_EXE"] = exe
+    return record
 
 
 def canonical(obj: object) -> bytes:
@@ -189,8 +209,8 @@ class AuditTest(ToolTestCase):
             {"_SYSTEMD_UNIT": "ssh.service", "SYSLOG_IDENTIFIER": "sshd",
              "MESSAGE": "Accepted publickey for v-jan from 100.64.0.4 port 51234 ssh2: SK-ED25519 "
                         "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"},
-            {"SYSLOG_IDENTIFIER": "sudo",
-             "MESSAGE": "   v-jan : PWD=/home/v-jan ; USER=root ; COMMAND=/usr/bin/systemctl status headscale"},
+            sudo_record(vendor_uid(),
+                        "   v-jan : PWD=/home/v-jan ; USER=root ; COMMAND=/usr/bin/systemctl status headscale"),
             {"_SYSTEMD_UNIT": "ssh.service", "SYSLOG_IDENTIFIER": "sshd",
              "MESSAGE": "Failed publickey for v-ola from 100.64.0.9 port 40000 ssh2: ED25519 SHA256:zz"},
             {"_SYSTEMD_UNIT": "ssh.service", "SYSLOG_IDENTIFIER": "sshd",
@@ -207,6 +227,31 @@ class AuditTest(ToolTestCase):
         self.assertTrue(login["params"]["key_fp"].startswith("SHA256:"))
         self.assertEqual(entries[1]["params"]["command"], "/usr/bin/systemctl status headscale")
         self.assertTrue(os.path.exists(self.path("var/lib/legatto/audit")))
+
+    def test_ssh_follow_takes_sudo_lines_only_from_the_named_users_sudo(self) -> None:
+        # SYSLOG_IDENTIFIER and MESSAGE are chosen by the sender; _UID comes from the socket credentials.
+        uid = vendor_uid()
+        forged = " v-jan : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/usr/bin/forged"
+        nobody = str(pwd.getpwnam("nobody").pw_uid)
+        journal = [
+            sudo_record(nobody, forged, exe=None, comm="logger"),  # `logger -t sudo` from a service account
+            sudo_record(nobody, forged),  # same sender, exec'd sudo before journald read /proc
+            sudo_record(uid, forged, exe="/usr/bin/logger", comm="logger"),  # the vendor's own non-sudo process
+            {k: v for k, v in sudo_record(uid, forged).items() if k != "_UID"},
+            sudo_record("0", "    root : PWD=/ ; USER=root ; COMMAND=/usr/bin/true"),
+            sudo_record(uid, "   v-jan : command not allowed ; PWD=/ ; USER=root ; COMMAND=/usr/bin/whoami",
+                        exe=None),  # a denied sudo exits before journald reads _EXE
+        ]
+        self.set_fake({"journal": journal})
+        proc = self.run_tool("legatto-audit", "ssh-follow")
+        self.assert_ok(proc)
+        entries = self.audit_entries()
+        self.assertEqual([(e["actor"], e["params"]["command"]) for e in entries], [
+            ({"kind": "system", "id": "sshd", "user": "root"}, "/usr/bin/true"),
+            ({"kind": "vendor", "id": "v-jan"}, "/usr/bin/whoami"),
+        ])
+        self.assertEqual(entries[1]["params"]["denied"], "command not allowed")
+        self.assertIn("not sent by sudo of", proc.stderr)
 
 
 if __name__ == "__main__":

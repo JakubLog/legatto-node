@@ -256,6 +256,23 @@ class Handlers(TreeCase):
         self.assertEqual(res["code"], "not_active")
         self.assertEqual(self.last_argv(contract.CLI_BREAKGLASS)[:3], ["disable", "--reason", "Koniec"])
 
+    def test_breakglass_policy_failure_says_whether_the_window_is_open(self):
+        # Exit 21 after the policy and the nft window sets were applied: the window is open.
+        self.tree.fake(contract.CLI_BREAKGLASS, {"enable": {"rc": 21, "stdout": {
+            "window_id": "w1", "started_at": "2026-11-21T10:00:00Z", "expires_at": "2026-11-21T12:00:00Z",
+            "policy_asserted": False, "policy": {}}}})
+        res = self.call("breakglass.enable", {"hours": 2, "reason": "Aktualizacja systemu"})
+        self.assertEqual((res["status"], res["code"]), ("error", "policy_assert_failed"))
+        self.assertIn("21.11.2026 13:00", res["message"])
+        self.assertNotIn("odcięty", res["message"])
+        # Exit 21 because the policy could not be applied: the tool closed the window again.
+        self.tree.fake(contract.CLI_BREAKGLASS, {"enable": {"rc": 21, "stdout": {
+            "error": "policy could not be applied", "window_id": "w2", "closed_at": "2026-11-21T10:00:05Z",
+            "close_reason": "error"}}})
+        res = self.call("breakglass.enable", {"hours": 2, "reason": "Aktualizacja systemu"})
+        self.assertEqual((res["status"], res["code"]), ("error", "policy_apply_failed"))
+        self.assertIn("odcięty", res["message"])
+
     def test_update_family(self):
         sha = "a" * 64
         self.tree.fake(contract.CLI_UPDATE, {

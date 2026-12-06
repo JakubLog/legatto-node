@@ -199,7 +199,7 @@ class Sessions:
 
 
 class Throttle:
-    """Failed logins per key (login name, client address) in a sliding window."""
+    """Failed attempts per key (client address) in a sliding window."""
 
     def __init__(self, clock: Callable[[], float]):
         self.clock = clock
@@ -749,14 +749,17 @@ class App:
         password = form.get("password", "")
         totp = form.get("totp", "").strip()
         generic = "Nieprawidłowy login, hasło lub kod TOTP."
-        if self.throttle.blocked("login:" + login, "ip:" + req.ip):
+        # Keyed by client address only: a per-login key let any tailnet client lock an account
+        # (the emergency login name is fixed) for every device. Guessing from many devices is
+        # still bounded by the second factor and the executor's TOTP lockout.
+        if self.throttle.blocked("ip:" + req.ip):
             return self.page_login(req, "Zbyt wiele nieudanych prób. Odczekaj 15 minut.", login, 429)
         user = store.load_users().get(login) if validate.LOGIN_RE.fullmatch(login) else None
         stored = user.get("password") if isinstance(user, dict) and user.get("enabled") else None
         password_ok = crypto.scrypt_verify(password[:PASSWORD_MAX], stored if isinstance(stored, str)
                                            else crypto.dummy_hash())
         if not (password_ok and isinstance(stored, str)) or not validate.TOTP_RE.fullmatch(totp):
-            self.throttle.fail("login:" + login, "ip:" + req.ip)
+            self.throttle.fail("ip:" + req.ip)
             log(f"login failed (password) from {req.ip}")
             return self.page_login(req, generic, login, 401)
         rid = self.submit("console.login", {}, login, req.ip, {"method": "local-totp", "totp": totp})
@@ -765,7 +768,7 @@ class App:
             return self.page_login(req, "Serwer nie potwierdził kodu TOTP w czasie. Spróbuj ponownie za chwilę.",
                                    login, 503)
         if result.get("status") != "ok":
-            self.throttle.fail("login:" + login, "ip:" + req.ip)
+            self.throttle.fail("ip:" + req.ip)
             message = result.get("message") if result.get("code") in ("totp_replay", "totp_locked") else generic
             return self.page_login(req, str(message), login, 401)
         result_data = result.get("data") if isinstance(result.get("data"), dict) else {}

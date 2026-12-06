@@ -31,6 +31,7 @@ import grp
 import hashlib
 import json
 import os
+import pwd
 import re
 import struct
 import subprocess
@@ -475,6 +476,7 @@ SUDO_LINE = re.compile(
     r"(?: GROUP=\S+ ;)?(?: TSID=\S+ ;)?(?: ENV=.*? ;)? COMMAND=(?P<cmd>.*)$")
 FAIL_LIMIT_PER_MIN = 60
 COMMAND_MAX_CHARS = 300
+SUDO_EXE = "/usr/bin/sudo"
 
 
 def whois_node(ip: str) -> str | None:
@@ -498,6 +500,23 @@ def system_actor() -> dict:
     return {"kind": "system", "id": "legatto-audit-ssh"}
 
 
+def sudo_sender_ok(record: dict, user: str, sudo_exes: set) -> bool:
+    """True when journald's own fields show the line came from sudo run by `user`.
+
+    SYSLOG_IDENTIFIER and MESSAGE are chosen by the sender. journald takes _UID from the
+    socket credentials: for sudo that is the real uid of the invoking user (0 only when root
+    runs sudo), so it must belong to the user named in the line. _EXE is read from /proc
+    later and is missing when the sender already exited (a denied sudo does): checked only
+    when present."""
+    exe = record.get("_EXE")
+    if exe is not None and exe not in sudo_exes:
+        return False
+    try:
+        return pwd.getpwuid(int(record["_UID"])).pw_name == user
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def vendor_actor(user: str) -> dict:
     if VENDOR_RE.match(user):
         return {"kind": "vendor", "id": user}
@@ -509,6 +528,8 @@ class SshFollower:
         self.fail_window = 0
         self.fail_count = 0
         self.suppressed = 0
+        # Ubuntu >= 25.10 points /usr/bin/sudo at sudo-rs through alternatives; _EXE is the target.
+        self.sudo_exes = {SUDO_EXE, os.path.realpath(SUDO_EXE)}
 
     def _fail_allowed(self) -> bool:
         minute = int(time.time() // 60)
@@ -532,6 +553,10 @@ class SshFollower:
         if ident == "sudo":
             match = SUDO_LINE.match(message)
             if not match:
+                return
+            if not sudo_sender_ok(record, match.group("user"), self.sudo_exes):
+                print(f"legatto-audit ssh-follow: sudo line not sent by sudo of {match.group('user')[:64]!r} "
+                      f"(_UID={record.get('_UID')!r}, _EXE={record.get('_EXE')!r}); ignored", file=sys.stderr)
                 return
             params = {
                 "user": match.group("user")[:64],
