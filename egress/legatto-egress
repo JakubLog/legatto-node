@@ -260,7 +260,7 @@ def host_problem(host: Any, allow_wildcard: bool = True) -> str | None:
         return f"{host}: IP literals are not allowed, use a host name"
     if re.fullmatch(r"[0-9.]+", bare) or ":" in host or "/" in host:
         return f"{host}: IP literals, ports and paths are not allowed"
-    if len(host) > 253 or not HOST_RE.match(host):
+    if len(host) > 253 or not HOST_RE.fullmatch(host):
         return f"{host}: not an exact lowercase host name (optionally with one leading '*.')"
     if host.startswith("*."):
         if not allow_wildcard:
@@ -397,7 +397,7 @@ def load_release(cfg: Config, release_dir: str | None) -> tuple[str | None, dict
     if not isinstance(manifest, dict) or "egress" not in manifest:
         raise invalid(f"{manifest_path}: no egress section")
     version = manifest.get("version")
-    if not isinstance(version, str) or not SEMVER_RE.match(version):
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
         raise invalid(f"{manifest_path}: bad version")
     where = f"{manifest_path}:egress"
     return version, validate_egress(cfg, upgrade_v1_egress(manifest["egress"], where), where)
