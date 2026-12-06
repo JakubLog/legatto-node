@@ -219,7 +219,7 @@ Kody: 10 weryfikacja odrzucona (podpis, hash, anty-rollback, KRL, schemat), 11 b
 | `status [--json]` | treść `breakglass.json` |
 | `summary --window ID [--json]` | podsumowanie okna dla biura |
 
-Kody: 20 okno już aktywne (enable) / nieaktywne (disable, shorten), 21 asercja polityki nieudana (sety nft i tak odcinają dostawcę; wpis `breakglass.error`; przy `shorten` — nieudana aktualizacja setów nft, nowy koniec i tak obowiązuje w stanie i `reconcile`), 22 czarna skrzynka aktywna (`enable` odmawia).
+Kody: 20 okno już aktywne (enable) / nieaktywne (disable, shorten), 21 polityka lub sety nft (wpis `breakglass.error`): przy `enable` — asercja PacketFilter nieudana, okno otwarte (`policy_asserted: false`), albo polityki nie dało się zastosować, okno zamknięte od razu (`error: "policy could not be applied"`; `sets_cut` mówi, czy nft przyjął sety okna po zamknięciu albo ich flush); przy `disable`/wygaśnięciu — błąd setów nft lub polityki (`sets_cut` jak wyżej); przy `shorten` — nieudana aktualizacja setów nft, nowy koniec i tak obowiązuje w stanie i `reconcile`. 22 czarna skrzynka aktywna (`enable` odmawia).
 
 Blokada (`legatto-lockdown`): każde `legatto-policy apply` wywołane przez `disable`, wygaśnięcie i `reconcile` instaluje wariant trybu blokady, więc zamknięcie okna nigdy nie przywraca polityki `normal` w trakcie blokady ani czarnej skrzynki. W czarnej skrzynce `reconcile` trzyma adresy `group:vendor` w setach `bg4/6` z timeoutem `legatto_lockdown.blackbox_ssh_window_seconds` (900 s, odświeżany co minutę) — zapora wpuszcza dostawcę bez okna break-glass, a polityka `blackbox` daje mu wyłącznie ssh:22. Gdy `reconcile` stanie, dostęp wygasa w jądrze po 15 min (fail closed; wtedy konsola VPS).
 

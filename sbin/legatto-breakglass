@@ -319,12 +319,33 @@ def read_audit_entries(from_seq: int, to_seq: int | None) -> list:
     return entries
 
 
+def pick_commands(cmds: list) -> list:
+    """At most SUMMARY_LIST_MAX sudo commands for the list, in log order, shared round-robin between
+    the users that ran them with vendor accounts first in every round. A local account can log sudo
+    lines under its own name (a denied `sudo -n` does), so its flood must not push the vendor's
+    commands off the list; `count` and the full log keep everything."""
+    if len(cmds) <= SUMMARY_LIST_MAX:
+        return [item for _vendor, item in cmds]
+    queues: dict = {}
+    for index, (vendor, item) in enumerate(cmds):
+        queues.setdefault((not vendor, str(item.get("user"))), []).append(index)
+    order = [queues[key] for key in sorted(queues)]
+    picked: list = []
+    depth = 0
+    while len(picked) < SUMMARY_LIST_MAX:
+        for queue in order:
+            if depth < len(queue) and len(picked) < SUMMARY_LIST_MAX:
+                picked.append(queue[depth])
+        depth += 1
+    return [cmds[index][1] for index in sorted(picked)]
+
+
 def build_summary(state: dict) -> dict:
     start_seq = state.get("start_seq") or 1
     end_seq = state.get("end_seq")
     entries = read_audit_entries(start_seq, end_seq)
-    logins, sudo_cmds, ansible = [], [], []
-    logouts = fails = sudo_count = admin_requests = 0
+    logins, sudo_all, ansible = [], [], []
+    logouts = fails = admin_requests = 0
     admin_paths: dict = {}
     for entry in entries:
         event, params = entry.get("event"), entry.get("params") or {}
@@ -336,10 +357,8 @@ def build_summary(state: dict) -> dict:
         elif event == "ssh.fail":
             fails += max(1, int(params.get("suppressed", 0) or 0))
         elif event == "sudo.command":
-            sudo_count += 1
-            if len(sudo_cmds) < SUMMARY_LIST_MAX:
-                sudo_cmds.append({"ts": entry.get("ts"), "user": params.get("user"),
-                                  "command": params.get("command")})
+            sudo_all.append(((entry.get("actor") or {}).get("kind") == "vendor",
+                             {"ts": entry.get("ts"), "user": params.get("user"), "command": params.get("command")}))
         elif event == "admin.http" and params.get("window_id") == state.get("window_id"):
             admin_requests += int(params.get("requests", 0) or 0)
             for path, count in (params.get("paths") or {}).items():
@@ -348,6 +367,7 @@ def build_summary(state: dict) -> dict:
             ansible.append({"ts": entry.get("ts"), "event": event, "commit": params.get("commit"),
                             "plan_sha256": params.get("plan_sha256"), "diff_sha256": params.get("diff_sha256"),
                             "result": params.get("result")})
+    sudo_cmds = pick_commands(sudo_all)
     proc = ln.run([ln.tool("legatto-audit"), "verify", "--json"], check=False, timeout=300)
     try:
         verified = json.loads(proc.stdout)
@@ -363,7 +383,7 @@ def build_summary(state: dict) -> dict:
         "closed_at": state.get("closed_at"),
         "close_reason": state.get("close_reason"),
         "ssh": {"logins": logins, "logouts": logouts, "fails": fails},
-        "sudo": {"count": sudo_count, "commands": sudo_cmds, "truncated": sudo_count > len(sudo_cmds)},
+        "sudo": {"count": len(sudo_all), "commands": sudo_cmds, "truncated": len(sudo_all) > len(sudo_cmds)},
         "admin_http": {"requests": admin_requests, "paths": admin_paths},
         "ansible": ansible,
         "audit": {"from_seq": start_seq, "to_seq": end_seq if end_seq else (entries[-1]["seq"] if entries else None),
@@ -402,6 +422,7 @@ def close_window(state: dict, actor: dict, reason: str, close_reason: str) -> tu
                   "closed_by": actor})
     save_state(state)
     # 1. hard cut in the kernel first, independent of Headscale
+    sets_cut = True  # false only when neither the new sets nor a flush of the window sets reached nft
     try:
         apply_sets(v4, v6, idle_window_seconds())
     except ln.ToolError as exc:
@@ -410,6 +431,7 @@ def close_window(state: dict, actor: dict, reason: str, close_reason: str) -> tu
             flush_window_sets()
         except ln.ToolError as exc2:
             errors.append(f"nft flush: {exc2}")
+            sets_cut = False
     # 2. live sessions
     cut = cut_sessions(v4, v6)
     # 3. Headscale policy back to normal, asserted on the server PacketFilter
@@ -435,7 +457,7 @@ def close_window(state: dict, actor: dict, reason: str, close_reason: str) -> tu
         ln.warn(f"summary: {exc}")
     publish_status(state, ok=not errors)
     out = {"window_id": state.get("window_id"), "closed_at": state["closed_at"], "close_reason": close_reason,
-           "summary_path": summary_path, "policy": result, **cut}
+           "summary_path": summary_path, "policy": result, "sets_cut": sets_cut, **cut}
     return (EXIT_ASSERT if errors else ln.EXIT_OK), out
 
 

@@ -268,10 +268,20 @@ class Handlers(TreeCase):
         # Exit 21 because the policy could not be applied: the tool closed the window again.
         self.tree.fake(contract.CLI_BREAKGLASS, {"enable": {"rc": 21, "stdout": {
             "error": "policy could not be applied", "window_id": "w2", "closed_at": "2026-11-21T10:00:05Z",
-            "close_reason": "error"}}})
+            "close_reason": "error", "sets_cut": True}}})
         res = self.call("breakglass.enable", {"hours": 2, "reason": "Aktualizacja systemu"})
         self.assertEqual((res["status"], res["code"]), ("error", "policy_apply_failed"))
-        self.assertIn("odcięty", res["message"])
+        self.assertIn("pozostaje odcięty", res["message"])
+        # ... but nft took neither the idle sets nor the flush (or an older tool did not say): no promise.
+        for stdout in ({"error": "policy could not be applied", "window_id": "w3", "close_reason": "error",
+                        "sets_cut": False},
+                       {"error": "policy could not be applied", "window_id": "w4", "close_reason": "error"}):
+            with self.subTest(sets_cut=stdout.get("sets_cut")):
+                self.tree.fake(contract.CLI_BREAKGLASS, {"enable": {"rc": 21, "stdout": stdout}})
+                res = self.call("breakglass.enable", {"hours": 2, "reason": "Aktualizacja systemu"})
+                self.assertEqual((res["status"], res["code"]), ("error", "policy_apply_failed"))
+                self.assertNotIn("pozostaje odcięty", res["message"])
+                self.assertIn("nie udało się potwierdzić odcięcia", res["message"])
 
     def test_update_family(self):
         sha = "a" * 64

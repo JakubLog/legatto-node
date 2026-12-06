@@ -253,6 +253,47 @@ class AuditTest(ToolTestCase):
         self.assertEqual(entries[1]["params"]["denied"], "command not allowed")
         self.assertIn("not sent by sudo of", proc.stderr)
 
+    def test_ssh_follow_takes_sshd_lines_only_from_ssh_service(self) -> None:
+        # journalctl also selects SYSLOG_IDENTIFIER=sudo, which any local sender may set; only the
+        # trusted _SYSTEMD_UNIT field (journald, from the sender's cgroup) proves the line is sshd's.
+        # Measured on Ubuntu 24.04 with systemd: sshd logs from ssh.service (socket-activated), and
+        # `logger --journald` with two SYSLOG_IDENTIFIER values is stored as a JSON array.
+        nobody = str(pwd.getpwnam("nobody").pw_uid)
+        accepted = ("Accepted publickey for v-jan from 100.64.0.4 port 51234 ssh2: SK-ED25519 "
+                    "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG")
+        journal = [
+            {"_SYSTEMD_UNIT": "init.scope", "_UID": nobody, "_COMM": "logger", "_EXE": "/usr/bin/logger",
+             "SYSLOG_IDENTIFIER": ["sudo", "x"], "MESSAGE": accepted},
+            {"_SYSTEMD_UNIT": "legatto-app.service", "_UID": nobody, "SYSLOG_IDENTIFIER": "sshd",
+             "MESSAGE": "Disconnected from user v-jan 100.64.0.4 port 51234"},
+            {"_UID": nobody, "SYSLOG_IDENTIFIER": "sshd",
+             "MESSAGE": "Invalid user x from 100.64.0.4 port 51234"},
+            {"_SYSTEMD_UNIT": "ssh.service", "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": accepted},
+        ]
+        self.set_fake({"journal": journal})
+        proc = self.run_tool("legatto-audit", "ssh-follow")
+        self.assert_ok(proc)
+        self.assertEqual([e["event"] for e in self.audit_entries()], ["ssh.login"])
+
+    def test_ssh_follow_skips_records_with_several_message_values(self) -> None:
+        # Measured on Ubuntu 24.04: MESSAGE sent three times by one sender → ["a", "b", [255, 254, 0]].
+        uid = vendor_uid()
+        journal = [
+            sudo_record(uid, ["   v-jan : PWD=/ ; USER=root ; COMMAND=/usr/bin/a", "b"]),
+            {"_SYSTEMD_UNIT": "ssh.service", "SYSLOG_IDENTIFIER": "sshd",
+             "MESSAGE": ["Disconnected from user v-jan 100.64.0.4 port 51234", [255, 254, 0]]},
+            {"_SYSTEMD_UNIT": "ssh.service", "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": [300]},
+            sudo_record(uid, list(b"   v-jan : PWD=/ ; USER=root ; COMMAND=/usr/bin/\xff")),
+            {"_SYSTEMD_UNIT": "ssh.service", "SYSLOG_IDENTIFIER": "sshd",
+             "MESSAGE": "Disconnected from user v-jan 100.64.0.4 port 51234"},
+        ]
+        self.set_fake({"journal": journal})
+        proc = self.run_tool("legatto-audit", "ssh-follow")
+        self.assert_ok(proc)
+        entries = self.audit_entries()
+        self.assertEqual([e["event"] for e in entries], ["sudo.command", "ssh.logout"])
+        self.assertEqual(entries[0]["params"]["command"], "/usr/bin/\ufffd")
+
 
 if __name__ == "__main__":
     unittest.main()
