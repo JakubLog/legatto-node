@@ -41,6 +41,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -66,6 +67,7 @@ MSG_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MARKER_RE = re.compile(r"^[0-9a-f]{32}$")
 REF_RE = re.compile(r"^[0-9a-f]{8}$")
 UNIT_INTAKE_FETCH = "legatto-intake-fetch.service"  # contract: legatto_units.intake_fetch_service
+MAX_RECORD_BYTES = 1 << 20  # inbox record: ~34 KB of base64 envelope plus JSON fields; acks are smaller
 
 
 # --- state ------------------------------------------------------------------------------
@@ -113,6 +115,38 @@ def _save_state(dirs: Dirs, state: dict[str, Any]) -> None:
             del state["selftest_queue"][ref]
             (dirs.selftest / f"{ref}.bin").unlink(missing_ok=True)
     common.write_json_atomic(dirs.state / "state.json", state, 0o600)
+
+
+def _read_untrusted(target: Path) -> bytes:
+    """Reads a file from a directory the containers write: no links, no
+    special files (a FIFO would block), at most MAX_RECORD_BYTES.
+    Raises FileNotFoundError when absent and ValueError when unsafe."""
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{target.name}: cannot open ({exc.strerror})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_RECORD_BYTES:
+            raise ValueError(f"{target.name}: not a regular file of at most {MAX_RECORD_BYTES} B")
+        data = os.read(fd, MAX_RECORD_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_RECORD_BYTES:
+        raise ValueError(f"{target.name}: larger than {MAX_RECORD_BYTES} B")
+    return data
+
+
+def _read_untrusted_json(target: Path, default: Any = None) -> Any:
+    """JSON of a container-written file; `default` when absent, None when unsafe or not JSON."""
+    try:
+        return json.loads(_read_untrusted(target).decode("utf-8"))
+    except FileNotFoundError:
+        return default
+    except ValueError:
+        return None
 
 
 def _write_status(dirs: Dirs, state: dict[str, Any], ok: bool) -> None:
@@ -182,7 +216,7 @@ def gate(dirs: Dirs, state: dict[str, Any], now_ms: int | None = None) -> dict[s
     reasons: dict[str, int] = {}
     for entry in sorted(dirs.inbox.glob("*.json")):
         try:
-            msg = json.loads(entry.read_text(encoding="utf-8"))
+            msg = json.loads(_read_untrusted(entry).decode("utf-8"))
             if not (isinstance(msg, dict) and msg.get("v") == 1 and MSG_ID_RE.match(str(msg.get("msg_id")))
                     and isinstance(msg.get("lease_id"), str) and msg.get("queue") in ("forms", "dlq")):
                 raise ValueError("bad inbox record")
@@ -231,7 +265,7 @@ def collect_acks(dirs: Dirs, state: dict[str, Any]) -> dict[str, Any]:
     for msg_id, digest in list(state["inflight"].items()):
         if (dirs.ready / f"{msg_id}.json").exists():
             continue  # not processed yet
-        ack = common.read_json(dirs.acks / f"{msg_id}.json")
+        ack = _read_untrusted_json(dirs.acks / f"{msg_id}.json")
         del state["inflight"][msg_id]
         if not isinstance(ack, dict):
             continue  # processor dropped it without an ack: the lease expires and CF redelivers
@@ -243,7 +277,7 @@ def collect_acks(dirs: Dirs, state: dict[str, Any]) -> dict[str, Any]:
             state["events"].append([time.time(), "retry"])
         if outcome == "quarantined":
             state["events"].append([time.time(), "quarantined"])
-            meta = common.read_json(dirs.quarantine / f"{msg_id}.json", {})
+            meta = _read_untrusted_json(dirs.quarantine / f"{msg_id}.json", {})
             reason = str(meta.get("reason", "unknown")) if isinstance(meta, dict) else "unknown"
             reasons[reason] = reasons.get(reason, 0) + 1
     return {"outcomes": outcomes, "reasons": reasons}
@@ -324,7 +358,7 @@ def _ack_actions(dirs: Dirs) -> dict[str, str]:
     """msg_id -> action of every ack waiting in acks/ (what the next fetch run sends)."""
     actions: dict[str, str] = {}
     for entry in dirs.acks.glob("*.json"):
-        ack = common.read_json(entry)
+        ack = _read_untrusted_json(entry)
         actions[entry.stem] = str(ack.get("action")) if isinstance(ack, dict) else "?"
     return actions
 

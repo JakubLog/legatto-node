@@ -404,6 +404,27 @@ class SignatureTests(Base):
         self.assertIn(st["upd"], ("rej", "stale"))
         self.assertEqual(self.e.installed(), "1.0.0")
 
+    def test_unverified_index_mirrors_no_release_documents(self):
+        # NV3: whoever serves the update bytes without a release key must not
+        # make the server store documents for every entry of a forged index.
+        self.bootstrap()
+        forged = ["1.%d.0" % i for i in range(1, 51)]
+        for version in forged:
+            path = os.path.join(self.m.root, "releases", version, "manifest.json")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as fh:
+                fh.write(b"x" * 4096)
+        doc = {"schema": "legatto-index/1", "product": "legatto", "sequence": 2, "issued_at": ts(self.e.now),
+               "expires": ts(self.e.now + 30 * 86400), "krl_sha256": None,
+               "releases": [{"version": v, "sequence": i + 2, "type": "security", "manifest_sha256": "0" * 64,
+                             "attestation_sha256": "1" * 64, "promotions": {"early": "2" * 64, "stable": None},
+                             "yanked": False} for i, v in enumerate(forged)]}
+        self.m.write_doc("index.json", (json.dumps(doc) + "\n").encode(), ("evil:release-a",), "legatto-index")
+        self.ok(self.e.run("fetch"), 10)
+        self.assertEqual(self.e.status()["sig"], "bad")
+        releases = self.e.p("/var/lib/legatto/update/downloads/releases")
+        self.assertEqual(sorted(set(os.listdir(releases)) & set(forged)) if os.path.isdir(releases) else [], [])
+
     def test_key_in_remote_krl(self):
         self.bootstrap(signers=("release-a",))
         self.next_release().build(self.m, signers=("release-a",))

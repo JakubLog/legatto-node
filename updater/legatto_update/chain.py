@@ -135,6 +135,8 @@ class Chain:
             index_bytes = self._mirror_doc(remote, const.LAYOUT_INDEX, const.NS_INDEX)
             if index_bytes is None:
                 raise FetchError("index.json not found")
+            res = self.verifier.verify(index_bytes, self._sigs(self.local, const.LAYOUT_INDEX, const.NS_INDEX),
+                                       const.NS_INDEX, self.required, const.RELEASE_PRINCIPALS)
         try:
             index = json.loads(index_bytes.decode("utf-8"))
             entries = list(index.get("releases") or [])
@@ -145,6 +147,10 @@ class Chain:
             self._mirror_doc(remote, const.LAYOUT_KRL, const.NS_REVOKE)
         else:
             self._mirror_doc_absent(const.LAYOUT_KRL, const.NS_REVOKE)
+        if not res["ok"] or schema.validate("index", index):
+            # An index without a valid signature or schema names no documents:
+            # evaluate() reports it from the mirror; the next run fetches again.
+            return
         inst = self.installed()
         wanted = set()
         for entry in entries:

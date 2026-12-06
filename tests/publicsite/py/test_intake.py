@@ -7,13 +7,17 @@ import base64
 import hashlib
 import json
 import os
+import signal
+import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from fixture import OFFICE_KID, SIGNER_SEED, Harness, make_envelope
+from fixture import OFFICE_KID, SBIN, SIGNER_SEED, Harness, make_envelope
 
-from legatto_publicsite import envelope
+from legatto_publicsite import envelope, intake
 from legatto_publicsite.intake import scram_verifier
 
 
@@ -188,6 +192,56 @@ class IntakeTest(Harness):
         self.assertEqual(reasons, {"size": "bad_size", "magic": "bad_magic", "signer": "unknown_signer",
                                    "office": "unknown_office_kid", "old": "expired"})
         self.assertEqual(self.fake_json("db.json", {"cases": []})["cases"], [])
+
+    # NV5: inbox/ and acks/ are written by the containers; the root gate must
+    # not follow a link, block on a FIFO or read an unbounded file from them.
+    def inbox_record(self, msg_id: str) -> bytes:
+        return json.dumps({"v": 1, "queue": "forms", "msg_id": msg_id, "lease_id": "l1", "attempts": 1,
+                           "timestamp_ms": 0, "body_b64": base64.b64encode(make_envelope()).decode()}).encode()
+
+    def test_gate_does_not_block_on_a_fifo_in_the_inbox(self) -> None:
+        self.fetch()  # creates the intake directories
+        os.mkfifo(self.intake_dir("inbox") / "a.json")
+        result = subprocess.run([sys.executable, str(SBIN / "legatto-intake"), "fetch"], capture_output=True,
+                                text=True, env=self.env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.intake_dir("quarantine") / "a.invalid").exists())
+
+    def test_gate_rejects_links_and_oversized_inbox_files(self) -> None:
+        self.fetch()
+        inbox = self.intake_dir("inbox")
+        outside = self.tmp / "outside.json"
+        outside.write_bytes(self.inbox_record("b"))
+        os.symlink(outside, inbox / "b.json")
+        (inbox / "c.json").write_bytes(self.inbox_record("c") + b" " * (1 << 20))
+        self.push(make_envelope(), "m1")
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, err)
+        self.assertEqual((out["gate"]["invalid"], out["gate"]["ready"]), (2, 1))
+        self.assertEqual(sorted(p.name for p in self.intake_dir("quarantine").glob("*.invalid")),
+                         ["b.invalid", "c.invalid"])
+        self.assertEqual(len(self.fake_json("db.json")["cases"]), 1)
+
+    def test_ack_files_are_read_without_links_or_blocking(self) -> None:
+        acks = self.tmp / "acks"
+        acks.mkdir()
+        os.mkfifo(acks / "a.json")
+        target = self.tmp / "target.json"
+        target.write_text('{"action": "ack"}')
+        os.symlink(target, acks / "b.json")
+        (acks / "c.json").write_text('{"action": "retry"}')
+
+        def timeout(*_: object) -> None:
+            raise TimeoutError("blocked reading acks/")
+
+        previous = signal.signal(signal.SIGALRM, timeout)
+        signal.alarm(10)
+        try:
+            actions = intake._ack_actions(SimpleNamespace(acks=acks))
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertEqual(actions, {"a": "?", "b": "?", "c": "retry"})
 
     def test_worker_generated_vectors_pass_the_gate(self) -> None:
         vectors_file = os.environ.get("LEGATTO_VECTOR_FILE")

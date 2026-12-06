@@ -168,11 +168,15 @@ async function handleSubmit(request: Request, env: Env, config: Config): Promise
  * POST /api/selftest — the office server (legatto-intake selftest) proves the
  * whole path (Worker -> queue -> intake) without Turnstile. Authenticated by
  * the office self-test Ed25519 key; replays are bounded by the ±120 s window,
- * the rate limit and envelope de-duplication in intake.
+ * the rate limits and envelope de-duplication in intake. The per-address limit
+ * comes first; the shared RL_SELFTEST is spent only on signed requests, so
+ * anonymous callers cannot starve the post-deployment self-test.
  */
 async function handleSelftest(request: Request, env: Env, config: Config): Promise<Response> {
   if (request.method !== 'POST') return json(405, { error: 'method_not_allowed' }, { Allow: 'POST' });
-  if (!(await env.RL_SELFTEST.limit({ key: 'selftest' })).success) throw new HttpError(429, 'rate_limited');
+  const bucket = rateLimitBucket(request.headers.get('CF-Connecting-IP') ?? 'unknown');
+  const ipHash = toHex(hmac(sha256, config.ipHashKey, new TextEncoder().encode(bucket)));
+  if (!(await env.RL_IP.limit({ key: `st:${ipHash}` })).success) throw new HttpError(429, 'rate_limited');
   const body = parseObject(await readBody(request), ['v', 'kid', 'ct', 'ts', 'nonce', 'sig']);
   checkKid(body.kid, config);
   const formCt = decodeFormCt(body.ct);
@@ -190,6 +194,7 @@ async function handleSelftest(request: Request, env: Env, config: Config): Promi
   const encoder = new TextEncoder();
   const signed = concatBytes(SELFTEST_SIGNATURE_DOMAIN, encoder.encode(ts), new Uint8Array([0]), encoder.encode(nonce), new Uint8Array([0]), sha256(formCt));
   if (signature.length !== 64 || !ed25519Verify(signature, signed, config.selftestPublic)) throw new HttpError(403, 'selftest_auth');
+  if (!(await env.RL_SELFTEST.limit({ key: 'selftest' })).success) throw new HttpError(429, 'rate_limited');
 
   const meta: Meta = { v: 1, ip_hash: '0'.repeat(64), ua: 'selftest', turnstile_ts: null, release: config.release };
   return enqueue(env, config, KIND_SELFTEST, meta, formCt);
