@@ -23,10 +23,20 @@ Subcommands:
                                   release health checks: app internal listener, or HTTPS through Caddy
                                   from a short-lived container of the running app image (TLS client
                                   with X25519MLKEM768; the host's OpenSSL 3.0 cannot reach Caddy)
+  crm-accounts [--json]           CRM bootstrap state from the database: `configured` once a Poseł or
+                                  Administrator profile has set a password, `pending` first accounts
+                                  (console snapshot; office console page „Konto CRM”)
+  crm-first-account --email E --name N [--json]
+                                  first CRM account (role posel) through the app's first-posel CLI with
+                                  a one-time link instead of a password (no outbound e-mail needed);
+                                  the same e-mail of a pending first account gets a new link. Root,
+                                  executor request crm.first_account. The link goes to stdout only.
 
 Exit codes: 0 ok, 1 unexpected error, 2 bad arguments, 3 lock busy, 4 precondition,
 10 migrator check rejected, 13 migration failed, 42 compose validation failed,
-43 unhealthy / probe failed, 44 cron job answered non-2xx.
+43 unhealthy / probe failed, 44 cron job answered non-2xx; crm-first-account: 20 CRM already
+configured, 21 another first account waits for activation, 22 e-mail used by another account,
+23 the installed app cannot issue a new link for a pending account (needs app >= 0.2.1).
 """
 
 import argparse
@@ -549,6 +559,112 @@ def cmd_probe(args):
     return 0 if 200 <= status < 300 else 43
 
 
+# --- CRM bootstrap: the first Poseł account (office console request crm.first_account) ---------
+# The app ships the logic (server/first-posel.ts: GoTrue admin API with service_role, profile row
+# and app audit like admin-create-user); this tool runs it in the app container with
+# `--delivery link`: GoTrue generates a one-time invite link and sends nothing, so it works on a
+# fresh office without an e-mail provider, and nobody but the Poseł ever knows the password.
+# The state query runs as supabase_admin over the db container's loopback (like legatto-lockdown).
+# contract: legatto_container_db
+DB_CONTAINER = "supabase-db"
+FIRST_POSEL = "/app/server/first-posel.mjs"
+APP_NODE = "/nodejs/bin/node"
+CRM_TIMEOUT = 120
+CRM_EMAIL_RE = re.compile(r"^[^@\s<>\"']{1,64}@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+CRM_NAME_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f]{2,200}$")
+CRM_LINK_RE = re.compile(r"^https://[a-z0-9.-]+(:[0-9]{1,5})?/auth/v1/verify\?[A-Za-z0-9._~%&=+/:-]{1,1900}$")
+CRM_ACCOUNTS_SQL = r"""\set ON_ERROR_STOP on
+SELECT 'LGT|' || json_build_object(
+  'configured', coalesce(bool_or(p.password_set), false),
+  'accounts', count(*) FILTER (WHERE p.password_set),
+  'pending', coalesce(json_agg(json_build_object('id', p.id, 'email', lower(btrim(p.email)), 'role', p.role)
+                               ORDER BY p.created_at) FILTER (WHERE NOT p.password_set), '[]'::json))::text
+  FROM public.profiles p
+ WHERE p.role IN ('posel', 'administrator');
+"""
+
+
+def crm_accounts():
+    """{"configured", "accounts", "pending": [{"id", "email", "role"}]} of Poseł/Administrator profiles."""
+    try:
+        proc = subprocess.run(["docker", "exec", "-i", DB_CONTAINER, "psql", "-h", "127.0.0.1", "-U", "supabase_admin",
+                               "-d", "postgres", "-X", "-q", "-A", "-t", "-f", "-"],
+                              input=CRM_ACCOUNTS_SQL, text=True, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise Fail(4, "CRM account query timed out")
+    if proc.returncode != 0:
+        raise Fail(4, "CRM account query failed (exit %d): %s" % (proc.returncode, " ".join(proc.stderr.split())[-200:]))
+    for line in proc.stdout.splitlines():
+        if line.startswith("LGT|"):
+            doc = json.loads(line[4:])
+            if isinstance(doc, dict) and isinstance(doc.get("pending"), list):
+                return {"configured": doc.get("configured") is True, "accounts": int(doc.get("accounts") or 0),
+                        "pending": [{"id": str(p.get("id")), "email": str(p.get("email")), "role": str(p.get("role"))}
+                                    for p in doc["pending"] if isinstance(p, dict)]}
+    raise Fail(1, "CRM account query returned no result")
+
+
+def emit(args, doc, text):
+    print(json.dumps(doc, ensure_ascii=False, sort_keys=True) if args.json else text, flush=True)
+
+
+def cmd_crm_accounts(args):
+    require_root()
+    state = crm_accounts()
+    emit(args, state, "configured" if state["configured"] else "not configured, %d pending" % len(state["pending"]))
+    return 0
+
+
+def cmd_crm_first_account(args):
+    require_root()
+    email = args.email.strip().lower()
+    name = " ".join(args.name.split())
+    if len(email) > 254 or not CRM_EMAIL_RE.match(email):
+        raise Fail(2, "invalid --email")
+    if not CRM_NAME_RE.match(name):
+        raise Fail(2, "invalid --name (2-200 printable characters)")
+    state = crm_accounts()
+    if state["configured"]:
+        emit(args, {"code": "crm_configured"}, "CRM already has a Posel or Administrator account")
+        return 20
+    pending = [p["email"] for p in state["pending"]]
+    if pending and email not in pending:
+        emit(args, {"code": "pending_other", "pending": pending}, "pending first account: " + ", ".join(pending))
+        return 21
+    mode = "reissued" if email in pending else "created"
+    if app_image() is None:
+        raise Fail(4, "app container not running")
+    compose = Compose(args.compose_dir)
+    try:
+        # --opt=value: a name or address starting with "-" must not read as an option.
+        proc = subprocess.run(compose.argv("exec", "--no-TTY", "app", APP_NODE, FIRST_POSEL, "--email=" + email,
+                                           "--name=" + name, "--delivery=link"),
+                              env=compose.env(), text=True, capture_output=True, timeout=CRM_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Fail(1, "first-posel timed out")
+    # The app writes only messages to stderr (no link, no database error text); stdout is the link.
+    detail = " ".join(proc.stderr.split())[-300:]
+    if proc.returncode == 20 and mode == "reissued":
+        log("first-posel: the installed app cannot issue a new link (%s)" % detail)
+        emit(args, {"code": "reissue_unsupported"}, "the installed app cannot issue a new link")
+        return 23
+    codes = {20: (20, "crm_configured"), 21: (22, "email_taken"), 22: (21, "pending_other")}
+    if proc.returncode in codes:
+        code, label = codes[proc.returncode]
+        log("first-posel exit %d: %s" % (proc.returncode, detail))
+        emit(args, {"code": label, "pending": pending}, label)
+        return code
+    if proc.returncode != 0:
+        raise Fail(1, "first-posel failed (exit %d): %s" % (proc.returncode, detail))
+    link = proc.stdout.strip()
+    if not CRM_LINK_RE.match(link):
+        raise Fail(1, "first-posel printed no valid link")
+    log("first CRM account %s: %s" % (mode, detail))
+    user_id = next((p["id"] for p in crm_accounts()["pending"] if p["email"] == email), None)
+    emit(args, {"link": link, "mode": mode, "email": email, "user_id": user_id}, link)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="legatto-stack", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -576,13 +692,19 @@ def main(argv=None):
     target.add_argument("--internal", action="store_true")
     target.add_argument("--surface", choices=("crm", "admin"))
     p.add_argument("path")
+    p = sub.add_parser("crm-accounts")
+    p.add_argument("--json", action="store_true")
+    p = with_dir(sub.add_parser("crm-first-account"))
+    p.add_argument("--email", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--json", action="store_true")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return 2 if exc.code else 0
     handlers = {"up": cmd_up, "refresh": cmd_refresh, "down": cmd_down, "stop": cmd_stop,
                 "status": cmd_status, "check": cmd_check, "migrate": cmd_migrate, "cron": cmd_cron,
-                "probe": cmd_probe}
+                "probe": cmd_probe, "crm-accounts": cmd_crm_accounts, "crm-first-account": cmd_crm_first_account}
     try:
         return handlers[args.cmd](args)
     except Fail as exc:

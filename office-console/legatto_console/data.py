@@ -36,6 +36,17 @@ def snapshot() -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
+def crm() -> dict:
+    """CRM bootstrap section of the snapshot: `configured`, `pending` first accounts; {} when unknown."""
+    section = snapshot().get("crm")
+    return section if isinstance(section, dict) else {}
+
+
+def crm_configured() -> bool:
+    """True once the CRM has a Poseł or Administrator with a password (the first-account page closes)."""
+    return crm().get("configured") is True
+
+
 def features() -> dict | None:
     doc = store.read_json(contract.path(contract.FEATURES))
     return doc if isinstance(doc, dict) and isinstance(doc.get("features"), dict) else None

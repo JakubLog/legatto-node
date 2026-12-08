@@ -46,6 +46,8 @@ VALID = {
     "lockdown.disable": [{}, {"reason": ""}, {"reason": "Zagrożenie minęło"}],
     "lockdown.blackbox": [{"office": "kowalski", "reason": "Atak w toku na serwer"}],
     "export.start": [{}],
+    "crm.first_account": [{"email": "posel@example.pl", "full_name": "Jan Kowalski"},
+                          {"email": "-x@sejm.gov.pl", "full_name": "-" + "x" * 199}],
 }
 
 INVALID = {
@@ -111,6 +113,12 @@ INVALID = {
                           {"office": "../etc", "reason": "Atak w toku na serwer"},
                           {"office": "kowalski", "reason": "krótko"}],
     "export.start": [{"id": "01JDQ4Z6M3X8Y2K7T5R9W0A1BC"}],
+    "crm.first_account": [{}, {"email": "posel@example.pl"}, {"email": "Posel@example.pl", "full_name": "Jan Kowalski"},
+                          {"email": "posel@localhost", "full_name": "Jan Kowalski"},
+                          {"email": "posel@example.pl", "full_name": "J"},
+                          {"email": "posel@example.pl", "full_name": "x" * 201},
+                          {"email": "posel@example.pl", "full_name": "Jan\nKowalski"},
+                          {"email": "posel@example.pl", "full_name": "Jan Kowalski", "role": "administrator"}],
 }
 
 

@@ -68,6 +68,7 @@ NAV = (
 ONBOARDING_STEPS = (
     ("witaj", "Start"),
     ("kontakty", "Kontakty"),
+    ("crm", "Konto CRM"),
     ("ustawienia", "Ustawienia domyślne"),
     ("zespol", "Zespół i urządzenia"),
     ("odzyskiwanie", "Pakiet odzyskiwania"),
@@ -131,6 +132,7 @@ REQUEST_LABELS = {
     "console.onboarding": "Pierwsza konfiguracja", "recovery.confirm": "Potwierdzenie pakietu odzyskiwania",
     "lockdown.enable": "Blokada tymczasowa", "lockdown.disable": "Zdjęcie blokady tymczasowej",
     "lockdown.blackbox": "Czarna skrzynka", "export.start": "Eksport danych",
+    "crm.first_account": "Pierwsze konto CRM",
 }
 STATUS_LABELS = {"update": "Aktualizacje", "breakglass": "Dostęp serwisowy", "backup": "Kopia bazy (pg_dump)",
                  "restore-test": "Test odtworzenia", "intake": "Formularz strony", "publish": "Publikacja strony",
@@ -144,7 +146,8 @@ class View:
 
     def __init__(self, tz: str, title: str, user: str | None = None, display_name: str | None = None,
                  csrf: str | None = None, flash: Iterable[tuple[str, str]] = (), *, crm_url: str | None = None,
-                 lockdown: dict | None = None, onboarding_done: bool = True, idle_seconds: int = 0):
+                 lockdown: dict | None = None, onboarding_done: bool = True, idle_seconds: int = 0,
+                 crm_needed: bool = False):
         self.tz = tz
         self.title = title
         self.user = user
@@ -155,6 +158,7 @@ class View:
         self.lockdown = lockdown if isinstance(lockdown, dict) else {}
         self.onboarding_done = onboarding_done
         self.idle_seconds = idle_seconds
+        self.crm_needed = crm_needed  # the CRM has no Poseł/Administrator yet: first-account page in the menu
         self._seq = 0
 
     def uid(self, base: str) -> str:
@@ -196,6 +200,8 @@ class View:
         parts = []
         for group, links in NAV:
             parts.append(f'<div class="group">{h(group)}</div>')
+            if group == "Ludzie" and self.crm_needed:
+                links = (("konto-crm", "Pierwsze konto CRM", "users"),) + links
             for slug, label, ico in links:
                 cls = ["active"] if slug == active else []
                 dot = ""
@@ -400,6 +406,10 @@ class View:
         if mode == "lockdown":
             alerts.append(f'<div class="flash error">{icon("lock")}<div><strong>Blokada tymczasowa jest włączona.</strong> '
                           f'CRM jest zamknięty. <a href="{BASE}/bezpieczenstwo">Zarządzaj blokadą</a>.</div></div>')
+        if self.crm_needed:
+            alerts.append(f'<div class="flash warn">{icon("users")}<div><strong>CRM nie ma jeszcze konta Posła.</strong> '
+                          f'<a href="{BASE}/konto-crm">Załóż pierwsze konto CRM</a> — kolejne konta zakłada Poseł '
+                          "w CRM.</div></div>")
         if not isinstance(recovery, dict) or recovery.get("state") != "confirmed":
             alerts.append(f'<div class="flash warn">{icon("alert")}<div><strong>Pakiet odzyskiwania nie jest zapisany.</strong> '
                           'Bez niego biuro nie odzyska dostępu po utracie urządzeń i kont. '
@@ -1023,6 +1033,63 @@ class View:
         return self.page("Konta panelu", body, active="konta", intro="Administratorzy tego panelu.",
                          actions=f'<a class="btn secondary" href="{BASE}/haslo">Zmień własne hasło</a>')
 
+    # --- first CRM account ---------------------------------------------------------------------------------------------
+    def crm_form(self, crm: dict, back: str | None = None) -> str:
+        """Form of request crm.first_account; a pending first account pre-fills its address (new link)."""
+        pending = [p for p in crm.get("pending") or [] if isinstance(p, dict) and isinstance(p.get("email"), str)]
+        waiting = next((p["email"] for p in pending if p.get("role") == "posel"), "")
+        note = ""
+        if waiting:
+            note = (f'<div class="flash info">{icon("info")}<div>Konto Posła <strong>{h(waiting)}</strong> czeka na '
+                    "aktywację: hasło nie zostało jeszcze ustawione. Jeśli link zginął albo wygasł, wygeneruj nowy dla "
+                    "tego samego adresu — poprzedni przestanie działać.</div></div>")
+        elif crm.get("ok") is False and "configured" not in crm:
+            note = (f'<div class="flash warn">{icon("alert")}<div>Nie udało się sprawdzić kont CRM (baza danych '
+                    "niedostępna?). Możesz spróbować — serwer sam odmówi, jeśli konto Posła już istnieje.</div></div>")
+        ne, nn = self.uid("crm-email"), self.uid("crm-name")
+        return note + self.form(
+            "konto-crm",
+            self.field("Imię i nazwisko Posła", f'<input id="{nn}" name="full_name" type="text" required '
+                                                 'maxlength="200" autocomplete="off">')
+            + self.field("Adres e-mail Posła", f'<input id="{ne}" name="email" type="email" required maxlength="254" '
+                                              f'autocapitalize="none" spellcheck="false" autocomplete="off" '
+                                              f'value="{h(waiting)}">',
+                         "Login do CRM. Wiadomość na ten adres nie jest wysyłana."),
+            "Wygeneruj nowy link" if waiting else "Załóż konto Posła", busy="Tworzenie konta…", back=back)
+
+    @staticmethod
+    def crm_explainer() -> str:
+        return ("<p>Pierwsze konto w CRM ma rolę <strong>Poseł</strong> (pełne uprawnienia). Panel nie ustala hasła: "
+                "pokaże jednorazowy link, przez który Poseł sam ustawi hasło, a potem włączy uwierzytelnianie "
+                "dwuskładnikowe (CRM tego wymaga). Ani panel, ani dostawca nie poznają hasła. Kolejne konta — "
+                "pracowników i asystentów — zakłada Poseł w CRM.</p>")
+
+    def crm_first_account(self, crm: dict) -> str:
+        body = '<div class="card">' + self.crm_explainer() + self.crm_form(crm) + "</div>"
+        return self.page("Pierwsze konto CRM", body, active="konto-crm",
+                         intro="Konto Posła w CRM biura — tylko dopóki CRM nie ma konta Posła ani Administratora.")
+
+    def crm_result(self, d: dict) -> str:
+        link = d.get("link") if isinstance(d.get("link"), str) else ""
+        crm_url = d.get("crm_url") if isinstance(d.get("crm_url"), str) else self.crm_url
+        login = (f'<a href="{h(crm_url)}" target="_blank" rel="noopener noreferrer">{h(crm_url)}</a>'
+                 if crm_url else "adres CRM biura")
+        return (f'<div class="card"><h2>Link dla Posła</h2>'
+                f'<p>Konto: <strong>{h(d.get("full_name"))}</strong>, <code>{h(d.get("email"))}</code>. Przekaż link '
+                "Posłowi osobiście — nie wysyłaj go e-mailem ani komunikatorem: kto ma link, ustawi hasło do "
+                "konta.</p>"
+                + self.secret_words(link, "Link jednorazowy do ustawienia hasła")
+                + self.qr_block(link, "Link do ustawienia hasła (telefon Posła)")
+                + "<h2>Co dalej — Poseł</h2><ol>"
+                "<li>Otwiera link na urządzeniu podłączonym do sieci biura (tailnet) — poza nią CRM nie działa.</li>"
+                "<li>Ustawia własne hasło: co najmniej 12 znaków, małe i wielkie litery, cyfra i znak specjalny.</li>"
+                "<li>Włącza uwierzytelnianie dwuskładnikowe: skanuje kod w aplikacji uwierzytelniającej (np. Aegis, "
+                "FreeOTP, Google Authenticator). Bez tego CRM się nie otworzy.</li>"
+                f"<li>Kolejne logowania: {login} — e-mail, hasło i kod z aplikacji.</li></ol>"
+                '<p class="hint">Link jest jednorazowy i ważny 24 godziny. Zgubiony lub wygasły link: wygeneruj nowy '
+                "na stronie „Pierwsze konto CRM” dla tego samego adresu. Link zniknie z serwera po 10 minutach i nie "
+                "da się go odtworzyć.</p></div>")
+
     # --- security: temporary lockdown and black box --------------------------------------------------------------------
     def security(self, doc: dict | None) -> str:
         doc = doc if isinstance(doc, dict) else {}
@@ -1183,6 +1250,9 @@ class View:
         contacts_ok = isinstance(contacts, dict) and isinstance(contacts.get("primary"), dict)
         recovery_ok = isinstance(recovery, dict) and recovery.get("state") == "confirmed"
         admins = [u for u, d in users.items() if isinstance(d, dict) and d.get("enabled") and d.get("kind") != "emergency"]
+        crm = snap.get("crm") if isinstance(snap.get("crm"), dict) else {}
+        crm_ok = crm.get("configured") is True
+        crm_waiting = any(isinstance(p, dict) for p in crm.get("pending") or [])
 
         def nav_buttons(next_label: str = "Dalej", enabled: bool = True) -> str:
             left = f'<a class="btn secondary" href="{BASE}/start/{prev}">Wstecz</a>' if prev else ""
@@ -1195,7 +1265,8 @@ class View:
                     "<p>Ten panel służy do zarządzania serwerem biura: urządzeniami, kontami administratorów, "
                     "aktualizacjami, dostępem serwisowym dostawcy i trybami awaryjnymi. Danych wyborców tu nie ma — "
                     "są w CRM.</p><p>Pierwsza konfiguracja prowadzi Cię przez kilka kroków (ok. 15 minut):</p><ol>"
-                    "<li>Kontakty do zgłaszania incydentów.</li><li>Przegląd ustawień domyślnych — co jest włączone "
+                    "<li>Kontakty do zgłaszania incydentów.</li><li>Konto Posła w CRM.</li>"
+                    "<li>Przegląd ustawień domyślnych — co jest włączone "
                     "i co możesz wyłączyć.</li><li>Drugi administrator i urządzenia personelu.</li>"
                     "<li>Pakiet odzyskiwania (jednorazowy).</li></ol>"
                     "<h3>Zasady bezpieczeństwa panelu</h3><ul><li>Każda zmiana wymaga nowego kodu TOTP z aplikacji "
@@ -1209,6 +1280,14 @@ class View:
                     + (f'<div class="flash ok">{icon("check")}<div>Kontakty są zapisane. Możesz je poprawić albo przejść '
                        "dalej.</div></div>" if contacts_ok else "")
                     + self.contacts_form(contacts, back=back) + nav_buttons(enabled=contacts_ok) + "</div>")
+        elif step == "crm":
+            if crm_ok:
+                inner = (f'<div class="flash ok">{icon("check")}<div>CRM ma już konto Posła. Kolejne konta zakłada '
+                         "Poseł w CRM.</div></div>")
+            else:
+                inner = self.crm_explainer() + self.crm_form(crm, back=back)
+            body = ('<div class="card"><h2>Pierwsze konto w CRM</h2>' + inner
+                    + nav_buttons("Dalej" if crm_ok or crm_waiting else "Pomiń na razie") + "</div>")
         elif step == "ustawienia":
             auto = (update or {}).get("auto_security") or {}
             auto_on = auto.get("policy") is not False and not auto.get("admin_optout")
@@ -1261,6 +1340,8 @@ class View:
         else:
             checks = [
                 (contacts_ok, "Kontakty incydentów", "zapisane" if contacts_ok else "brak — wymagane", "kontakty"),
+                (crm_ok, "Konto Posła w CRM", "aktywne" if crm_ok else "czeka na ustawienie hasła przez Posła"
+                 if crm_waiting else "brak — zalecane", "crm"),
                 (len(admins) >= 2, "Administratorzy", f"{len(admins)} aktywne konto/a"
                  + ("" if len(admins) >= 2 else " — zalecane co najmniej 2"), "zespol"),
                 (recovery_ok, "Pakiet odzyskiwania", "zapisany" if recovery_ok else "niezapisany — zalecane przed "
@@ -1304,6 +1385,8 @@ class View:
                 parts.append(self.enroll_result(data))
             elif rtype in ("console.user.add", "console.user.reset_totp", "console.setup"):
                 parts.append(self.totp_result(data))
+            elif rtype == "crm.first_account":
+                parts.append(self.crm_result(data))
         if extra and extra.get("temporary_password"):
             parts.append(f'<div class="card"><h2>Hasło tymczasowe</h2><p class="secret">{h(extra["temporary_password"])}'
                          "</p><p>Przekaż je osobiście. Przy pierwszym logowaniu trzeba je zmienić.</p></div>")

@@ -244,6 +244,7 @@ class Executor:
             "lockdown.disable": self.h_lockdown_disable,
             "lockdown.blackbox": self.h_lockdown_blackbox,
             "export.start": self.h_export_start,
+            "crm.first_account": self.h_crm_first_account,
         }
         missing = set(contract.REQUEST_TYPES) ^ set(self.handlers)
         if missing:
@@ -961,6 +962,51 @@ class Executor:
             return Outcome("rejected", "blackbox", "Eksport jest niedostępny w trybie czarnej skrzynki.")
         return self.generic_failure(rc, out, "Eksport danych")
 
+    # --- handlers: first CRM account ----------------------------------------------------------------
+    def h_crm_first_account(self, ctx: Context) -> Outcome:
+        """First CRM account (role posel) with a one-time link to set the password (CONTRACT §4.3).
+
+        A link, not a password: the console and the vendor never know the Poseł's password, the
+        app forces 2FA enrolment after it is set, and GoTrue generates the link without sending
+        mail (a new office has no e-mail provider). The result is sensitive (10 minutes)."""
+        email = ctx.params["email"]
+        # --opt=value: a name starting with "-" must not read as an option.
+        rc, out, _ = self.run_tool(contract.CLI_STACK, ["crm-first-account", "--email=" + email,
+                                                        "--name=" + ctx.params["full_name"], "--json"])
+        out = out if isinstance(out, dict) else {}
+        if rc == 0:
+            link = out.get("link")
+            if not isinstance(link, str) or not re.fullmatch(r"https://[^\s\"'<>]{10,2000}", link):
+                return Outcome("error", "tool_output", "Narzędzie nie zwróciło linku. Zgłoś to dostawcy.")
+            mode = "reissued" if out.get("mode") == "reissued" else "created"
+            self.refresh_crm_snapshot()
+            crm_host = self.env.get("LEGATTO_HOST_CRM") or ""
+            message = ("Nowy link do konta Posła gotowy; poprzedni przestał działać." if mode == "reissued" else
+                       "Konto Posła w CRM utworzone. Przekaż link osobiście — zniknie z panelu po 10 minutach.")
+            user_id = out.get("user_id") if isinstance(out.get("user_id"), str) else None
+            return Outcome("ok", "crm_account_" + mode, message,
+                           data={"link": link, "email": email, "full_name": ctx.params["full_name"], "mode": mode,
+                                 "crm_url": f"https://{crm_host}/" if crm_host else None},
+                           sensitive=True, audit_event="console.crm.first_account",
+                           audit_params={"mode": mode, "role": "posel", "crm_user_id": user_id or "-"})
+        if rc == 20:
+            self.refresh_crm_snapshot()
+            return Outcome("rejected", "crm_configured",
+                           "CRM ma już konto Posła lub Administratora. Kolejne konta zakłada Poseł w CRM "
+                           "(Administracja → Użytkownicy).")
+        if rc == 21:
+            pending = [x for x in out.get("pending") or [] if isinstance(x, str)]
+            return Outcome("rejected", "crm_pending_other",
+                           "Pierwsze konto CRM czeka już na aktywację" + (f" ({', '.join(pending)})" if pending else "")
+                           + ". Wpisz ten sam adres, aby wygenerować nowy link.")
+        if rc == 22:
+            return Outcome("rejected", "email_taken", "Ten adres e-mail ma już inne konto w CRM.")
+        if rc == 23:
+            return Outcome("rejected", "reissue_unsupported",
+                           "Zainstalowana wersja CRM nie umie wygenerować nowego linku. Zainstaluj aktualizację CRM "
+                           "albo zgłoś to dostawcy.")
+        return self.generic_failure(rc, out, "Założenie konta CRM")
+
     # --- handlers: console accounts --------------------------------------------------------------------
     def _new_account(self, login: str, display_name: str, password_hash: str, must_change: bool,
                      kind: str = "admin") -> str:
@@ -1156,7 +1202,8 @@ class Executor:
                 self.unlink_quiet(location)
 
     # --- snapshot -------------------------------------------------------------------------------------
-    def refresh_snapshot(self) -> dict:
+    def refresh_snapshot(self, only: tuple[str, ...] | None = None) -> dict:
+        """Rewrite snapshot.json; `only` refreshes the named sections and keeps the others."""
         location = self.p(contract.CONSOLE_SNAPSHOT)
         previous = store.read_json(location)
         previous = previous if isinstance(previous, dict) else {}
@@ -1189,10 +1236,28 @@ class Executor:
                 raise Rejected("staff_unreadable", "staff")
             return {"items": sorted(x for x in items if isinstance(x, str))}
 
-        section("nodes", nodes)
-        section("staff", staff)
+        def crm() -> dict:
+            # Bootstrap is one-way: once a Poseł/Administrator has a password the database is not asked again.
+            old = previous.get("crm")
+            if isinstance(old, dict) and old.get("ok") and old.get("configured") is True and only is None:
+                return {"configured": True, "pending": []}
+            rc, out, _ = self.run_tool(contract.CLI_STACK, ["crm-accounts", "--json"], timeout=60)
+            if rc != 0 or not isinstance(out, dict) or not isinstance(out.get("pending"), list):
+                raise Rejected("crm_failed", "crm")
+            pending = [{"email": p["email"], "role": p.get("role")} for p in out["pending"]
+                       if isinstance(p, dict) and isinstance(p.get("email"), str)]
+            return {"configured": out.get("configured") is True, "pending": pending}
+
+        for key, loader in (("nodes", nodes), ("staff", staff), ("crm", crm)):
+            if only is None or key in only:
+                section(key, loader)
+            elif isinstance(previous.get(key), dict):
+                snapshot[key] = previous[key]
         self.write_console_file(location, snapshot)
         return snapshot
+
+    def refresh_crm_snapshot(self) -> None:
+        self.refresh_snapshot(only=("crm",))
 
     def snapshot(self) -> int:
         problems = layout_problems()

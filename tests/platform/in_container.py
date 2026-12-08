@@ -494,6 +494,115 @@ elif cmd == "run":
                 self.assertEqual(len(calls), 1 if mode == "no-app" else 3)
 
 
+class T4CrmFirstAccount(unittest.TestCase):
+    """legatto-stack crm-accounts / crm-first-account with a fake docker (database and app CLI)."""
+
+    LINK = "https://app.legatto-example.example/auth/v1/verify?token=feedc0ffee&type=invite&redirect_to=x"
+    STATE = "/tmp/fake-docker-crm"
+    COMPOSE = "/tmp/crm-compose"
+    FAKE_DOCKER = """#!/usr/bin/python3
+import json, os, sys
+state = os.environ.get("FAKE_DOCKER_STATE", "/tmp/fake-docker-crm")  # docker compose runs with a minimal env
+args = sys.argv[1:]
+with open(state + "/calls.jsonl", "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+with open(state + "/crm.json") as fh:
+    crm = json.load(fh)
+if args[:3] == ["exec", "-i", "supabase-db"]:
+    sys.stdin.read()
+    print("LGT|" + json.dumps(crm["db"]))
+elif args[0] == "ps":
+    print("c0ffee")
+elif args[0] == "inspect":
+    print("sha256:" + "ab" * 32)
+elif args[0] == "compose":
+    app = crm["app"]
+    sys.stderr.write(app.get("stderr", "Konto Posła utworzone (id 6b1f).") + "\\n")
+    if app.get("stdout"):
+        print(app["stdout"])
+    if app.get("rc", 0) == 0 and "after" in crm:
+        crm["db"] = crm["after"]
+        with open(state + "/crm.json", "w") as fh:
+            json.dump(crm, fh)
+    sys.exit(app.get("rc", 0))
+else:
+    sys.exit(1)
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        for rel in ("supabase/docker-compose.yml", "docker-compose.legatto.yml"):
+            os.makedirs(os.path.dirname(os.path.join(cls.COMPOSE, rel)), exist_ok=True)
+            open(os.path.join(cls.COMPOSE, rel), "w").close()
+        os.makedirs("/run/legatto/env", exist_ok=True)
+        if not os.path.exists("/run/legatto/env/compose.env"):
+            open("/run/legatto/env/compose.env", "w").close()
+
+    def stack(self, args, db, app=None, after=None):
+        shutil.rmtree(self.STATE, ignore_errors=True)
+        os.makedirs(self.STATE + "/bin")
+        with open(self.STATE + "/bin/docker", "w") as fh:
+            fh.write(self.FAKE_DOCKER)
+        os.chmod(self.STATE + "/bin/docker", 0o755)
+        crm = {"db": db, "app": app or {}}
+        if after is not None:
+            crm["after"] = after
+        with open(self.STATE + "/crm.json", "w") as fh:
+            json.dump(crm, fh)
+        env = dict(os.environ, FAKE_DOCKER_STATE=self.STATE, PATH=self.STATE + "/bin:" + os.environ["PATH"])
+        proc = run([STACK] + args, env=env)
+        calls = []
+        if os.path.exists(self.STATE + "/calls.jsonl"):
+            with open(self.STATE + "/calls.jsonl") as fh:
+                calls = [json.loads(line) for line in fh]
+        return proc, calls
+
+    def first(self, db, app=None, after=None, email=" Posel@Example.PL ", name="-Jan  Kowalski"):
+        return self.stack(["crm-first-account", "--email=" + email, "--name=" + name, "--json",
+                           "--compose-dir", self.COMPOSE], db, app, after)
+
+    EMPTY = {"configured": False, "accounts": 0, "pending": []}
+    PENDING = {"configured": False, "accounts": 0, "pending": [{"id": "6b1f", "email": "posel@example.pl",
+                                                                "role": "posel"}]}
+
+    def test_accounts_state(self):
+        proc, calls = self.stack(["crm-accounts", "--json"], self.PENDING)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), self.PENDING)
+        self.assertEqual(calls[0][:7], ["exec", "-i", "supabase-db", "psql", "-h", "127.0.0.1", "-U"])
+
+    def test_creates_through_the_app_cli_and_prints_the_link_only_to_stdout(self):
+        proc, calls = self.first(self.EMPTY, {"stdout": self.LINK}, after=self.PENDING)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"link": self.LINK, "mode": "created", "email": "posel@example.pl",
+                                                   "user_id": "6b1f"})
+        self.assertNotIn("token=", proc.stderr)
+        compose = [c for c in calls if c[0] == "compose"]
+        self.assertEqual(len(compose), 1)
+        self.assertEqual(compose[0][compose[0].index("exec"):],
+                         ["exec", "--no-TTY", "app", "/nodejs/bin/node", "/app/server/first-posel.mjs",
+                          "--email=posel@example.pl", "--name=-Jan Kowalski", "--delivery=link"])
+        proc, _ = self.first(self.PENDING, {"stdout": self.LINK}, after=self.PENDING)
+        self.assertEqual((proc.returncode, json.loads(proc.stdout)["mode"]), (0, "reissued"))
+
+    def test_refusals(self):
+        configured = {"configured": True, "accounts": 1, "pending": []}
+        for db, app, rc in ((configured, None, 20), (self.PENDING, None, 21)):
+            proc, calls = self.first(db, app, email="inny@example.pl")
+            self.assertEqual(proc.returncode, rc, proc.stderr)
+            self.assertEqual([c for c in calls if c[0] == "compose"], [], "the app is not asked")
+        self.assertIn("posel@example.pl", json.loads(proc.stdout)["pending"])
+        for db, app, rc in ((self.PENDING, {"rc": 20}, 23), (self.EMPTY, {"rc": 21}, 22), (self.EMPTY, {"rc": 22}, 21),
+                            (self.EMPTY, {"rc": 20}, 20), (self.EMPTY, {"rc": 1}, 1)):
+            with self.subTest(app=app):
+                self.assertEqual(self.first(db, app)[0].returncode, rc)
+        proc, _ = self.first(self.EMPTY, {"stdout": "not-a-link token=feedc0ffee"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("feedc0ffee", proc.stdout + proc.stderr)
+        for email, name in (("bad", "Jan Kowalski"), ("posel@example.pl", "J"), ("posel@example.pl", "Jan\x01Kowalski")):
+            self.assertEqual(self.first(self.EMPTY, email=email, name=name)[0].returncode, 2)
+
+
 # --- systemd units ------------------------------------------------------------------------------
 
 def install_tools(names):

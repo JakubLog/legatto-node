@@ -72,7 +72,7 @@ REDIRECT_ON_OK = {"recovery.confirm": "odzyskiwanie", "console.onboarding": "", 
                   "lockdown.disable": "bezpieczenstwo"}
 # Routes available before the first-run guide is finished.
 ONBOARDING_OPEN = re.compile(r"/(start(/[a-z]+)?|haslo|odzyskiwanie(/kod)?|bezpieczenstwo(/czarna-skrzynka)?"
-                             r"|zadania/.*|ping)")
+                             r"|konto-crm|zadania/.*|ping)")
 
 
 def log(message: str) -> None:
@@ -269,6 +269,7 @@ class App:
             "/bezpieczenstwo/czarna-skrzynka": self.page_blackbox_confirm,
             "/eksport": self.page_export,
             "/start": self.page_onboarding_start,
+            "/konto-crm": self.page_crm,
         }
         self.actions: dict[str, tuple[Callable[[dict, Session], tuple[str, dict, dict]], str]] = {
             "/wydania/autosecurity": (self.act_autosecurity, "wydania"),
@@ -294,6 +295,7 @@ class App:
             "/bezpieczenstwo/czarna-skrzynka": (self.act_blackbox, "bezpieczenstwo/czarna-skrzynka"),
             "/eksport": (self.act_export, "eksport"),
             "/start/zakoncz": (self.act_onboarding, "start/koniec"),
+            "/konto-crm": (self.act_crm_first_account, "konto-crm"),
         }
 
     # --- entry point ---------------------------------------------------------------------------------
@@ -356,7 +358,7 @@ class App:
         return pages.View(self.config.tz, self.config.title, session.login, session.display_name, session.csrf, flash,
                           crm_url=f"https://{self.config.crm_host}/" if self.config.crm_host else None,
                           lockdown=data.status("lockdown"), onboarding_done=self.onboarding_done(),
-                          idle_seconds=IDLE_LOGOUT_SECONDS)
+                          idle_seconds=IDLE_LOGOUT_SECONDS, crm_needed=not data.crm_configured())
 
     @staticmethod
     def onboarding_done() -> bool:
@@ -517,6 +519,12 @@ class App:
             return self.html(self.view(session).expired_result(eid), 404)
         return self.html(self.view(session).export_progress(eid, data.export_result(eid)))
 
+    def page_crm(self, req: Request, session: Session) -> Response:
+        if data.crm_configured():  # bootstrap only: later accounts are made by the Poseł in the CRM
+            session.flash.append(("info", "CRM ma już konto Posła. Kolejne konta zakłada Poseł w CRM."))
+            return Response.redirect(BASE + "/")
+        return self.html(self.view(session).crm_first_account(data.crm()))
+
     def page_onboarding_start(self, req: Request, session: Session) -> Response:
         return Response.redirect(BASE + "/start/witaj")
 
@@ -548,7 +556,8 @@ class App:
             session.flash.append(("ok", str(result.get("message") or "Wykonano.")))
             target = back if rtype == "recovery.confirm" and back else REDIRECT_ON_OK[rtype]
             return Response.redirect(f"{BASE}/{target}")
-        if ok and back and back.startswith("start/") and rtype not in ("device.enroll", "console.user.add"):
+        if ok and back and back.startswith("start/") and rtype not in ("device.enroll", "console.user.add",
+                                                                       "crm.first_account"):
             session.flash.append(("ok", str(result.get("message") or "Wykonano.")))
             return Response.redirect(f"{BASE}/{back}")
         extra = session.secrets.get(rid) if ok else None
@@ -559,7 +568,8 @@ class App:
     def back_for(rtype: str) -> str:
         return {"breakglass": "dostep", "update": "wydania", "device": "urzadzenia",
                 "staff": "urzadzenia", "features": "funkcje", "recovery": "odzyskiwanie", "contacts": "kontakty",
-                "console": "konta", "lockdown": "bezpieczenstwo", "export": "eksport"}.get(rtype.split(".")[0], "")
+                "console": "konta", "lockdown": "bezpieczenstwo", "export": "eksport",
+                "crm": "konto-crm"}.get(rtype.split(".")[0], "")
 
     def apply_result(self, session: Session, result: dict) -> None:
         """Session side effects of finished requests (password change clears the must-change flag)."""
@@ -971,6 +981,12 @@ class App:
         if not (isinstance(contacts, dict) and isinstance(contacts.get("primary"), dict)):
             raise Invalid("onboarding_incomplete", "Najpierw zapisz kontakty incydentów.")
         return "console.onboarding", {}, {}
+
+    def act_crm_first_account(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        if data.crm_configured():
+            raise Invalid("crm_configured", "CRM ma już konto Posła. Kolejne konta zakłada Poseł w CRM.")
+        return "crm.first_account", {"email": form.get("email", "").strip().lower(),
+                                     "full_name": self._text(form.get("full_name", ""))}, {}
 
 
 # --- server -------------------------------------------------------------------------------------------------

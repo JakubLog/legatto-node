@@ -29,6 +29,8 @@ SLUG_RE = re.compile(r"[a-z][a-z0-9-]{1,30}")  # LEGATTO_SLUG (office.env)
 
 DISPLAY_NAME_MAX = 80
 CONTACT_FIELD_MAX = 200  # integrator condition for contacts.set
+CRM_NAME_MAX = 200  # profiles.full_name limit of the app (admin-create-user, first-posel)
+CRM_EMAIL_MAX = 254
 STAFF_MAX = 200
 ICS_HOSTS_MAX = 50  # egress lane limit
 SETUP_CODE_RE = re.compile(r"[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}")
@@ -313,6 +315,12 @@ def params_for(rtype: str, params: Any) -> dict[str, Any]:
             "iod": _person(p.get("iod"), "iod", False),
             "notes": plain_text(p.get("notes", ""), "notes", 0, CONTACT_FIELD_MAX),
         }
+    if rtype == "crm.first_account":
+        _exact_keys(p, {"email", "full_name"})
+        email = plain_text(p["email"], "email", 3, CRM_EMAIL_MAX)
+        if not EMAIL_RE.fullmatch(email) or email != email.lower():
+            raise Invalid("bad_params", "Podaj poprawny adres e-mail (małymi literami).")
+        return {"email": email, "full_name": plain_text(p["full_name"], "full_name", 2, CRM_NAME_MAX)}
     raise Invalid("bad_type", "Nieznany typ żądania.")
 
 

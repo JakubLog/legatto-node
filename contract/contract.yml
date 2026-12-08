@@ -449,6 +449,7 @@ legatto_requests:
     - lockdown.disable                       # lift the temporary lockdown: legatto-lockdown disable
     - lockdown.blackbox                      # black box (irreversible from the office side): legatto-lockdown blackbox
     - export.start                           # full server export: legatto-export start --id <request id>
+    - crm.first_account                      # first CRM account (posel), one-time link: legatto-stack crm-first-account
   setup_code_ttl_hours: 24
   console_emergency_login: awaryjny          # reserved; managed only by legatto-recovery-pack (R10)
 

@@ -16,7 +16,7 @@ import zipfile
 
 import harness
 from harness import ADMIN_HOST, OFFICE_IP, STAFF_IP
-from legatto_console import contract, crypto, web
+from legatto_console import contract, crypto, store, web
 
 PASSWORD = "correct horse battery"
 
@@ -654,6 +654,102 @@ class Flows(PanelCase):
             self.assertEqual(status, 404)
             self.assertNotIn("raz dwa trzy", html)
 
+
+
+class CrmFirstAccount(PanelCase):
+    """First CRM account: only while the CRM has no Poseł/Administrator, TOTP-confirmed, link shown once."""
+
+    TOKEN = "feedc0ffee0123456789"
+    LINK = f"https://app.legatto-example.example/auth/v1/verify?token={TOKEN}&type=invite&redirect_to=x"
+    FORM = 'action="/console/konto-crm"'
+
+    def crm_state(self, configured, pending=()):
+        doc = {"configured": configured, "pending": [{"email": e, "role": "posel"} for e in pending]}
+        snap = store.read_json(self.tree.p(contract.CONSOLE_SNAPSHOT)) or {"v": 1}
+        snap["crm"] = {"ok": True, **doc}
+        self.tree.write_json(contract.CONSOLE_SNAPSHOT, snap, mode=0o640, gid=self.tree.gid)
+        self.tree.fake(contract.CLI_STACK, {
+            "crm-accounts": {"rc": 0, "stdout": doc},
+            "crm-first-account": {"rc": 0, "stdout": {"link": self.LINK, "mode": "created", "email": "posel@example.pl",
+                                                      "user_id": "6b1f"}}})
+
+    def test_page_only_while_the_crm_has_no_account(self):
+        b = self.browser()
+        self.login(b)
+        self.crm_state(False)
+        status, _, html = b.request("GET", "/console/konto-crm")
+        self.assertEqual(status, 200)
+        self.assertIn(self.FORM, html)
+        self.assertIn('href="/console/konto-crm"', b.request("GET", "/console/")[2])
+        self.crm_state(False, pending=["posel@example.pl"])
+        self.assertIn('value="posel@example.pl"', b.request("GET", "/console/konto-crm")[2])  # new link, same address
+
+        self.crm_state(True)
+        status, headers, _ = b.request("GET", "/console/konto-crm")
+        self.assertEqual((status, headers["Location"]), (303, "/console/"))
+        self.assertNotIn('href="/console/konto-crm"', b.request("GET", "/console/")[2])
+        self.assertNotIn(self.FORM, b.request("GET", "/console/start/crm")[2])
+        before = self.spool_count()
+        self.action(b, "/console/konto-crm", {"email": "posel@example.pl", "full_name": "Jan Kowalski"})
+        self.assertEqual(self.spool_count(), before)  # refused in the panel, nothing reaches the executor
+        self.assertEqual(self.tree.calls(contract.CLI_STACK), [])
+
+    def test_guide_step_offers_the_form(self):
+        os.unlink(self.tree.p(contract.ONBOARDING_FILE))
+        self.crm_state(False)
+        b = self.browser()
+        self.login(b)
+        status, _, html = b.request("GET", "/console/start/crm")
+        self.assertEqual(status, 200)
+        self.assertIn(self.FORM, html)
+        self.assertIn('name="back" value="start/crm"', html)
+        self.assertEqual(b.request("GET", "/console/konto-crm")[0], 200)  # reachable before the guide ends
+        status, headers, _ = self.action(b, "/console/konto-crm", {"email": "posel@example.pl",
+                                                                    "full_name": "Jan Kowalski", "back": "start/crm"})
+        status, _, html = self.follow(b, headers["Location"])
+        self.assertEqual(status, 200)  # the link page, not a redirect back into the guide
+        self.assertIn(self.TOKEN, html)
+
+    def test_totp_required_and_link_shown_once_to_its_owner(self):
+        self.crm_state(False)
+        b = self.browser()
+        self.login(b)
+        _, _, html = b.request("GET", "/console/konto-crm")
+        before = self.spool_count()
+        form = {"csrf": b.csrf(html), "email": "posel@example.pl", "full_name": "Jan Kowalski"}
+        status, _, _ = b.request("POST", "/console/konto-crm", form=dict(form, totp=""))
+        self.assertEqual(status, 303)
+        self.assertEqual(self.spool_count(), before)  # no code, no request
+        self.tree.forget_step("szef")
+        status, headers, _ = b.request("POST", "/console/konto-crm",
+                                       form=dict(form, totp=self.tree.totp("szef", offset_steps=5)))
+        _, _, html = self.follow(b, headers["Location"])
+        self.assertNotIn(self.TOKEN, html)
+        self.assertEqual(self.tree.calls(contract.CLI_STACK), [])  # a wrong code never reaches the tool
+
+        status, headers, _ = self.action(b, "/console/konto-crm", {"email": " Posel@Example.PL ",
+                                                                    "full_name": " Jan   Kowalski "})
+        location = headers["Location"]
+        status, _, html = self.follow(b, location)
+        self.assertEqual(status, 200)
+        self.assertIn(self.TOKEN, html)
+        self.assertIn("<svg", html)  # QR code for a phone
+        self.assertNotIn("<script>", html)
+        call = [c for c in self.tree.calls(contract.CLI_STACK) if c["argv"][0] == "crm-first-account"][-1]
+        self.assertEqual(call["argv"][1:3], ["--email=posel@example.pl", "--name=Jan Kowalski"])
+        other = self.browser()
+        self.login(other, user="anna")
+        status, _, html = self.follow(other, location)
+        self.assertEqual(status, 404)
+        self.assertNotIn(self.TOKEN, html)
+        self.tree.clock_offset = contract.SENSITIVE_RESULT_TTL_SECONDS + 1
+        self.tree.ex.prune()
+        self.tree.clock_offset = 0
+        self.assertNotIn(self.TOKEN, self.follow(b, location)[2])
+        for directory in (contract.REQUESTS_RESULTS, contract.REQUESTS_ARCHIVE):
+            for name in os.listdir(self.tree.p(directory)):
+                with open(os.path.join(self.tree.p(directory), name), encoding="utf-8") as handle:
+                    self.assertNotIn(self.TOKEN, handle.read(), name)
 
 
 class SessionStore(unittest.TestCase):

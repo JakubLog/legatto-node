@@ -1,5 +1,7 @@
 """legatto-console-exec: spool rules, TOTP anti-replay, every request type, pruning, setup and emergency account."""
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -487,6 +489,72 @@ class Handlers(TreeCase):
         res = self.call("export.start", {})
         self.assertEqual((res["status"], res["data"]["export_id"]), ("ok", res["id"]))
         self.assertEqual(self.last_argv(contract.CLI_EXPORT)[:3], ["start", "--id", res["id"]])
+
+    CRM_LINK = ("https://app.example.pl/auth/v1/verify?token=0f1e2d3c4b5a69788796a5b4c3d2e1f0&type=invite"
+                "&redirect_to=https%3A%2F%2Fapp.example.pl%2Flogin")
+
+    def test_first_crm_account_link_is_shown_once_and_never_kept(self):
+        pending = {"configured": False, "accounts": 0,
+                   "pending": [{"id": "6b1f", "email": "posel@example.pl", "role": "posel"}]}
+        self.tree.fake(contract.CLI_STACK, {
+            "crm-first-account": {"rc": 0, "stdout": {"link": self.CRM_LINK, "mode": "created",
+                                                      "email": "posel@example.pl", "user_id": "6b1f"}},
+            "crm-accounts": {"rc": 0, "stdout": pending}})
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            res = self.call("crm.first_account", {"email": "posel@example.pl", "full_name": "Jan Kowalski"})
+        self.assertEqual((res["status"], res["sensitive"], res["data"]["link"]), ("ok", True, self.CRM_LINK))
+        # --opt=value keeps a name starting with "-" from reading as an option.
+        self.assertEqual([c["argv"] for c in self.tree.calls(contract.CLI_STACK) if c["argv"][0] == "crm-first-account"],
+                         [["crm-first-account", "--email=posel@example.pl", "--name=Jan Kowalski", "--json"]])
+        audit = self.tree.audit_entries()
+        entry = [e for e in audit if e["event"] == "console.crm.first_account"][-1]
+        self.assertEqual((entry["actor"]["id"], entry["params"]["mode"]), ("szef", "created"))
+        for where in (json.dumps(audit), stderr.getvalue(),
+                      Path(self.tree.p(contract.REQUESTS_ARCHIVE), res["id"] + ".json").read_text()):
+            self.assertNotIn("token=", where)
+        self.assertNotIn("posel@example.pl", json.dumps(audit))  # no personal contact data in the audit log
+        snap = store.read_json(self.tree.p(contract.CONSOLE_SNAPSHOT))
+        self.assertEqual((snap["crm"]["configured"], snap["crm"]["pending"][0]["email"]), (False, "posel@example.pl"))
+        self.tree.clock_offset = contract.SENSITIVE_RESULT_TTL_SECONDS + 1
+        self.tree.ex.prune()
+        self.assertIsNone(self.tree.result(res["id"]))
+
+    def test_first_crm_account_refusals(self):
+        params = {"email": "posel@example.pl", "full_name": "Jan Kowalski"}
+        messages = {}
+        for rc, stdout, code in ((20, {"code": "crm_configured"}, "crm_configured"),
+                                 (21, {"code": "pending_other", "pending": ["inny@example.pl"]}, "crm_pending_other"),
+                                 (22, {"code": "email_taken"}, "email_taken"),
+                                 (23, {"code": "reissue_unsupported"}, "reissue_unsupported"),
+                                 (0, {"link": "http://evil.example/x"}, "tool_output"),
+                                 (4, None, "precondition")):
+            with self.subTest(rc=rc):
+                self.tree.fake(contract.CLI_STACK, {"crm-first-account": {"rc": rc, "stdout": stdout}})
+                res = self.call("crm.first_account", params)
+                self.assertEqual(res["code"], code)
+                self.assertNotEqual(res["status"], "ok")
+                self.assertNotIn("link", res["data"])
+                messages[code] = res["message"]
+        self.assertIn("inny@example.pl", messages["crm_pending_other"])  # which address to use for a new link
+        calls = len(self.tree.calls(contract.CLI_STACK))
+        self.assertEqual(self.call("crm.first_account", {"email": "Posel@example.pl", "full_name": "Jan"})["code"],
+                         "bad_params")
+        self.assertEqual(len(self.tree.calls(contract.CLI_STACK)), calls)
+
+    def test_crm_snapshot_stops_asking_once_configured(self):
+        self.tree.fake(contract.CLI_STACK, {"crm-accounts": {"rc": 0, "stdout": {"configured": False, "pending": []}}})
+        self.assertIs(self.tree.ex.refresh_snapshot()["crm"]["configured"], False)
+        self.tree.fake(contract.CLI_STACK, {"crm-accounts": {"rc": 0, "stdout": {"configured": True, "pending": []}}})
+        self.assertIs(self.tree.ex.refresh_snapshot()["crm"]["configured"], True)
+        asked = len(self.tree.calls(contract.CLI_STACK))
+        self.tree.fake(contract.CLI_STACK, {"crm-accounts": {"rc": 4, "stdout": None}})
+        snap = self.tree.ex.refresh_snapshot()
+        self.assertEqual((snap["crm"]["ok"], snap["crm"]["configured"]), (True, True))
+        self.assertEqual(len(self.tree.calls(contract.CLI_STACK)), asked)
+        self.tree.ex.refresh_crm_snapshot()  # explicit refresh (after a request) asks again; failure keeps the state
+        snap = store.read_json(self.tree.p(contract.CONSOLE_SNAPSHOT))
+        self.assertEqual((snap["crm"]["ok"], snap["crm"]["configured"]), (False, True))
 
     def test_onboarding_marks_the_guide_done(self):
         self.assertFalse(os.path.exists(self.tree.p(contract.ONBOARDING_FILE)))

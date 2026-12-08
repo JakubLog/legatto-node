@@ -78,11 +78,12 @@ Gdy w tailnecie nie zostało żadne urządzenie biura albo panel nie działa:
 
 Adres: `https://admin.app.<domena>/console/`. Otwiera się tylko z urządzenia biura w sieci biura (urządzenie pracownika ma dostęp tylko do CRM). Działa też na telefonie (menu pod przyciskiem w lewym górnym rogu). Logowanie: login, hasło, kod TOTP. Jak w banku: po **5 minutach bez aktywności** panel sam wylogowuje i wraca do logowania (minutę wcześniej pokazuje ostrzeżenie z przyciskiem „Zostań zalogowany”); najpóźniej po 8 h. Pięć błędnych kodów TOTP w 15 min blokuje konto. Przycisk „Otwórz CRM biura” prowadzi do CRM, a w CRM administrator ma w menu „Panel administratora biura”.
 
-Pierwsze konto zakłada biuro przy instalacji kodem jednorazowym od dostawcy (`/console/konfiguracja`, ważny 24 h, tylko z urządzenia biura). Po pierwszym logowaniu panel prowadzi przez **pierwszą konfigurację** (do jej zakończenia pozostałe strony są niedostępne, poza blokadą awaryjną): kontakty incydentów (wymagane), przegląd ustawień domyślnych z oznaczeniem, co jest włączone domyślnie i co można wyłączyć (automatyczne poprawki bezpieczeństwa, funkcje z ruchem zewnętrznym), drugi administrator i urządzenia personelu, pakiet odzyskiwania, podsumowanie. Potem panel działa w zwykłym układzie.
+Pierwsze konto zakłada biuro przy instalacji kodem jednorazowym od dostawcy (`/console/konfiguracja`, ważny 24 h, tylko z urządzenia biura). Po pierwszym logowaniu panel prowadzi przez **pierwszą konfigurację** (do jej zakończenia pozostałe strony są niedostępne, poza blokadą awaryjną): kontakty incydentów (wymagane), konto Posła w CRM (§3.1), przegląd ustawień domyślnych z oznaczeniem, co jest włączone domyślnie i co można wyłączyć (automatyczne poprawki bezpieczeństwa, funkcje z ruchem zewnętrznym), drugi administrator i urządzenia personelu, pakiet odzyskiwania, podsumowanie. Potem panel działa w zwykłym układzie.
 
 | Strona | Co można zrobić |
 |---|---|
-| Pulpit | ostrzeżenia (blokada, niezapisany pakiet odzyskiwania, komponenty wymagające uwagi) i stan aktualizacji, dostępu serwisowego, kopii bazy, testu odtworzenia, formularza, publikacji strony, certyfikatu, ruchu wychodzącego, dziennika audytu, trybu bezpieczeństwa |
+| Pulpit | ostrzeżenia (blokada, brak konta Posła w CRM, niezapisany pakiet odzyskiwania, komponenty wymagające uwagi) i stan aktualizacji, dostępu serwisowego, kopii bazy, testu odtworzenia, formularza, publikacji strony, certyfikatu, ruchu wychodzącego, dziennika audytu, trybu bezpieczeństwa |
+| Pierwsze konto CRM | tylko dopóki CRM nie ma konta Posła ani Administratora: konto Posła z jednorazowym linkiem (§3.1) |
 | Bezpieczeństwo | blokada tymczasowa i czarna skrzynka (§4.1) |
 | Wydania | zainstalowana wersja i kanał; oczekujące wydania z opisem zmian, poprawkami bezpieczeństwa i poszerzeniami ruchu wychodzącego; zatwierdzenie (w oknie nocnym, opcjonalnie „nie wcześniej niż", albo „Zainstaluj teraz"), odrzucenie, wycofanie, włączenie i wyłączenie automatycznych poprawek bezpieczeństwa |
 | Dostęp serwisowy | otwarcie i zamknięcie okna dla dostawcy; podsumowania okien (logowania SSH, polecenia sudo, uruchomienia Ansible, spójność dziennika) |
@@ -92,6 +93,17 @@ Pierwsze konto zakłada biuro przy instalacji kodem jednorazowym od dostawcy (`/
 | Eksport danych | pełny eksport serwera (§6.3) i odnośnik do czytelnego eksportu w CRM (§6.2) |
 | Kontakty incydentów | osoby zgłaszające naruszenia do UODO, zastępca, IOD (§7) |
 | Konta panelu | dodawanie kont (hasło startowe + QR do TOTP), nowy kod TOTP, hasło tymczasowe, usuwanie; zmiana własnego hasła |
+
+### 3.1 Pierwsze konto w CRM
+
+Nowy CRM nie ma żadnego konta, a konta zakłada w nim tylko zalogowany Poseł. Pierwsze konto — Posła — zakłada się więc w panelu biura: w pierwszej konfiguracji (krok „Konto CRM”) albo na stronie „Pierwsze konto CRM” (w menu i na pulpicie, dopóki CRM nie ma konta Posła ani Administratora z ustawionym hasłem).
+
+1. Wpisz imię i nazwisko oraz adres e-mail Posła (to jego login do CRM) i potwierdź kodem TOTP.
+2. Panel pokaże **jednorazowy link** (tekst i kod QR) — bez hasła. Przekaż go Posłowi osobiście, nie e-mailem ani komunikatorem: kto ma link, ustawi hasło do konta. Link znika z serwera po 10 minutach, jest ważny 24 godziny i działa raz.
+3. Poseł otwiera link na urządzeniu w sieci biura, ustawia własne hasło, a CRM od razu wymaga włączenia uwierzytelniania dwuskładnikowego (aplikacja TOTP). Kolejne logowania: `https://app.<domena>`.
+4. Kolejne konta (pracownicy, asystenci, Administrator) zakłada Poseł w CRM (Administracja → Użytkownicy).
+
+Dlaczego link, a nie hasło: ani panel, ani dostawca nie znają hasła Posła, a nowy serwer nie potrzebuje do tego dostawcy poczty e-mail (link nie jest wysyłany). Zgubiony albo wygasły link: wpisz na tej samej stronie ten sam adres — powstanie nowy link do tego samego konta (poprzedni przestaje działać). Inny adres panel odrzuci, dopóki pierwsze konto czeka na aktywację. Gdy Poseł ustawi hasło, strona znika; zakładanie kont wraca wyłącznie do CRM.
 
 Każda akcja zmieniająca stan wymaga kodu TOTP i trafia do dziennika audytu z nazwą urządzenia, z którego ją wykonano.
 

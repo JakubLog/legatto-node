@@ -63,6 +63,7 @@ CLI_RECOVERY_PACK = "legatto-recovery-pack"  # contract: legatto_cli.recovery_pa
 CLI_CONSOLE_EXEC = "legatto-console-exec"  # contract: legatto_cli.console_exec
 CLI_LOCKDOWN = "legatto-lockdown"  # contract: legatto_cli.lockdown
 CLI_EXPORT = "legatto-export"  # contract: legatto_cli.export
+CLI_STACK = "legatto-stack"  # contract: legatto_cli.stack
 
 # --- Spool -------------------------------------------------------------------
 REQUEST_VERSION = 1  # contract: legatto_requests.version
@@ -95,6 +96,7 @@ REQUEST_TYPES = (  # contract: legatto_requests.types
     "lockdown.disable",
     "lockdown.blackbox",
     "export.start",
+    "crm.first_account",
 )
 SENSITIVE_RESULT_TTL_SECONDS = 600  # CONTRACT §4.3: sensitive results are deleted after 10 minutes
 ARCHIVE_RETENTION_DAYS = 30  # CONTRACT §4.3: archive retention
