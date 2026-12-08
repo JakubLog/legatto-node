@@ -364,7 +364,7 @@ describe('POST /api/selftest', () => {
     const post = (body: Record<string, unknown>) =>
       call(env, '/api/selftest', { method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.7' }, body: JSON.stringify(body) });
     expect((await post({})).status).toBe(400);
-    expect((await post(selftestBody(undefined, ed25519.utils.randomSecretKey()))).status).toBe(403);
+    expect((await post(selftestBody(undefined, new Uint8Array(64).fill(5)))).status).toBe(403);
     expect(limits.filter((l) => l.startsWith('selftest:'))).toEqual([]);
     expect(limits.filter((l) => l.startsWith('ip:st:'))).toHaveLength(2);
     expect((await post(selftestBody())).status).toBe(429);
