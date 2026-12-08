@@ -1,15 +1,15 @@
 {
   "app": {
-    "ci_run": "https://github.com/JakubLog/legatto/actions/runs/46958265711",
-    "commit": "53a19629015fe12911165f8743db20aa2407d63e",
+    "ci_run": "https://github.com/JakubLog/legatto/actions/runs/48005900577",
+    "commit": "935e5f9a0f4b17aac14b20ee454249ea6574f5a7",
     "images": {
-      "app": "sha256:717aea630d21652475fa0b15178ce00385715d04dc7baf1eb9dc8ff978035480",
-      "functions": "sha256:2c7316b9b549755e7e478f6bd624cf57fdf75baa383667ce93818eb2e5e102f3",
-      "migrator": "sha256:53ca464dc1d75a88ee0e654b42c88c35864e39e98b3408689274ba6e0b8740bd"
+      "app": "sha256:5ae0c3617e2e3b0f3190f6347c0eb636a87e5c10ae3829364a775cd1b96ef28c",
+      "functions": "sha256:53451f2255d66c7841e184f138a0b8b2be7881117d98d4a506b28d9fb6695c18",
+      "migrator": "sha256:a915bb15fec0d1b9a31de6e7bba534bd78f8721d1a2b3086531f40f98c5aec6a"
     },
-    "release_sha256": "989c4421886907a392298b2119a0f542d04142d2c4f7a3a07e34ac7144122afe",
+    "release_sha256": "e172a3c57c270f9f5b8471bdb50eb6d4d1dd4e6440b299b7b34026129388fa12",
     "repo": "github.com/JakubLog/legatto",
-    "version": "0.1.4"
+    "version": "0.2.0"
   },
   "schema": "legatto-app-lock/1"
 }
