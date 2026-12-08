@@ -1,7 +1,9 @@
-"""Local release mirror for the updater tests: programmatic ed25519 keys,
-bundles, manifests, promotions, canary attestations, index and KRL, laid out
-exactly like legatto_release_layout. Runs on Python >= 3.9."""
+"""Local release mirror for the updater tests: programmatic ed25519 keys and
+ML-DSA-65 keys (mldsa_sign.py), bundles, manifests, promotions, canary
+attestations, index and KRL with .sig and .pqsig files, laid out exactly like
+legatto_release_layout. Runs on Python >= 3.9."""
 
+import base64
 import copy
 import gzip
 import hashlib
@@ -13,8 +15,29 @@ import subprocess
 import tarfile
 import time
 
+import mldsa_sign
+
 SSH_KEYGEN = os.environ.get("LEGATTO_SSH_KEYGEN_TEST", "ssh-keygen")
 EPOCH = 1700000000
+PQ_NAMESPACES = ("legatto-release", "legatto-promote", "legatto-index", "legatto-revoke")
+_PQ_KEYS = {}
+_PQ_SIGS = {}
+
+
+def pq_key(name: str) -> "mldsa_sign.SigningKey":
+    """ML-DSA-65 key of a named test signer (deterministic seed, shared by all tests)."""
+    if name not in _PQ_KEYS:
+        _PQ_KEYS[name] = mldsa_sign.SigningKey(mldsa_sign.test_seed(name))
+    return _PQ_KEYS[name]
+
+
+def pq_sign(name: str, namespace: str, data: bytes) -> bytes:
+    """A .pqsig file (one line) by key `name` with context `namespace`."""
+    key = (name, namespace, hashlib.sha256(data).digest())
+    if key not in _PQ_SIGS:
+        sig = pq_key(name).sign(data, namespace.encode("ascii"))
+        _PQ_SIGS[key] = b"legatto-pqsig-v1 ml-dsa-65 " + base64.b64encode(sig) + b"\n"
+    return _PQ_SIGS[key]
 
 
 def sha(data: bytes) -> str:
@@ -125,6 +148,12 @@ def allowed_signers(keys: Keys, release_a="release-a", release_b="release-b", ca
              "release-b@legatto.pl namespaces=%s %s" % (RELEASE_NS, keys.pub(release_b)),
              'canary@legatto.pl namespaces="legatto-canary" %s' % keys.pub(canary)]
     return "\n".join(lines) + "\n"
+
+
+def pq_signers(release_a="release-a", release_b="release-b") -> str:
+    """pq_signers anchor: the ML-DSA-65 keys of the release principals (canary has none)."""
+    return "".join("%s@legatto.pl ml-dsa-65 %s\n" % (principal, base64.b64encode(pq_key(key).public).decode())
+                   for principal, key in (("release-a", release_a), ("release-b", release_b)))
 
 
 DEFAULT_EGRESS = {"version": 2,
@@ -315,6 +344,10 @@ class Mirror:
         os.makedirs(root, exist_ok=True)
 
     def write_doc(self, rel: str, data: bytes, signers, namespace: str) -> None:
+        """signers: "<ssh key>[:<signer id>[:<pq>]]". In the post-quantum namespaces a
+        .pqsig is written next to every .sig: by default with the ML-DSA key of the same
+        name; <pq> "-" writes none, "<key>" uses another key, "<key>@<namespace>" signs
+        with another context."""
         path = os.path.join(self.root, *rel.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as fh:
@@ -322,12 +355,18 @@ class Mirror:
         base = os.path.dirname(path)
         name = os.path.basename(path)
         for existing in os.listdir(base):
-            if existing.startswith(name + ".") and existing.endswith(".sig"):
+            if existing.startswith(name + ".") and existing.endswith((".sig", ".pqsig")):
                 os.unlink(os.path.join(base, existing))
         for signer in signers:
-            key, _, signer_id = signer.partition(":")
+            key, _, rest = signer.partition(":")
+            signer_id, _, pq = rest.partition(":")
+            signer_id = signer_id or key
             sig = self.keys.sign(key, namespace, data)
-            with open("%s.%s.sig" % (path, signer_id or key), "wb") as fh:
+            if namespace in PQ_NAMESPACES and pq != "-":
+                pq_name, _, pq_ns = (pq or key).partition("@")
+                with open("%s.%s.pqsig" % (path, signer_id), "wb") as fh:
+                    fh.write(pq_sign(pq_name, pq_ns or namespace, data))
+            with open("%s.%s.sig" % (path, signer_id), "wb") as fh:
                 fh.write(sig)
 
     def attestation(self, version: str, result="PASS", signer="canary", namespace="legatto-canary") -> str:

@@ -9,6 +9,7 @@ a typo, missing key sources, and that no secret reaches stderr or the card.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import random
@@ -18,18 +19,23 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(__file__))
+from contract_util import APT_AGE, age_decrypt  # noqa: E402
+
 REPO = Path(os.environ.get("REPO", Path(__file__).resolve().parents[2]))
 FILES = REPO / "sbin"
 TOOL = FILES / "legatto-recovery-pack"
+AGE = "/opt/legatto/sbin/age"  # versions.yml legatto_host_binaries.age (tests/ops/Dockerfile)
 # Throw-away values generated per run (no literal secrets in the repository).
 PGSODIUM = secrets.token_hex(32)
 PII_KEY = secrets.token_hex(32)
 RECOVERY_PW = "Odzyskanie-" + secrets.token_urlsafe(12)
-FORM_KEY = base64.b64encode(secrets.token_bytes(32)).decode()
+FORM_KEY = f"{secrets.token_hex(8)} {base64.b64encode(secrets.token_bytes(32)).decode()}\n"  # <kid> <seed>
 EMERGENCY_PW = "Panel-" + secrets.token_urlsafe(12)
 
 
@@ -39,11 +45,12 @@ class Sandbox:
         base = Path(self.tmp.name)
         self.root = base / "root"
         for d in ("etc/legatto/secrets", "etc/credstore.encrypted", "var/lib/legatto/recovery",
-                  "var/lib/legatto/office", "usr/local/sbin", "opt/legatto/share/recovery-pack"):
+                  "var/lib/legatto/office", "usr/local/sbin", "opt/legatto/share/recovery-pack", "opt/legatto/sbin"):
             (self.root / d).mkdir(parents=True)
+        self.install_age(AGE)
         shutil.copy(FILES / "eff_large_wordlist.txt", self.root / "opt/legatto/share/recovery-pack/")
         (self.root / "etc/legatto/office.env").write_text("LEGATTO_SLUG=biuro-testowe\nLEGATTO_ENV=test\n")
-        (self.root / "etc/credstore.encrypted/legatto-form-x25519").write_text(FORM_KEY)
+        (self.root / "etc/credstore.encrypted/legatto-form-key").write_text(FORM_KEY)
         (self.root / "etc/legatto/secrets/pgsodium_root.key").write_text(PGSODIUM)
         (self.root / "etc/legatto/secrets/pii_field_key").write_text(PII_KEY)
         (self.root / "etc/legatto/secrets/recovery-password").write_text(RECOVERY_PW)
@@ -61,6 +68,14 @@ class Sandbox:
         p = self.root / "usr/local/sbin" / name
         p.write_text("#!/bin/sh\n" + body)
         p.chmod(0o755)
+
+    def install_age(self, target: str | None) -> None:
+        """legatto_paths.age under the sandbox root: a link to `target`, or absent."""
+        link = self.root / "opt/legatto/sbin/age"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        if target is not None:
+            link.symlink_to(target)
 
     def run(self, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(TOOL), *args], input=stdin, capture_output=True, text=True,
@@ -96,14 +111,14 @@ class RecoveryPack(unittest.TestCase):
         words = r["password"].split(" ")
         self.assertEqual(len(words), 10)
         self.assertLessEqual(set(words), self.words)
-        self.assertEqual(r["items"], ["form-x25519", "console-emergency", "recovery-account", "pgsodium-root-key",
+        self.assertEqual(r["items"], ["form-key", "console-emergency", "recovery-account", "pgsodium-root-key",
                                       "pii-field-key"])
         self.assertEqual(stat.S_IMODE(self.pack.stat().st_mode), 0o640)
         self.assertEqual(stat.S_IMODE(self.card.stat().st_mode), 0o640)
         self.assertTrue(self.pack.read_text().startswith("-----BEGIN AGE ENCRYPTED FILE-----"))
 
     def test_no_secret_outside_the_result(self) -> None:
-        hidden = [PGSODIUM, PII_KEY, RECOVERY_PW, FORM_KEY, EMERGENCY_PW, self.result["password"]]
+        hidden = [PGSODIUM, PII_KEY, RECOVERY_PW, FORM_KEY.split()[1], EMERGENCY_PW, self.result["password"]]
         card = self.card.read_text()
         pack = self.pack.read_text()
         for value in hidden:
@@ -125,7 +140,7 @@ class RecoveryPack(unittest.TestCase):
         self.assertEqual(report["missing"], [])
         self.assertEqual(report["sha256"], self.result["sha256"])
         currents = {i["name"]: i.get("current") for i in report["items"]}
-        self.assertEqual(currents, {"form-x25519": True, "console-emergency": None, "recovery-account": True,
+        self.assertEqual(currents, {"form-key": True, "console-emergency": None, "recovery-account": True,
                                     "pgsodium-root-key": True, "pii-field-key": True})
         for value in (PGSODIUM, PII_KEY, RECOVERY_PW, EMERGENCY_PW):
             self.assertNotIn(value, proc.stdout + proc.stderr)
@@ -151,6 +166,18 @@ class RecoveryPack(unittest.TestCase):
         damaged = Path(self.box.tmp.name) / "damaged.age"
         damaged.write_text("\n".join(lines))
         self.assertEqual(self.verify(damaged).returncode, 20)
+
+    def test_pack_opens_with_any_age(self) -> None:
+        # passphrase encryption (scrypt) needs no post-quantum age: the office opens it with any release
+        rc, plain = age_decrypt(APT_AGE, self.pack, self.result["password"], timeout=120)
+        self.assertEqual(rc, 0)
+        with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
+            names = set(tar.getnames())
+            form = tar.extractfile("form-key.txt")
+            self.assertIsNotNone(form)
+            self.assertEqual(form.read().decode(), FORM_KEY)
+        self.assertEqual(names, {"form-key.txt", "console-emergency.json", "recovery-account.txt",
+                                 "pgsodium_root.key", "pii_field_key", "manifest.json", "RECOVERY.pl.txt"})
 
     def test_card_qr_codes_decode_back(self) -> None:
         svgs = re.findall(r"<svg.*?</svg>", self.card.read_text(), re.S)
@@ -236,6 +263,18 @@ class RecoveryPack(unittest.TestCase):
         self.assertIn("pgsodium-root-key", proc.stderr)
         self.assertFalse(box.calls.exists(), "emergency credentials must not rotate when a source is missing")
         self.assertEqual(list((box.root / "var/lib/legatto/recovery").iterdir()), [])
+
+    def test_generate_refuses_old_or_missing_age(self) -> None:
+        for target in (APT_AGE, None):  # Ubuntu's apt age 1.1 at the contract path; nothing there
+            with self.subTest(age=target):
+                box = Sandbox()
+                self.addCleanup(box.tmp.cleanup)
+                box.install_age(target)
+                proc = box.run("generate", "--json")
+                self.assertEqual(proc.returncode, 4, proc.stderr)
+                self.assertIn("need age >= 1.3.0" if target else "/opt/legatto/sbin/age", proc.stderr)
+                self.assertFalse(box.calls.exists(), "emergency credentials must not rotate without a usable age")
+                self.assertEqual(list((box.root / "var/lib/legatto/recovery").iterdir()), [])
 
 
 if __name__ == "__main__":

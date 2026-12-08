@@ -22,8 +22,11 @@ legatto-breakglass reconcile), the stack and the data timers stop, then
 legatto-lockdown-seal.service runs `seal`: the docker volumes db-data,
 storage-data and db-config, the local pg_dumps and the keys that decrypt data
 are streamed as one tar into `age -R <recipients>` (no plaintext copy on disk).
-Only after the ciphertext is complete and fsynced are the plaintext copies
-destroyed. The vendor reverses it with `unseal` (SSH + sudo, FIDO2 key).
+The recipients are post-quantum only (age1pq1…, ML-KEM-768 + X25519; module
+legatto_age, pinned age >= 1.3 at legatto_paths.age). Only after the
+ciphertext is complete and fsynced are the plaintext copies destroyed. The
+vendor reverses it with `unseal` (SSH + sudo, FIDO2 key) and the
+AGE-SECRET-KEY-PQ-1… identity.
 
 State: /var/lib/legatto/lockdown/state.json (authoritative; also read by
 legatto-policy, legatto-breakglass and legatto-stack). Status file:
@@ -31,7 +34,8 @@ legatto-policy, legatto-breakglass and legatto-stack). Status file:
 
 Exit codes: 0 ok, 1 unexpected, 2 arguments (also: office slug mismatch),
 3 lock busy, 4 precondition, 20 wrong mode (already in it / not in it),
-21 black box active (disable), 22 black box unavailable (no valid recipients),
+21 black box active (disable), 22 black box unavailable (no valid recipients or
+no usable age),
 30 seal failed (nothing destroyed), 31 seal destruction incomplete (ciphertext
 complete; rerun the seal unit), 40 decryption failed (identity), 41 box content
 invalid or damaged, 42 restore failed.
@@ -59,6 +63,9 @@ import threading
 import time
 from datetime import datetime, timezone
 
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "age"))
+import legatto_age  # noqa: E402
+
 ROOT = os.environ.get("LEGATTO_ROOT", "")  # test hook; empty on servers
 if not ROOT:
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -73,7 +80,7 @@ PII_KEY_SRC = "/etc/legatto/secrets/pii_field_key"         # contract: legatto_p
 PII_KEY = "/run/legatto/keys/pii_field_key"                # contract: legatto_paths.pii_key
 PGSODIUM_KEY = "/etc/legatto/secrets/pgsodium_root.key"    # contract: legatto_paths.pgsodium_key_src
 CREDSTORE = "/etc/credstore.encrypted"                     # contract: legatto_paths.credstore
-FORM_KEY_CREDENTIAL = "legatto-form-x25519"                # contract: legatto_credentials.form_x25519
+FORM_KEY_CREDENTIAL = "legatto-form-key"                   # contract: legatto_credentials.form_key
 STATUS_GROUP = "legatto-status"                            # contract: legatto_groups.status
 COMPOSE_PROJECT = "legatto"                                # contract: legatto_compose_project
 DB_CONTAINER = "supabase-db"                               # contract: legatto_container_db
@@ -118,9 +125,7 @@ SECRET_FILES = {
 BOX_PREFIX = "blackbox-"
 BOX_SUFFIX = ".tar.age"
 BOX_RE = re.compile(r"^blackbox-[0-9]{8}T[0-9]{6}Z\.tar\.age$")
-AGE_MAGIC = b"age-encryption.org/v1\n"
-RECIPIENT_RE = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
-IDENTITY_RE = re.compile(r"^AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{58}$")
+AGE_MAGIC = legatto_age.MAGIC
 SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 ACTOR_KINDS = ("office-admin", "vendor", "system", "bootstrap")
 ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,62}$")
@@ -218,22 +223,29 @@ def save_state(state: dict) -> None:
     atomic_write(path(STATE), data, 0o600)
 
 
-def recipients_valid() -> bool:
-    """Recipients file present and made of plain X25519 recipients (age1…) only, at least one."""
+def blackbox_problem() -> str | None:
+    """None when the black box can seal: post-quantum recipients present and the pinned age encrypts to them.
+
+    Otherwise the error code: no_recipients (file missing, empty, a non-PQ or
+    plugin recipient, or age rejects one) or age_unavailable (binary missing
+    or older than legatto_age.MIN_VERSION).
+    """
     try:
         with open(path(RECIPIENTS), "rb") as fh:
-            text = fh.read(64 * 1024).decode("ascii")
-    except (OSError, UnicodeDecodeError):
-        return False
-    found = 0
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if not RECIPIENT_RE.match(line):
-            return False
-        found += 1
-    return found > 0
+            legatto_age.recipients(fh.read(legatto_age.MAX_KEY_FILE + 1))
+    except (OSError, legatto_age.AgeError):
+        return "no_recipients"
+    try:
+        legatto_age.require()
+    except legatto_age.AgeError as exc:
+        log(str(exc))
+        return "age_unavailable"
+    try:
+        legatto_age.recipients_usable(path(RECIPIENTS))
+    except legatto_age.AgeError as exc:
+        log(str(exc))
+        return "no_recipients"
+    return None
 
 
 def status_doc(state: dict) -> dict:
@@ -246,7 +258,7 @@ def status_doc(state: dict) -> dict:
         "since": state.get("since") if active else None,
         "actor": state.get("actor") if active else None,
         "reason": state.get("reason") if active else None,
-        "blackbox_available": recipients_valid(),
+        "blackbox_available": blackbox_problem() is None,
         "blackbox": {k: box.get(k) for k in ("state", "started_at", "sealed_at", "file", "bytes", "sha256", "error")}
         if isinstance(box, dict) else None,
     }
@@ -536,8 +548,11 @@ def add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
 
 def write_box(out_fd: int, header: dict, sources: list) -> tuple:
     """Stream tar -> `age -R` -> out_fd. Returns (bytes, sha256, members)."""
-    proc = subprocess.Popen(["age", "-R", path(RECIPIENTS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE)
+    try:
+        proc = legatto_age.popen(["-R", path(RECIPIENTS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+    except legatto_age.AgeError as exc:
+        raise Failure(30, f"age_unavailable: {exc}", {"error": "age_unavailable"}) from None
     assert proc.stdin and proc.stdout and proc.stderr
     produced: dict = {}
 
@@ -658,12 +673,9 @@ def read_identity(args: argparse.Namespace) -> bytes:
         except OSError as exc:
             raise Failure(2, f"--identity-file: {exc}") from None
     try:
-        lines = [line.strip() for line in data.decode("ascii").splitlines()]
-    except UnicodeDecodeError:
-        raise Failure(2, "identity is not an age X25519 identity file") from None
-    keys = [line for line in lines if line and not line.startswith("#")]
-    if not keys or not all(IDENTITY_RE.match(line) for line in keys):
-        raise Failure(2, "identity must hold AGE-SECRET-KEY-1… lines only (no plugins)")
+        legatto_age.identities(data)
+    except legatto_age.AgeError as exc:
+        raise Failure(2, str(exc)) from None
     return data
 
 
@@ -787,8 +799,10 @@ def restore_box(box: str, identity: bytes) -> int:
         os.close(wfd)
     with open(box, "rb") as src:
         try:
-            proc = subprocess.Popen(["age", "-d", "-i", f"/dev/fd/{rfd}"], stdin=src, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, pass_fds=(rfd,))
+            proc = legatto_age.popen(["-d", "-i", f"/dev/fd/{rfd}"], stdin=src, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, pass_fds=(rfd,))
+        except legatto_age.AgeError as exc:
+            raise Failure(4, str(exc)) from None
         finally:
             os.close(rfd)
     assert proc.stdout and proc.stderr
@@ -904,9 +918,11 @@ def cmd_blackbox(args: argparse.Namespace) -> tuple:
     precheck(("normal", "lockdown"), 20, already)
     with Lock():
         precheck(("normal", "lockdown"), 20, already)
-        if not recipients_valid():
-            raise Failure(22, "black box unavailable: no valid recipients", {"error": "unavailable", "message":
-                          "Czarna skrzynka jest niedostępna na tym serwerze (brak kluczy odbiorcy). Nic nie zmieniono."})
+        problem = blackbox_problem()
+        if problem is not None:
+            raise Failure(22, f"black box unavailable: {problem}", {"error": "unavailable", "message":
+                          "Czarna skrzynka jest niedostępna na tym serwerze (brak klucza odbiorcy albo narzędzia "
+                          "age). Nic nie zmieniono."})
         previous = load_state()["mode"]
         now = fmt_ts(utc_now())
         state = {"v": 1, "mode": "blackbox", "since": now, "actor": actor, "reason": reason,
@@ -945,8 +961,9 @@ def cmd_seal(_args: argparse.Namespace) -> tuple:
         if state["mode"] != "blackbox" or box is None or box.get("state") == "sealed":
             raise Failure(20, "nothing to seal", {"error": "mode", "mode": state["mode"]})
         if box.get("file") is None:
-            if not recipients_valid():
-                raise seal_failed(state, "no_recipients", "recipients file missing or invalid")
+            problem = blackbox_problem()
+            if problem is not None:
+                raise seal_failed(state, problem, "recipients or age not usable (legatto-lockdown status)")
             box.update({"state": "sealing", "error": None})
             save_state(state)
             publish_status(state)

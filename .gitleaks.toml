@@ -13,3 +13,7 @@ paths = [
   '''^bundle/compose/supabase/\.env\.example$''',
   '''^bundle/compose/supabase/tests/''',
 ]
+
+[[allowlists]]
+description = "LGF2 test vectors copied byte for byte from legatto-app (sha256-pinned, deterministic test keys, never deployed; inline allow comments would break the pin)"
+paths = ['''(^|/)tests/publicsite/fixtures/lgf2-vectors\.json$''']

@@ -2,13 +2,17 @@
 # tests/publicsite/run.sh — tests of the public-site code (worker/, site-publisher/):
 #   1. Worker (vitest in workerd/Miniflare) in Node 22 by digest, as in
 #      .github/workflows/worker.yml: npm ci from the lockfile, typecheck, build,
-#      fixed envelope size, Turnstile with Cloudflare test keys, Worker
+#      fixed LGF2 envelope size, static LGF2 vectors of the app (fixtures/,
+#      pinned sha256), Turnstile with Cloudflare test keys, Worker HS1
 #      signature, self-test; server tools (Pages Direct Upload, Worker
 #      deploy/rollback, egress proxy, pinned CA). Writes worker/dist (gitignored).
-#   2. Host tools (Python) on the host interpreter: two-process intake on a fake
-#      queue (duplicate rejected, bad signature quarantined, ack only after the
-#      write), zero-address guard, publisher pipeline, Worker deploy,
-#      cf_bootstrap against a fake Cloudflare API, contract constants.
+#   2. Host tools (Python) on the host interpreter: LGF2 gate against the static
+#      app vectors (HS1 = ed25519.py + legatto_pq.py, every negative of the
+#      parse/signer/signature stages) and the Worker's dynamic vectors,
+#      two-process intake on a fake queue (duplicate rejected, bad signature
+#      quarantined, ack only after the write), exit 5 for an LGF1 release,
+#      zero-address guard, publisher pipeline, Worker deploy, cf_bootstrap
+#      against a fake Cloudflare API, contract constants.
 #   3. The same suite on the server interpreter (Ubuntu 24.04, Python 3.12).
 #   4. shellcheck, gitleaks (image by digest).
 # No office server, no Cloudflare account, no secrets. Needs docker, python >= 3.12,
@@ -39,13 +43,15 @@ done
 
 # Python suite filter: unittest prints ResourceWarnings of the fake servers' threads.
 quiet() { grep -v -e ResourceWarning -e 'Enable tracemalloc' -e 'self._target' -e 'return self.run'; }
-modules="test_contract test_intake test_publish test_worker_deploy test_cf_bootstrap"
+modules="test_contract test_gate test_intake test_publish test_worker_deploy test_cf_bootstrap"
 
 step "worker: npm ci, typecheck, build, vitest (Worker in workerd + server tools; $node_image)"
 # Sources are copied inside the container so the host node_modules stay untouched;
-# only dist/ is written back (the release build and pack.sh read it).
+# only dist/ is written back (the release build and pack.sh read it). The static
+# LGF2 vectors live outside worker/ (shared with the Python gate tests).
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=true -e LEGATTO_VECTOR_OUT=/out/vectors.json \
-  -v "$repo/worker:/worker" -v "$work:/out" -w /tmp "$node_image" sh -euc '
+  -e LEGATTO_LGF2_VECTORS=/fixtures/lgf2-vectors.json \
+  -v "$repo/worker:/worker" -v "$here/fixtures:/fixtures:ro" -v "$work:/out" -w /tmp "$node_image" sh -euc '
     mkdir /tmp/w
     tar -C /worker --exclude=./node_modules --exclude=./dist --exclude=./.wrangler -cf - . | tar -C /tmp/w -xf -
     cd /tmp/w

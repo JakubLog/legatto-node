@@ -1,27 +1,30 @@
 // legatto-forms: Cloudflare Worker on https://<site>/api/* (office CF account).
 //
-// D15(b): the browser seals the form with the office X25519 key; the Worker
-// never sees the form plaintext. It checks size, key id, origin, Turnstile and
-// rate limits, seals its own metadata (IP hash, User-Agent), signs the
-// fixed-size envelope with its Ed25519 key and enqueues it. The Worker has no
-// API token: it can only produce to the queue, it cannot read or ack it.
+// D15(b): the browser seals the form to the office X-Wing key (XS1); the
+// Worker never sees the form plaintext. It checks size, key id, origin,
+// Turnstile and rate limits, seals its own metadata (IP hash, User-Agent),
+// signs the fixed-size LGF2 envelope with its hybrid HS1 key and enqueues it.
+// The Worker has no API token: it can only produce to the queue, it cannot
+// read or ack it.
 // Nothing about a request is logged (observability and logpush are off).
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { rateLimitBucket, sanitizeUserAgent } from './client';
 import { type Config, ConfigError, type Env, loadConfig } from './config';
-import { concatBytes, ed25519Verify, fromBase64, toHex } from './crypto';
+import { HS1_SIGNATURE_SIZE, concatBytes, fromBase64, hs1Verify, toHex } from './crypto';
 import { FORM_CT_SIZE, KIND_SELFTEST, KIND_SUBMISSION, type Meta, buildEnvelope } from './envelope';
+import { ENVELOPE_FORMAT } from './format';
 import { SEJM_PATH, handleSejmSittings } from './sejm';
 import { verifyTurnstile } from './turnstile';
 
 export type { Env } from './config';
 
-/** Body cap for /api/submit and /api/selftest (base64 of 24 624 B is 32 832 B). */
-export const MAX_BODY_BYTES = 40_960;
+/** Body cap for /api/submit and /api/selftest (selftest: ct 34 284 + sig 4 500 base64 characters). */
+export const MAX_BODY_BYTES = 49_152;
 export const SELFTEST_MAX_SKEW_MS = 120_000;
-export const SELFTEST_SIGNATURE_DOMAIN = new TextEncoder().encode('legatto-selftest-v1\0');
-const FORM_CT_B64_LENGTH = Math.ceil(FORM_CT_SIZE / 3) * 4;
+export const SELFTEST_SIGNATURE_DOMAIN = new TextEncoder().encode('legatto-selftest-v2\0');
+const FORM_CT_B64_LENGTH = Math.ceil(FORM_CT_SIZE / 3) * 4; // 34284
+const HS1_SIG_B64_LENGTH = Math.ceil(HS1_SIGNATURE_SIZE / 3) * 4; // 4500
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const KID_RE = /^[0-9a-f]{16}$/;
@@ -80,7 +83,7 @@ function parseObject(raw: Uint8Array, keys: readonly string[]): Record<string, u
   const record = parsed as Record<string, unknown>;
   const present = Object.keys(record);
   if (present.length !== keys.length || !keys.every((k) => present.includes(k))) throw new HttpError(400, 'bad_request');
-  if (record.v !== 1) throw new HttpError(400, 'bad_request');
+  if (record.v !== 2) throw new HttpError(400, 'bad_request');
   return record;
 }
 
@@ -114,8 +117,7 @@ async function enqueue(env: Env, config: Config, kind: typeof KIND_SUBMISSION | 
     kind,
     officePublic: config.officePublic,
     officeKid: config.officeKid,
-    signerSeed: config.signerSeed,
-    signerKid: config.signerKid,
+    signer: config.signer,
     receivedAtMs: Date.now(),
     meta,
     formCt,
@@ -167,7 +169,7 @@ async function handleSubmit(request: Request, env: Env, config: Config): Promise
 /**
  * POST /api/selftest — the office server (legatto-intake selftest) proves the
  * whole path (Worker -> queue -> intake) without Turnstile. Authenticated by
- * the office self-test Ed25519 key; replays are bounded by the ±120 s window,
+ * the office self-test HS1 key; replays are bounded by the ±120 s window,
  * the rate limit and envelope de-duplication in intake.
  */
 async function handleSelftest(request: Request, env: Env, config: Config): Promise<Response> {
@@ -181,15 +183,17 @@ async function handleSelftest(request: Request, env: Env, config: Config): Promi
   if (!ISO_RE.test(ts) || !NONCE_RE.test(nonce)) throw new HttpError(400, 'bad_request');
   const sentAt = Date.parse(ts);
   if (!Number.isFinite(sentAt) || Math.abs(Date.now() - sentAt) > SELFTEST_MAX_SKEW_MS) throw new HttpError(403, 'selftest_auth');
+  const sigText = requireString(body.sig, HS1_SIG_B64_LENGTH);
+  if (sigText.length !== HS1_SIG_B64_LENGTH) throw new HttpError(400, 'bad_request');
   let signature: Uint8Array;
   try {
-    signature = fromBase64(requireString(body.sig, 100));
+    signature = fromBase64(sigText);
   } catch {
     throw new HttpError(400, 'bad_request');
   }
   const encoder = new TextEncoder();
   const signed = concatBytes(SELFTEST_SIGNATURE_DOMAIN, encoder.encode(ts), new Uint8Array([0]), encoder.encode(nonce), new Uint8Array([0]), sha256(formCt));
-  if (signature.length !== 64 || !ed25519Verify(signature, signed, config.selftestPublic)) throw new HttpError(403, 'selftest_auth');
+  if (!hs1Verify(signature, signed, config.selftestPublic)) throw new HttpError(403, 'selftest_auth');
 
   const meta: Meta = { v: 1, ip_hash: '0'.repeat(64), ua: 'selftest', turnstile_ts: null, release: config.release };
   return enqueue(env, config, KIND_SELFTEST, meta, formCt);
@@ -199,6 +203,7 @@ function handleHealth(request: Request, config: Config): Response {
   if (request.method !== 'GET') return json(405, { error: 'method_not_allowed' }, { Allow: 'GET' });
   return json(200, {
     v: 1,
+    envelope: ENVELOPE_FORMAT,
     release: config.release,
     office_kid: config.officeKidHex,
     signer_kid: config.signerKidHex,

@@ -5,13 +5,14 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ENVELOPE_FORMAT } from '../src/format';
 import { CfApi, CfApiError, type Transport } from './http';
 
 export const SECRET_NAMES = ['TURNSTILE_SECRET', 'IP_HASH_KEY', 'SIGNING_KEY'] as const;
 export const VAR_NAMES = [
-  'OFFICE_X25519_PUB',
+  'OFFICE_FORM_PUB',
   'OFFICE_KID',
-  'SELFTEST_ED25519_PUB',
+  'SELFTEST_PUB',
   'SITE_ORIGIN',
   'TURNSTILE_HOSTNAMES',
   'TURNSTILE_ACTION',
@@ -64,6 +65,7 @@ export interface DeployResult {
 
 export interface HealthReport {
   ok: boolean;
+  envelope: string | null;
   release: string | null;
   office_kid: string | null;
   signer_kid: string | null;
@@ -164,7 +166,7 @@ async function ensureSurface(api: CfApi, config: DeployConfig): Promise<void> {
 }
 
 export async function checkHealth(transport: Transport, config: DeployConfig): Promise<HealthReport> {
-  const empty: HealthReport = { ok: false, release: null, office_kid: null, signer_kid: null, selftest_kid: null };
+  const empty: HealthReport = { ok: false, envelope: null, release: null, office_kid: null, signer_kid: null, selftest_kid: null };
   try {
     const res = await transport.request(`https://${config.site_host}/api/health`, {
       method: 'GET',
@@ -175,12 +177,14 @@ export async function checkHealth(transport: Transport, config: DeployConfig): P
     const body = JSON.parse(res.body.toString('utf8')) as Partial<Record<keyof HealthReport, unknown>>;
     const report: HealthReport = {
       ok: false,
+      envelope: typeof body.envelope === 'string' ? body.envelope : null,
       release: typeof body.release === 'string' ? body.release : null,
       office_kid: typeof body.office_kid === 'string' ? body.office_kid : null,
       signer_kid: typeof body.signer_kid === 'string' ? body.signer_kid : null,
       selftest_kid: typeof body.selftest_kid === 'string' ? body.selftest_kid : null,
     };
     report.ok =
+      report.envelope === ENVELOPE_FORMAT &&
       report.release === config.release &&
       report.office_kid === config.vars.OFFICE_KID &&
       report.signer_kid === config.expected_signer_kid;

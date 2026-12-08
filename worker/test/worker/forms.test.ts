@@ -1,9 +1,8 @@
 import { exports } from 'cloudflare:workers';
-import { ed25519 } from '@noble/curves/ed25519.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { concatBytes, fromBase64, keyId, openBox, toBase64, toHex } from '../../src/crypto';
+import { concatBytes, fromBase64, hs1Verify, keyId, toBase64, toHex, xs1Open } from '../../src/crypto';
 import {
   ENVELOPE_SIZE,
   FORM_CT_SIZE,
@@ -14,14 +13,16 @@ import {
   SIGNATURE_DOMAIN,
   SIGNED_HEADER_SIZE,
 } from '../../src/envelope';
+import { MAX_BODY_BYTES } from '../../src/index';
 import {
   FORM,
   baseEnv,
   call,
   fakeEnv,
-  officeSecret,
+  officeSeed,
   sealedForm,
   selftestBody,
+  selftestSecret,
   signerPublic,
   stubSiteverify,
   submitBody,
@@ -41,8 +42,8 @@ function unpad(plain: Uint8Array): unknown {
 /** Parses and fully checks an envelope; returns decrypted parts. */
 function openEnvelope(envelope: Uint8Array): { kind: number; receivedAt: bigint; meta: Record<string, unknown>; form: unknown; formCt: Uint8Array } {
   expect(envelope.length).toBe(ENVELOPE_SIZE);
-  expect(new TextDecoder().decode(envelope.subarray(0, 4))).toBe('LGF1');
-  expect(envelope[4]).toBe(1);
+  expect(new TextDecoder().decode(envelope.subarray(0, 4))).toBe('LGF2');
+  expect(envelope[4]).toBe(2);
   expect(toHex(envelope.subarray(6, 14))).toBe(baseEnv.OFFICE_KID);
   expect(toHex(envelope.subarray(14, 22))).toBe(toHex(keyId(signerPublic)));
   const receivedAt = new DataView(envelope.buffer, envelope.byteOffset).getBigUint64(22, false);
@@ -51,12 +52,12 @@ function openEnvelope(envelope: Uint8Array): { kind: number; receivedAt: bigint;
   const formCt = envelope.subarray(HEADER_SIZE + META_CT_SIZE);
   expect(formCt.length).toBe(FORM_CT_SIZE);
   const signed = concatBytes(SIGNATURE_DOMAIN, envelope.subarray(0, SIGNED_HEADER_SIZE), metaCt, formCt);
-  expect(ed25519.verify(sig, signed, signerPublic)).toBe(true);
+  expect(hs1Verify(sig, signed, signerPublic)).toBe(true);
   return {
     kind: envelope[5],
     receivedAt,
-    meta: unpad(openBox(metaCt, officeSecret)) as Record<string, unknown>,
-    form: unpad(openBox(formCt, officeSecret)),
+    meta: unpad(xs1Open(metaCt, officeSeed, 'meta')) as Record<string, unknown>,
+    form: unpad(xs1Open(formCt, officeSeed, 'form')),
     formCt,
   };
 }
@@ -69,10 +70,11 @@ describe('GET /api/health', () => {
     const body = await res.json();
     expect(body).toEqual({
       v: 1,
+      envelope: 'LGF2',
       release: '1.2.3',
       office_kid: baseEnv.OFFICE_KID,
       signer_kid: toHex(keyId(signerPublic)),
-      selftest_kid: toHex(keyId(fromBase64(baseEnv.SELFTEST_ED25519_PUB))),
+      selftest_kid: toHex(keyId(fromBase64(baseEnv.SELFTEST_PUB))),
     });
     expect(JSON.stringify(body)).not.toContain(baseEnv.SIGNING_KEY);
   });
@@ -82,6 +84,28 @@ describe('GET /api/health', () => {
     const res = await call({ ...env, OFFICE_KID: '0000000000000000' }, '/api/health');
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'misconfigured' });
+  });
+
+  it('answers 503 when only the LGF1 variable names are set (legatto-worker-deploy older than the bundle)', async () => {
+    const { env } = fakeEnv();
+    const { OFFICE_FORM_PUB: _office, SELFTEST_PUB: _selftest, ...rest } = env;
+    const lgf1 = {
+      ...rest,
+      OFFICE_X25519_PUB: toBase64(new Uint8Array(32).fill(9)),
+      SELFTEST_ED25519_PUB: toBase64(new Uint8Array(32).fill(8)),
+    } as unknown as typeof env;
+    const res = await call(lgf1, '/api/health');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'misconfigured' });
+  });
+
+  it('answers 503 for LGF1-sized keys under the new names', async () => {
+    const { env } = fakeEnv();
+    const ed25519Sized = toBase64(new Uint8Array(32).fill(7));
+    for (const broken of [{ SIGNING_KEY: ed25519Sized }, { SELFTEST_PUB: ed25519Sized }, { OFFICE_FORM_PUB: ed25519Sized }]) {
+      const res = await call({ ...env, ...broken }, '/api/health');
+      expect(res.status).toBe(503);
+    }
   });
 });
 
@@ -131,7 +155,8 @@ describe('POST /api/submit', () => {
   });
 
   describe('envelope size (fixed-size sealed form)', () => {
-    for (const size of [FORM_CT_SIZE - 1, FORM_CT_SIZE + 1, FORM_CT_SIZE - 48, 0]) {
+    // FORM_CT_SIZE - 1088 is the LGF1 sealed-box size (24 624 B) of an old cached site.
+    for (const size of [FORM_CT_SIZE - 1, FORM_CT_SIZE + 1, FORM_CT_SIZE - 16, FORM_CT_SIZE - 1088, 0]) {
       it(`rejects a ${size}-byte ciphertext without enqueueing`, async () => {
         const { env, sent } = fakeEnv();
         const calls = stubSiteverify();
@@ -152,10 +177,18 @@ describe('POST /api/submit', () => {
       expect(sent).toHaveLength(0);
     });
 
-    it('rejects bodies over 40 KiB by Content-Length and by streamed size', async () => {
+    it('keeps the largest legitimate bodies under the cap', () => {
+      const submit = JSON.stringify(submitBody({ turnstile: 't'.repeat(2048) }));
+      const selftest = JSON.stringify(selftestBody());
+      expect(new TextEncoder().encode(submit).length).toBeLessThan(MAX_BODY_BYTES);
+      expect(new TextEncoder().encode(selftest).length).toBeLessThan(MAX_BODY_BYTES);
+      expect(MAX_BODY_BYTES).toBe(49_152);
+    });
+
+    it('rejects bodies over 48 KiB by Content-Length and by streamed size', async () => {
       const { env, sent } = fakeEnv();
       stubSiteverify();
-      const big = JSON.stringify(submitBody({ hp: 'x'.repeat(50_000) }));
+      const big = JSON.stringify(submitBody({ hp: 'x'.repeat(MAX_BODY_BYTES) }));
       const declared = await call(env, '/api/submit', submitInit(big));
       expect(declared.status).toBe(413);
       const stream = new ReadableStream({
@@ -178,7 +211,7 @@ describe('POST /api/submit', () => {
     expect(extra.status).toBe(400);
     const { hp: _hp, ...missing } = submitBody();
     expect((await call(env, '/api/submit', submitInit(missing))).status).toBe(400);
-    expect((await call(env, '/api/submit', submitInit(submitBody({ v: 2 })))).status).toBe(400);
+    expect((await call(env, '/api/submit', submitInit(submitBody({ v: 1 })))).status).toBe(400);
     expect((await call(env, '/api/submit', submitInit('not json'))).status).toBe(400);
     expect(sent).toHaveLength(0);
   });
@@ -299,7 +332,17 @@ describe('POST /api/selftest', () => {
     const { env, sent } = fakeEnv();
     const post = (body: Record<string, unknown>) =>
       call(env, '/api/selftest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    expect((await post(selftestBody(undefined, ed25519.utils.randomSecretKey()))).status).toBe(403);
+    const foreign = new Uint8Array(64).fill(3);
+    expect((await post(selftestBody(undefined, foreign))).status).toBe(403);
+    // Hybrid AND: a signature with only one valid half is rejected.
+    const edOnly = new Uint8Array([...selftestSecret.subarray(0, 32), ...foreign.subarray(32)]);
+    const pqOnly = new Uint8Array([...foreign.subarray(0, 32), ...selftestSecret.subarray(32)]);
+    expect((await post(selftestBody(undefined, edOnly))).status).toBe(403);
+    expect((await post(selftestBody(undefined, pqOnly))).status).toBe(403);
+    // An LGF1-style Ed25519-only signature (64 B) is malformed.
+    const short = selftestBody();
+    short.sig = toBase64(fromBase64(short.sig as string).subarray(0, 64));
+    expect((await post(short)).status).toBe(400);
     const tampered = selftestBody();
     tampered.ct = toBase64(sealedForm());
     expect((await post(tampered)).status).toBe(403);

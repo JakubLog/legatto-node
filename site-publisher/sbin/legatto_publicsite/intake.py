@@ -5,12 +5,13 @@
                intake proxy, Queues token, NO key, NO database. It acks every
                acks/<msg>.json and pulls new messages into inbox/.
             2. host gate (this file): outer envelope check with public keys only
-               (size, magic, Worker signature against signers.d, office key id,
-               age, replay ledger). Bad -> quarantine/ + ack; good -> ready/.
+               (size, magic, version, kind, Worker HS1 signature against
+               signers.d, office key id, age, replay ledger). Bad -> quarantine/
+               + ack; good -> ready/.
             3. starts legatto-intake-process.service when ready/ is not empty.
   process   unit legatto-intake-process.service
             container `intake.mjs process`: network legatto-int (database only),
-            office X25519 key and DB role legatto_intake, NO external network.
+            office form key (X-Wing seeds) and DB role legatto_intake, NO external network.
             Reads ready/ (mounted as /intake/inbox), writes acks/ after commit.
   selftest  signed POST /api/selftest through the Worker (--mode verify: the
             processor also files a "[VERIFY] <marker>" case in the CRM).
@@ -20,14 +21,16 @@
                        host gate keeps a copy of self-test envelopes only);
               received the processor stored it and reported the marker;
               removed  Cloudflare accepted the ack (gone from the queue).
-  keygen    office X25519 form key (container, no network) + self-test key.
+  keygen    office X-Wing form key (container, no network) + HS1 self-test key.
   db-role   password of the DB roles legatto_intake / legatto_publisher (SCRAM verifier).
   status    contents of status/intake.json.
 
 Exit codes: 0 OK, 1 error, 2 usage, 3 locked, 4 precondition (no Cloudflare
-bootstrap, no release, no keys), 30 self-test not received or not removed in
-time, 31 key already exists (keygen without --rotate), 32 self-test proof
-failed (plaintext in the queue, or the ack was not accepted).
+bootstrap, no release, no keys), 5 the installed release speaks another
+envelope format (keygen; wait for a release with LGF2), 30 self-test not
+received or not removed in time, 31 key already exists (keygen without
+--rotate), 32 self-test proof failed (plaintext in the queue, or the ack was
+not accepted).
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import common, ed25519, envelope
+from . import common, envelope, hs1, worker_deploy
 from .common import ContainerSpec, Credentials, Mount, fail, path
 
 TOOL = "legatto-intake"
@@ -127,16 +130,12 @@ def _write_status(dirs: Dirs, state: dict[str, Any], ok: bool) -> None:
 
 
 def _office_kids() -> set[bytes]:
-    """Key ids of every office X25519 key the processor holds (current + previous)."""
+    """Key ids of every office X-Wing form key the processor holds (current + previous)."""
     kids: set[bytes] = set()
     for entry in sorted((path(common.P_INTAKE_ETC) / "keys").glob("*.json")):
-        data = common.read_json(entry, {})
-        try:
-            pub = base64.b64decode(data.get("x25519", ""), validate=True)
-        except (binascii.Error, AttributeError):
-            continue
-        if len(pub) == 32 and data.get("kid") == ed25519.key_id(pub).hex():
-            kids.add(ed25519.key_id(pub))
+        pub = envelope.parse_form_key(common.read_json(entry, {}))
+        if pub is not None:
+            kids.add(hs1.key_id(pub))
     return kids
 
 
@@ -155,8 +154,8 @@ def _quarantine(dirs: Dirs, msg: dict[str, Any], body: bytes, verdict: envelope.
 
 
 def form_ref(body: bytes) -> str:
-    """Receipt number the Worker returns for an envelope: sha256 of the sealed form (worker/src/index.ts)."""
-    return hashlib.sha256(body[envelope.HEADER_SIZE + envelope.META_CT_SIZE:]).hexdigest()[:8]
+    """Receipt number the Worker returns for an envelope: sha256 of the sealed form (SPEC §4 ref)."""
+    return hashlib.sha256(body[envelope.CT_OFFSET:]).hexdigest()[:8]
 
 
 def _trace_selftest(dirs: Dirs, state: dict[str, Any], msg_id: str, body: bytes) -> None:
@@ -290,12 +289,12 @@ def _process_spec(dirs: Dirs, creds: Credentials, image: common.Image) -> Contai
             Mount(dirs.ready, f"{CONTAINER_STATE}/inbox", readonly=False),
             Mount(dirs.acks, f"{CONTAINER_STATE}/acks", readonly=False),
             Mount(dirs.quarantine, f"{CONTAINER_STATE}/quarantine", readonly=False),
-            Mount(creds.get(common.CRED_FORM_X25519), f"{CONTAINER_CREDENTIALS}/{common.CRED_FORM_X25519}"),
+            Mount(creds.get(common.CRED_FORM_KEY), f"{CONTAINER_CREDENTIALS}/{common.CRED_FORM_KEY}"),
             Mount(creds.get(common.CRED_DB_INTAKE), f"{CONTAINER_CREDENTIALS}/{common.CRED_DB_INTAKE}"),
             Mount(path(common.P_INTAKE_ETC) / "signers.d", CONTAINER_SIGNERS),
         ],
         env={
-            "LEGATTO_FORM_KEY_FILE": f"{CONTAINER_CREDENTIALS}/{common.CRED_FORM_X25519}",
+            "LEGATTO_FORM_KEY_FILE": f"{CONTAINER_CREDENTIALS}/{common.CRED_FORM_KEY}",
             "LEGATTO_SIGNERS_DIR": CONTAINER_SIGNERS,
             "LEGATTO_DB_PASSWORD_FILE": f"{CONTAINER_CREDENTIALS}/{common.CRED_DB_INTAKE}",
             "PGHOST": "db",
@@ -426,9 +425,8 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     marker = args.marker or secrets.token_hex(16)
     if not MARKER_RE.match(marker):
         fail("--marker must be 32 lowercase hex characters", common.EXIT_USAGE)
+    envelope.read_current_form_key()  # exit 4 without an X-Wing form key
     form_pub = path(common.P_INTAKE_ETC) / "keys" / "current.json"
-    if not form_pub.is_file():
-        fail(f"{form_pub} is missing; run legatto-intake keygen", common.EXIT_PRECONDITION)
     image = _image()
     env = {"LEGATTO_SELFTEST_KEY_FILE": f"{CONTAINER_CREDENTIALS}/{common.CRED_SELFTEST}",
            "LEGATTO_FORM_PUB_FILE": "/etc/legatto/intake/form-key.json",
@@ -475,7 +473,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
 def queue_view(body: bytes, marker: str, site: str) -> dict[str, Any]:
     """What the queue held: the envelope as the Queues token pulled it, judged without any key.
 
-    Opaque = the fixed envelope size of every submission, the LGF1 magic, and
+    Opaque = the fixed envelope size of every submission, the LGF2 magic, and
     none of the plaintext the self-test frame or the Worker metadata carry."""
     tokens = {"marker": marker.encode(), "marker_bytes": bytes.fromhex(marker), "kind": b"selftest",
               "frame": b'"marker"'}
@@ -527,15 +525,27 @@ def follow_selftest(marker: str, ref: str, timeout_s: int) -> dict[str, Any]:
     return {"ref": ref, "msg_id": msg_id, "queue": queue, "received": received, "removed": removed}
 
 
+def _release_envelope() -> None:
+    """Exit 5 when the worker bundle of the installed release speaks another envelope format."""
+    release = path(common.P_CURRENT)
+    manifest = common.read_json(release / "manifest.json")
+    if not isinstance(manifest, dict):
+        fail(f"{release}/manifest.json is missing", common.EXIT_PRECONDITION)
+    extracted = worker_deploy.extract_bundle(release, manifest)
+    if extracted is not None:
+        envelope.require_format(extracted[1].get("envelope"), f"the worker bundle of release {manifest.get('version')}")
+
+
 def cmd_keygen(args: argparse.Namespace) -> int:
-    """Office X25519 form key via the app image (no network) + Ed25519 self-test key."""
+    """Office X-Wing form key via the app image (no network) + HS1 self-test key."""
     common.require_root()
     common.parse_actor(args.actor, TOOL)  # validated; key events have no audit category of their own
     keys_dir = common.ensure_dir(path(common.P_INTAKE_ETC) / "keys", 0o755)
-    exists = (path(common.P_CREDSTORE) / common.CRED_FORM_X25519).is_file()
+    exists = (path(common.P_CREDSTORE) / common.CRED_FORM_KEY).is_file()
     if exists and not args.rotate:
         fail("form key exists; use --rotate to add a new current key", EXIT_KEY_EXISTS)
     image = _image()
+    _release_envelope()
     with common.Lock("intake-keygen"), Credentials(TOOL) as creds:
         work = common.ensure_dir(path(common.P_RUN) / "credentials" / f"keygen-{os.getpid()}", 0o700,
                                  common.CONTAINER_UID, common.CONTAINER_UID)
@@ -543,17 +553,20 @@ def cmd_keygen(args: argparse.Namespace) -> int:
             mounts = [Mount(work, "/out", readonly=False)]
             command = [INTAKE_CLI, "keygen", "--out", "/out/key"]
             if exists:
-                mounts.append(Mount(creds.get(common.CRED_FORM_X25519), "/prev/key"))
+                mounts.append(Mount(creds.get(common.CRED_FORM_KEY), "/prev/key"))
                 command += ["--previous", "/prev/key"]
             spec = ContainerSpec(image=image, command=command, network="none", mounts=mounts, env={},
                                  name_prefix="legatto-intake-keygen")
             code, out = common.run_container(spec, timeout=120)
-            if code != 0 or out is None or not re.match(r"^[0-9a-f]{16}$", str(out.get("kid"))):
+            if code != 0 or out is None:
                 fail(f"keygen container failed (exit {code})")
-            pub = base64.b64decode(str(out.get("x25519")), validate=True)
-            if len(pub) != 32 or ed25519.key_id(pub).hex() != out["kid"]:
+            if out.get("alg") != envelope.FORM_KEY_ALG:  # an LGF1 app image answers {kid, x25519}
+                fail(f"the app image answered keygen without alg {envelope.FORM_KEY_ALG} (LGF1 release); "
+                     f"waiting for a release with {envelope.FORMAT}", envelope.EXIT_OTHER_ENVELOPE)
+            pub = envelope.parse_form_key({"v": 2, **out})
+            if pub is None:
                 fail("keygen returned an inconsistent public key")
-            common.encrypt_credential(common.CRED_FORM_X25519, (work / "key").read_bytes())
+            common.encrypt_credential(common.CRED_FORM_KEY, (work / "key").read_bytes())
         finally:
             for entry in work.iterdir():
                 entry.unlink()
@@ -562,25 +575,26 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     if exists and current.is_file():
         previous = common.read_json(current, {})
         common.write_json_atomic(keys_dir / f"previous-{previous.get('kid', 'unknown')}.json", previous, 0o644)
-    form_key = {"v": 1, "kid": out["kid"], "x25519": base64.b64encode(pub).decode()}
+    form_key = envelope.form_key_document(pub)
     common.write_json_atomic(current, form_key, 0o644)
     selftest_kid = ensure_selftest_key()
-    common.emit({"ok": True, "kid": form_key["kid"], "x25519": form_key["x25519"], "selftest_kid": selftest_kid,
+    common.emit({"ok": True, "kid": form_key["kid"], "alg": form_key["alg"], "selftest_kid": selftest_kid,
                  "rotated": exists})
     return common.EXIT_OK
 
 
 def ensure_selftest_key() -> str:
-    """Ed25519 self-test key: private only in credstore, public in intake_etc/selftest.pub."""
+    """HS1 self-test key: private (base64 of 64 bytes) only in credstore, public in intake_etc/selftest.pub."""
     pub_file = path(common.P_INTAKE_ETC) / "selftest.pub"
-    if (path(common.P_CREDSTORE) / common.CRED_SELFTEST).is_file() and pub_file.is_file():
-        pub = base64.b64decode(pub_file.read_text(encoding="ascii").strip())
-        return ed25519.key_id(pub).hex()
-    seed = ed25519.generate_seed()
-    pub = ed25519.public_key(seed)
-    common.encrypt_credential(common.CRED_SELFTEST, base64.b64encode(seed))
+    if (path(common.P_CREDSTORE) / common.CRED_SELFTEST).is_file():
+        pub = envelope.read_hs1_public(pub_file)
+        if pub is not None:
+            return hs1.key_id(pub).hex()
+    secret = hs1.generate_secret()
+    pub = hs1.public_key(secret)
+    common.encrypt_credential(common.CRED_SELFTEST, base64.b64encode(secret))
     common.write_atomic(pub_file, base64.b64encode(pub) + b"\n", 0o644)
-    return ed25519.key_id(pub).hex()
+    return hs1.key_id(pub).hex()
 
 
 DB_ROLES = {"legatto_intake": common.CRED_DB_INTAKE, "legatto_publisher": common.CRED_DB_PUBLISHER}

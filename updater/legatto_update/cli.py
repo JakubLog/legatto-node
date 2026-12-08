@@ -179,8 +179,9 @@ def main(argv=None) -> int:
             print(json.dumps(doc, ensure_ascii=False, sort_keys=True))
         else:
             inst = doc.get("installed") or {}
-            print("version=%s channel=%s sig=%s upd=%s pending=%d" % (
-                inst.get("version"), doc.get("channel"), doc.get("sig"), doc.get("upd"), len(doc.get("pending", []))))
+            print("version=%s channel=%s sig=%s sig_pq=%s upd=%s pending=%d" % (
+                inst.get("version"), doc.get("channel"), doc.get("sig"), doc.get("sig_pq"), doc.get("upd"),
+                len(doc.get("pending", []))))
         return const.EXIT_OK
     if not host.is_root():
         print("%s: must run as root" % const.TOOL, file=sys.stderr)

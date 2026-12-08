@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-CONTRACT_VERSION = 2  # contract: legatto_contract_version
+CONTRACT_VERSION = 3  # contract: legatto_contract_version
 
 # --- paths ----------------------------------------------------------------------
 P_OFFICE_ENV = "/etc/legatto/office.env"  # contract: legatto_paths.office_env
@@ -36,6 +36,8 @@ P_CF_CA_BUNDLE = "/etc/legatto/ca/cloudflare-api.pem"  # contract: legatto_paths
 P_PUBLISH_STATE = "/var/lib/legatto/publish"  # contract: legatto_paths.publish_state
 P_WORKER_STATE = "/var/lib/legatto/worker"  # contract: legatto_paths.worker_state
 P_RUN = "/run/legatto"  # contract: legatto_paths.run
+# Code, not data: never re-rooted under LEGATTO_ROOT (tests put the repo's sbin/ on PYTHONPATH).
+P_LIB_PQ = "/opt/legatto/lib/pq"  # contract: legatto_paths.lib_pq
 
 # --- containers and networks ----------------------------------------------------------
 NET_INT = "legatto-int"  # contract: legatto_docker_networks.int.name
@@ -51,8 +53,8 @@ API_GW_PORT = 8000  # contract: legatto_ports.local.api_gw
 CRED_CF_DNS = "legatto-cf-dns-token"  # contract: legatto_credentials.cf_dns_token
 CRED_CF_QUEUES = "legatto-cf-queues-token"  # contract: legatto_credentials.cf_queues_token
 CRED_CF_PAGES = "legatto-cf-pages-token"  # contract: legatto_credentials.cf_pages_token
-CRED_FORM_X25519 = "legatto-form-x25519"  # contract: legatto_credentials.form_x25519
-CRED_SELFTEST = "legatto-selftest-ed25519"  # contract: legatto_credentials.selftest_ed25519
+CRED_FORM_KEY = "legatto-form-key"  # contract: legatto_credentials.form_key
+CRED_SELFTEST = "legatto-selftest-key"  # contract: legatto_credentials.selftest_key
 CRED_DB_INTAKE = "legatto-db-intake"  # contract: legatto_credentials.db_intake_password
 CRED_DB_PUBLISHER = "legatto-db-publisher"  # contract: legatto_credentials.db_publisher_password
 

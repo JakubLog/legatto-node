@@ -7,7 +7,9 @@ For every <document>.<signer-id>.sig:
   4. `ssh-keygen -Y verify -I <principal> -n <namespace>` for the principal
      whose local part equals <signer-id>.
 A document is accepted when signatures from at least `required` distinct
-principals AND distinct keys verified.
+principals AND distinct keys verified. In the namespaces of const.PQ_NAMESPACES
+a principal counts only when its <document>.<signer-id>.pqsig (ML-DSA-65, key
+from pq_signers, pqsig.py) verifies too (AND rule, CONTRACT §4.7).
 """
 
 import base64
@@ -17,6 +19,7 @@ import re
 import struct
 import tempfile
 
+from . import const, pqsig
 from .host import CommandError
 
 SIG_BEGIN = b"-----BEGIN SSH SIGNATURE-----"
@@ -117,10 +120,12 @@ def signer_ids(allowed_signers: str, namespace: str) -> list:
 
 
 class Verifier:
-    def __init__(self, host, allowed_signers: str, krls: list):
+    def __init__(self, host, allowed_signers: str, krls: list, pq_keys: dict):
+        """pq_keys: {principal: ML-DSA-65 public key} from pq_signers (pqsig.parse_pq_signers)."""
         self.host = host
         self.allowed_signers = allowed_signers
         self.krls = list(krls)
+        self.pq_keys = dict(pq_keys)
 
     def key_revoked(self, key_type: str, blob: bytes) -> bool:
         if not self.krls:
@@ -138,10 +143,16 @@ class Verifier:
         finally:
             os.unlink(pub)
 
-    def verify(self, document: bytes, sigs: dict, namespace: str, required: int, allowed_principals) -> dict:
-        """sigs: {signer_id: armored bytes}. Only principals in `allowed_principals` count.
-        Returns a result dict (never raises on bad input)."""
-        principals, keys, errors = [], [], []
+    def verify(self, document: bytes, sigs: dict, namespace: str, required: int, allowed_principals,
+               pqsigs=None) -> dict:
+        """sigs / pqsigs: {signer_id: file bytes}. Only principals in `allowed_principals` count.
+        Returns a result dict (never raises on bad input). "pq": "ok" when the document is
+        accepted in a post-quantum namespace, "bad" when it is rejected and at least one
+        valid sshsig lacked a valid .pqsig, else "none"."""
+        pq_required = namespace in const.PQ_NAMESPACES
+        pqsigs = pqsigs or {}
+        principals, keys, pq_used, errors = [], [], [], []
+        pq_failed = False
         with tempfile.TemporaryDirectory(prefix="legatto-sig-") as tmp:
             for signer_id, armored in sorted(sigs.items()):
                 tag = "%s.sig" % signer_id
@@ -180,17 +191,35 @@ class Verifier:
                 if ok_principal is None:
                     errors.append("%s: signature invalid" % tag)
                     continue
+                if pq_required:
+                    pq_key = self.pq_keys.get(ok_principal)
+                    pq_tag = "%s.pqsig" % signer_id
+                    if pq_key is None:
+                        why = "no %s key for %s in pq_signers" % (const.PQ_ALG, ok_principal)
+                    elif signer_id not in pqsigs:
+                        why = "missing"
+                    else:
+                        why = pqsig.check(pq_key, document, pqsigs[signer_id], namespace)
+                    if why is not None:
+                        pq_failed = True
+                        errors.append("%s: %s" % (pq_tag, why))
+                        continue
+                    if pq_key not in pq_used:
+                        pq_used.append(pq_key)
                 if ok_principal not in principals:
                     principals.append(ok_principal)
                 fp = fingerprint(blob)
                 if fp not in keys:
                     keys.append(fp)
-        distinct = min(len(principals), len(keys))
+        distinct = min([len(principals), len(keys)] + ([len(pq_used)] if pq_required else []))
         ok = distinct >= max(1, required)
         if not ok:
             errors.append("signatures: %d valid, %d required" % (distinct, required))
+        pq = "none"
+        if pq_required:
+            pq = "ok" if ok else ("bad" if pq_failed else "none")
         return {"ok": ok, "principals": principals, "keys": keys, "errors": errors,
-                "present": len(sigs)}
+                "present": len(sigs), "pq": pq}
 
 
 def check_krl(host, path: str) -> bool:

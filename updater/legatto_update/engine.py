@@ -6,7 +6,7 @@ import os
 import shutil
 import urllib.parse
 
-from . import bundle, const, sshsig
+from . import bundle, const, pqsig
 from .apply import ApplyError, Appliers
 from .audit import SYSTEM_ACTOR, Audit
 from .chain import Chain, load_policy, rel_release
@@ -50,8 +50,9 @@ class Engine:
             self.policy = load_policy(self.host)
         except Exception as exc:  # PolicyError, OSError
             raise Precondition(str(exc)) from exc
-        if not os.path.isfile(self.host.p(const.ALLOWED_SIGNERS)):
-            raise Precondition("missing %s" % const.ALLOWED_SIGNERS)
+        for anchor in (const.ALLOWED_SIGNERS, const.PQ_SIGNERS):
+            if not os.path.isfile(self.host.p(anchor)):
+                raise Precondition("missing %s" % anchor)
         try:
             self.office_env = read_office_env(self.host.p(const.OFFICE_ENV))
         except (OSError, ValueError) as exc:
@@ -59,7 +60,11 @@ class Engine:
         self.store.load()
         self.clock = TrustedClock(self.host, self.store, self.policy["clock_jump_block_minutes"])
         trusted = self.clock.tick()
-        self.chain = Chain(self.host, self.store, self.policy, self.office_env, self.audit, self.host.now(), trusted)
+        try:
+            self.chain = Chain(self.host, self.store, self.policy, self.office_env, self.audit, self.host.now(),
+                               trusted)
+        except (pqsig.PqFormatError, OSError, UnicodeDecodeError) as exc:
+            raise Precondition("unusable %s: %s" % (const.PQ_SIGNERS, exc)) from exc
         if self.clock.jumped:
             self.chain.queue("clock_jump", {"delta_seconds": self.clock.jump_detail})
 
@@ -74,6 +79,7 @@ class Engine:
         flags["stale"] = bool(ev["stale"])
         flags["rej"] = bool(ev["rejected"])
         st["sig"] = ev["sig"]
+        st["sig_pq"] = ev["sig_pq"]
         st["candidates"] = summary_candidates(ev["candidates"])
         if checked:
             now = fmt_ts(self.host.now())
@@ -201,7 +207,7 @@ class Engine:
         return self.install(chosen, bootstrap=True)
 
     def _ev_data(self, ev: dict) -> dict:
-        return {"sig": ev["sig"], "stale": ev["stale"], "errors": ev["sig_errors"][:10],
+        return {"sig": ev["sig"], "sig_pq": ev["sig_pq"], "stale": ev["stale"], "errors": ev["sig_errors"][:10],
                 "candidates": [{"version": c["version"], "state": c["state"], "code": c["verify"]["code"]}
                                for c in ev["candidates"]]}
 
@@ -233,12 +239,13 @@ class Engine:
 
         stage = os.path.join(self.host.p(const.RELEASES), ".staging-%s" % version)
         bin_stage = os.path.join(self.host.p(const.BIN), ".staging-%s" % version)
-        sigs = self._manifest_sigs(version)
+        sigs, pqsigs = self.chain.signatures(self.chain.local, rel_release(version, "manifest.json"),
+                                             const.NS_RELEASE)
         try:
             rmtree(stage)
             os.makedirs(os.path.dirname(stage), exist_ok=True)
             bundle.stage_release(self.host, manifest, read_bytes(os.path.join(self.chain.dl, rel_release(
-                version, "manifest.json"))), sigs, art_dir, stage, self.office_env)
+                version, "manifest.json"))), sigs, pqsigs, art_dir, stage, self.office_env)
             for img in manifest["images"]:
                 if img["artifact"] is None:
                     app.assert_images({"images": [img]})
@@ -289,15 +296,6 @@ class Engine:
         self.finish()
         return Result(const.EXIT_OK, "installed", "Zainstalowano wydanie %s.%s" % (version, worker_msg),
                       {"version": version, "manifest_sha256": sha})
-
-    def _manifest_sigs(self, version: str) -> dict:
-        rel = rel_release(version, "manifest.json")
-        out = {}
-        for sid in sshsig.signer_ids(self.host.p(const.ALLOWED_SIGNERS), const.NS_RELEASE):
-            data = read_bytes(os.path.join(self.chain.dl, *("%s.%s.sig" % (rel, sid)).split("/")))
-            if data is not None:
-                out[sid] = data
-        return out
 
     def _rejected_at_stage(self, cand, params, exc) -> Result:
         st = self.store.state
@@ -364,13 +362,15 @@ class Engine:
         data = read_bytes(os.path.join(release, "manifest.json"))
         if data is None or sha256_file(os.path.join(release, "manifest.json")) != target["manifest_sha256"]:
             raise Precondition("release %s is not kept on disk or was modified" % target["version"])
-        sigs = {}
-        for sid in sshsig.signer_ids(self.host.p(const.ALLOWED_SIGNERS), const.NS_RELEASE):
-            sig = read_bytes(os.path.join(release, "manifest.json.%s.sig" % sid))
-            if sig is not None:
-                sigs[sid] = sig
+        sigs, pqsigs = self.chain.signatures(DirSource(release), "manifest.json", const.NS_RELEASE)
+        if not pqsigs:
+            # Kept from before contract 3 (no post-quantum signature next to the manifest):
+            # the updater cannot prove it is a vendor release any more.
+            raise Precondition("release %s has no post-quantum signature (manifest.json.*.pqsig); it predates "
+                               "contract 3 and cannot be restored by the updater (restore the server from a "
+                               "snapshot instead)" % target["version"])
         res = self.chain.verifier.verify(data, sigs, const.NS_RELEASE, self.policy["signatures_required"],
-                                         const.RELEASE_PRINCIPALS)
+                                         const.RELEASE_PRINCIPALS, pqsigs)
         if not res["ok"]:
             raise Precondition("release %s: signatures no longer valid (%s)" % (target["version"],
                                                                                   "; ".join(res["errors"])))
@@ -547,6 +547,12 @@ class Engine:
             return Result(const.EXIT_PREFLIGHT, "schema",
                           "Powrót do %s wymaga odtworzenia bazy (break-glass); możliwy jest powrót o jedną wersję."
                           % target["version"])
+        # Signatures of the kept release (incl. the post-quantum one) before anything changes.
+        try:
+            self._kept_manifest(target)
+        except Precondition:
+            self.finish()
+            raise
         params = {"version": target["version"], "from_version": inst["version"],
                   "manifest_sha256": target["manifest_sha256"], "automatic": False}
         app = Appliers(self.host, self.store, self.policy, self.office_env, self.actor)

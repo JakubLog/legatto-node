@@ -15,7 +15,7 @@
 # here; they live in legatto-offices/inventories/<slug>/ and are listed in
 # legatto_office_required_vars below.
 
-legatto_contract_version: 2
+legatto_contract_version: 3
 
 # --- Per-office input variables (defined in the office inventory) -----------
 legatto_office_required_vars:
@@ -27,6 +27,7 @@ legatto_office_required_vars:
     - legatto_channel                # canary | early | stable
     - legatto_update_base_url        # https://updates.legatto.pl/v1 (test: local mirror)
     - legatto_update_allowed_signers_src  # repo file for prod; legatto-offices file for test
+    - legatto_update_pq_signers_src  # ML-DSA-65 keys of the same principals (CONTRACT §4.7); same rule
     - legatto_install_window         # {start: "HH:MM", end: "HH:MM"} local time
     - legatto_hetzner_backup_window  # "HH-HH" UTC as shown by Hetzner for the server
     - legatto_acme_email
@@ -35,7 +36,7 @@ legatto_office_required_vars:
     - legatto_vendor_engineers       # [{login: v-<name>, ssh_public_keys: [sk-ssh-ed25519 ...]}]
     - legatto_bootstrap_ssh_allow    # [<control machine IPv4>/32] (bootstrap only)
     - legatto_features               # initial feature flags, see legatto_feature_names
-    - legatto_blackbox_recipients    # [age1... X25519] black box (RUNBOOK §0.7); [] only with env test
+    - legatto_blackbox_recipients    # [age1pq1... ML-KEM-768+X25519] black box (RUNBOOK §0.7); [] only with env test
   host_vars:
     - legatto_public_ipv4
     - legatto_wan_if
@@ -216,6 +217,9 @@ legatto_paths:
   opt: /opt/legatto
   sbin: /opt/legatto/sbin                    # break-glass-only host tools (Ansible); symlinked to /usr/local/sbin
   share: /opt/legatto/share                  # static data of host tools (Ansible), e.g. recovery-pack/ wordlist
+  lib_pq: /opt/legatto/lib/pq                # legatto_pq.py (ML-DSA-65 verify), Ansible; tools add it to sys.path
+  age: /opt/legatto/sbin/age                 # pinned age (versions.yml legatto_host_binaries.age), Ansible
+  age_keygen: /opt/legatto/sbin/age-keygen
   console_app: /opt/legatto/console          # office-console code (Ansible)
   releases: /opt/legatto/releases            # unpacked signed bundles, <version>/
   current: /opt/legatto/current              # symlink -> releases/<version>
@@ -228,8 +232,9 @@ legatto_paths:
   etc: /etc/legatto
   office_env: /etc/legatto/office.env
   secrets: /etc/legatto/secrets              # 0700 root; files 0400; generated on the server
-  update_trust: /etc/legatto/update          # allowed_signers, policy.json, revoked.krl (break-glass only)
+  update_trust: /etc/legatto/update          # allowed_signers, pq_signers, policy.json, revoked.krl (break-glass only)
   allowed_signers: /etc/legatto/update/allowed_signers
+  pq_signers: /etc/legatto/update/pq_signers  # ML-DSA-65 public keys of the release principals (CONTRACT §4.7)
   update_policy: /etc/legatto/update/policy.json
   krl: /etc/legatto/update/revoked.krl
   acl_policy_dir: /etc/legatto/policy        # static.json, acl.hujson.j2, rendered {normal,breakglass}.hujson
@@ -263,7 +268,7 @@ legatto_paths:
   fw_run: /run/legatto/fw                    # rollback.nft for legatto-fw-apply/rollback
   breakglass: /var/lib/legatto/breakglass    # state.json, summaries/
   lockdown: /var/lib/legatto/lockdown        # 0700 root: state.json (authoritative), blackbox-<UTC>.tar.age
-  lockdown_recipients: /etc/legatto/lockdown/recipients.txt  # 0644 root (Ansible): age1… black box recipients
+  lockdown_recipients: /etc/legatto/lockdown/recipients.txt  # 0644 root (Ansible): age1pq1… black box recipients
   tailnet: /var/lib/legatto/tailnet          # staff.json (from console), probe.json (0600 root: last failing nodes)
   features: /var/lib/legatto/office/features.json  # admin-controlled feature flags
   incident_contacts: /var/lib/legatto/office/contacts.json  # UODO/IOD contacts (U10), 0640 root:legatto-console
@@ -271,7 +276,7 @@ legatto_paths:
   egress_pinned: /etc/legatto/egress/pinned.json
   credstore: /etc/credstore.encrypted        # systemd-creds; consumed with LoadCredentialEncrypted=
   intake: /var/lib/legatto/intake            # inbox/, acks/, quarantine/
-  intake_etc: /etc/legatto/intake            # keys/current.json (public X25519), signers.d/*.pub (Worker keys)
+  intake_etc: /etc/legatto/intake            # keys/current.json (public X-Wing key), signers.d/*.pub (Worker HS1 keys)
   publicsite_etc: /etc/legatto/publicsite    # cloudflare.json: account/zone/queue ids, Turnstile sitekey; no secrets
   cf_ca_bundle: /etc/legatto/ca/cloudflare-api.pem  # pinned CA set for api.cloudflare.com
   publish_state: /var/lib/legatto/publish
@@ -316,12 +321,19 @@ legatto_credentials:
   cf_dns_token: legatto-cf-dns-token         # lego DNS-01, Cloudflare token limited to the office zone (U5)
   cf_queues_token: legatto-cf-queues-token   # intake fetcher (Queues pull/ack), IP-filtered
   cf_pages_token: legatto-cf-pages-token     # site publisher + worker deployer, IP-filtered
-  form_x25519: legatto-form-x25519           # intake processor (current + previous key during rotation)
-  selftest_ed25519: legatto-selftest-ed25519
+  form_key: legatto-form-key                 # intake processor: X-Wing seeds (current + previous during rotation)
+  selftest_key: legatto-selftest-key         # HS1 (Ed25519 + ML-DSA-65) seed of the self-test signer
   kuma_push_token: legatto-kuma-push-token
   db_intake_password: legatto-db-intake
   db_publisher_password: legatto-db-publisher
 legatto_acme_dns_provider: cloudflare
+
+# --- Transport (TLS on the tailnet, sshd) -------------------------------------------------
+# Caddy (CRM, admin): TLS 1.3 only, key exchange only from this list (no classical fallback).
+legatto_tls_curves: [x25519mlkem768]
+# sshd KexAlgorithms = this list intersected with `ssh -Q kex` of the server, in this
+# order (sshd -t rejects unknown names); the control machine offers the same list.
+legatto_sshd_kex_preferred: [mlkem768x25519-sha256, sntrup761x25519-sha512, sntrup761x25519-sha512@openssh.com]
 
 # --- systemd units -------------------------------------------------------------------
 legatto_units:
@@ -457,6 +469,14 @@ legatto_signature:
     release: [release-a@legatto.pl, release-b@legatto.pl]   # a = YubiKey YK-2, b = offline YubiKey YK-3 (U8)
     canary: [canary@legatto.pl]              # two keys: canary server + offline backup canary-b (same principal)
   signatures_required_default: 1             # D6(a); policy.json may raise it, never lower below 1
+  # Second, post-quantum signature next to every sshsig of these namespaces: a principal
+  # counts only when both its .sig and its .pqsig verify (CONTRACT §4.7). legatto-canary
+  # and legatto-plan stay sshsig only.
+  pq:
+    alg: ml-dsa-65                           # FIPS 204, pure, verified by legatto_paths.lib_pq
+    file_pattern: "<document>.<signer-id>.pqsig"
+    context: namespace                       # ML-DSA context string = the sshsig namespace above
+    namespaces: [release, promote, index, revoke]
 legatto_release_layout:                      # relative to legatto_update_base_url
   index: index.json
   manifest: releases/<version>/manifest.json
@@ -494,6 +514,11 @@ legatto_deb_allowlist: [headscale, tailscale]
 # systemd-unit, egress, env-template. worker runs after health is green.
 legatto_appliers: [sql-migrations, deb, binary, env-template, egress, systemd-unit, caddy-site, functions, compose,
                    worker]
+
+# --- Public site forms -------------------------------------------------------------------
+# Envelope format of queued form submissions (app packages/public-submission/SPEC.md);
+# Worker bundle.json "envelope" must equal it (legatto-intake keygen, legatto-worker-deploy).
+legatto_forms_envelope: LGF2
 
 # --- Monitoring (Kuma-compatible push to the vendor monitoring hub, no PII) ------
 legatto_kuma_interval: 5min

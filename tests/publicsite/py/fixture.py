@@ -20,9 +20,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 SBIN = REPO / "site-publisher" / "sbin"
 FAKES = REPO / "tests" / "publicsite" / "fakes"
-sys.path.insert(0, str(SBIN))
+LIB_PQ = REPO / "sbin"  # legatto_pq.py; installed to legatto_paths.lib_pq on servers
+sys.path[0:0] = [str(SBIN), str(LIB_PQ), str(FAKES)]
 
-from legatto_publicsite import ed25519, envelope  # noqa: E402
+import hs1_sign  # noqa: E402  (test-only HS1 signer, fakes/)
+
+from legatto_publicsite import envelope, hs1  # noqa: E402
 
 OFFICE_ENV = {
     "LEGATTO_CONTRACT_VERSION": "1",
@@ -40,21 +43,22 @@ OFFICE_ENV = {
     "LEGATTO_TZ": "Europe/Warsaw",
 }
 APP_DIGEST = "sha256:" + "a" * 64
-SIGNER_SEED = hashlib.sha256(b"test worker signer").digest()
-SIGNER_PUB = ed25519.public_key(SIGNER_SEED)
-OFFICE_PUB = hashlib.sha256(b"fake x25519 public").digest()  # fake keygen returns this key
-OFFICE_KID = ed25519.key_id(OFFICE_PUB)
+SIGNER_SECRET = hashlib.sha256(b"test worker signer ed25519").digest() + hashlib.sha256(b"test worker signer ml-dsa").digest()
+SIGNER_PUB = hs1.public_key(SIGNER_SECRET)
+SELFTEST_SECRET = hashlib.sha256(b"selftest ed25519").digest() + hashlib.sha256(b"selftest ml-dsa").digest()
+OFFICE_PUB = hashlib.shake_256(b"fake xwing public").digest(1216)  # the fake keygen returns this key
+OFFICE_KID = hs1.key_id(OFFICE_PUB)
 
 
-def make_envelope(kind: int = 1, *, seed: bytes = SIGNER_SEED, office_kid: bytes = OFFICE_KID,
+def make_envelope(kind: int = 1, *, secret: bytes = SIGNER_SECRET, office_kid: bytes = OFFICE_KID,
                   received_at_ms: int | None = None, form: bytes | None = None) -> bytes:
-    """Envelope v1 with a random (not decryptable) meta/form ciphertext; the gate never decrypts."""
+    """LGF2 envelope with a random (not decryptable) meta/form ciphertext; the gate never decrypts."""
     received = int(time.time() * 1000) if received_at_ms is None else received_at_ms
     header = (envelope.MAGIC + bytes([envelope.VERSION, kind]) + office_kid
-              + ed25519.key_id(ed25519.public_key(seed)) + received.to_bytes(8, "big"))
+              + hs1.key_id(hs1.public_key(secret)) + received.to_bytes(8, "big"))
     meta_ct = os.urandom(envelope.META_CT_SIZE)
     form_ct = form if form is not None else os.urandom(envelope.FORM_CT_SIZE)
-    sig = ed25519.sign(seed, envelope.SIGNATURE_DOMAIN + header + meta_ct + form_ct)
+    sig = hs1_sign.sign(secret, envelope.SIGNATURE_DOMAIN + header + meta_ct + form_ct)
     return header + sig + meta_ct + form_ct
 
 
@@ -80,16 +84,15 @@ class Harness(unittest.TestCase):
             "turnstile": {"sitekey": "0x4AAAAAAAtestsitekey"}, "script_name": "legatto-forms"}))
         signers = r / "etc/legatto/intake/signers.d"
         signers.mkdir(parents=True)
-        (signers / f"{ed25519.key_id(SIGNER_PUB).hex()}.pub").write_text(base64.b64encode(SIGNER_PUB).decode() + "\n")
+        (signers / f"{hs1.key_id(SIGNER_PUB).hex()}.pub").write_text(base64.b64encode(SIGNER_PUB).decode() + "\n")
         (r / "etc/legatto/intake/keys").mkdir()
-        (r / "etc/legatto/intake/keys/current.json").write_text(json.dumps(
-            {"v": 1, "kid": OFFICE_KID.hex(), "x25519": base64.b64encode(OFFICE_PUB).decode()}))
-        selftest_pub = ed25519.public_key(hashlib.sha256(b"selftest").digest())
+        (r / "etc/legatto/intake/keys/current.json").write_text(json.dumps(envelope.form_key_document(OFFICE_PUB)))
+        selftest_pub = hs1.public_key(SELFTEST_SECRET)
         (r / "etc/legatto/intake/selftest.pub").write_text(base64.b64encode(selftest_pub).decode() + "\n")
         creds = r / "etc/credstore.encrypted"
         creds.mkdir(parents=True)
-        for name in ("legatto-cf-queues-token", "legatto-cf-pages-token", "legatto-form-x25519",
-                     "legatto-selftest-ed25519", "legatto-db-intake", "legatto-db-publisher"):
+        for name in ("legatto-cf-queues-token", "legatto-cf-pages-token", "legatto-form-key",
+                     "legatto-selftest-key", "legatto-db-intake", "legatto-db-publisher"):
             (creds / name).write_bytes(b"FAKE-CREDS\n" + f"secret-value-of-{name}".encode())
         release = r / "opt/legatto/releases/1.4.0"
         release.mkdir(parents=True)
@@ -105,9 +108,10 @@ class Harness(unittest.TestCase):
             "LEGATTO_SYSTEMD_CREDS": str(FAKES / "fake_systemd_creds.py"),
             "LEGATTO_SYSTEMCTL": str(FAKES / "fake_systemctl.py"),
             "LEGATTO_AUDIT_BIN": str(FAKES / "fake_audit.py"),
-            "LEGATTO_INTAKE_BIN": str(SBIN / "legatto-intake"),
+            "LEGATTO_INTAKE_BIN": str(FAKES / "legatto-intake"),
             "FAKE_STATE": str(self.state),
             "FAKE_SBIN": str(SBIN),
+            "PYTHONPATH": str(LIB_PQ),  # tools find legatto_pq here instead of legatto_paths.lib_pq
             "PYTHONDONTWRITEBYTECODE": "1",
         }
 
@@ -159,12 +163,16 @@ class Harness(unittest.TestCase):
     def intake_dir(self, sub: str) -> Path:
         return self.root / "var/lib/legatto/intake" / sub
 
-    def install_release(self, version: str, worker_js: bytes = b"export default {}") -> Path:
-        """Release dir as legatto-update leaves it (manifest + artifacts/worker.tar.gz), made current."""
+    def install_release(self, version: str, worker_js: bytes = b"export default {}",
+                        envelope_format: str | None = envelope.FORMAT) -> Path:
+        """Release dir as legatto-update leaves it (manifest + artifacts/worker.tar.gz), made current.
+        envelope_format=None builds an LGF1 bundle (bundle.json without "envelope")."""
         files = {"worker.js": worker_js, "tools.mjs": b"// tools " + version.encode()}
         bundle = {"v": 1, "script_name": "legatto-forms", "entry": "worker.js",
                   "entry_sha256": hashlib.sha256(files["worker.js"]).hexdigest(), "tools": "tools.mjs",
                   "tools_sha256": hashlib.sha256(files["tools.mjs"]).hexdigest(), "compatibility_date": "2026-11-01"}
+        if envelope_format is not None:
+            bundle["envelope"] = envelope_format
         files["bundle.json"] = json.dumps(bundle).encode()
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as tar:

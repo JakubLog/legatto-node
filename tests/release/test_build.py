@@ -171,8 +171,12 @@ def test_reuse_cache(e, first):
 
 
 def sign(e, key, path, ns):
+    """sshsig and ML-DSA-65 .pqsig of release-a (the builder verifies both, CONTRACT §4.7)."""
     fx.sh([e.keygen, "-Y", "sign", "-f", key, "-n", ns, path])
     os.replace(path + ".sig", path + ".release-a.sig")
+    raw = fx.sh([fx.openssl(), "pkeyutl", "-sign", "-inkey", key + ".mldsa65.pem", "-in", path,
+                 "-pkeyopt", "context-string:" + ns]).stdout
+    fx.write(path + ".release-a.pqsig", rc.pqsig().format_pqsig(raw))
 
 
 def test_reuse_published(e, previous):
@@ -184,6 +188,8 @@ def test_reuse_published(e, previous):
     allowed = os.path.join(kd, "allowed_signers")
     fx.write(allowed, 'release-a@legatto.pl namespaces="legatto-release,legatto-index" %s\n'
              % " ".join(open(key + ".pub").read().split()[:2]))
+    pq_signers = os.path.join(kd, "pq_signers")
+    fx.write(pq_signers, fx.pq_keygen(key + ".mldsa65.pem", "release-a@legatto.pl", fx.openssl()))
     mirror = os.path.join(e.t, "mirror")
     src = os.path.join(e.out_root, previous["version"])
     rel_dir = os.path.join(mirror, "releases", previous["version"])
@@ -198,7 +204,8 @@ def test_reuse_published(e, previous):
     sign(e, key, os.path.join(mirror, "index.json"), "legatto-index")
     shutil.rmtree(os.path.join(e.out_root, ".cache", "images"))
     fx.add_release(e, "1.0.2", 3)
-    env = {"LEGATTO_UPDATES_URL": "file://" + mirror, "LEGATTO_ALLOWED_SIGNERS": allowed}
+    env = {"LEGATTO_UPDATES_URL": "file://" + mirror, "LEGATTO_ALLOWED_SIGNERS": allowed,
+           "LEGATTO_PQ_SIGNERS": pq_signers}
     res = fx.build(e, "1.0.2", env=env)
     m = manifest(os.path.join(e.out_root, "1.0.2"))
     old, new = images_by_name(previous), images_by_name(m)

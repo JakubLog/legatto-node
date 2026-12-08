@@ -1,30 +1,35 @@
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
-import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { defineConfig } from 'vitest/config';
+import { hs1Expand, keyId, xwingPublicKey } from './src/crypto.ts';
+import { readLgf2Vectors } from './test/tools/lgf2-vectors.ts';
 
 // Deterministic test-only keys (never used outside tests).
-const officeSecret = sha256(new TextEncoder().encode('legatto-test office x25519'));
-const selftestSeed = sha256(new TextEncoder().encode('legatto-test selftest ed25519'));
-const signingSeed = sha256(new TextEncoder().encode('legatto-test worker ed25519'));
-const ipHashKey = sha256(new TextEncoder().encode('legatto-test ip hash key'));
+const seed = (label: string): Uint8Array => sha256(new TextEncoder().encode(label));
+const hs1Secret = (label: string): Uint8Array => new Uint8Array([...seed(`${label} ed25519`), ...seed(`${label} ml-dsa-65`)]);
+const officeSeed = seed('legatto-test office form key');
+const selftestSecret = hs1Secret('legatto-test selftest');
+const signingSecret = hs1Secret('legatto-test worker');
+const ipHashKey = seed('legatto-test ip hash key');
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64');
-const officePublic = x25519.getPublicKey(officeSecret);
+const officePublic = xwingPublicKey(officeSeed);
 
 const bindings = {
-  OFFICE_X25519_PUB: b64(officePublic),
-  OFFICE_KID: Buffer.from(sha256(officePublic).subarray(0, 8)).toString('hex'),
-  SELFTEST_ED25519_PUB: b64(ed25519.getPublicKey(selftestSeed)),
+  OFFICE_FORM_PUB: b64(officePublic),
+  OFFICE_KID: Buffer.from(keyId(officePublic)).toString('hex'),
+  SELFTEST_PUB: b64(hs1Expand(selftestSecret).publicKey),
   SITE_ORIGIN: 'https://posel-test.pl',
   TURNSTILE_HOSTNAMES: 'posel-test.pl',
   TURNSTILE_ACTION: 'submit_case',
   RELEASE: '1.2.3',
   TURNSTILE_SECRET: '0x4AAAAAAA-test-secret',
   IP_HASH_KEY: b64(ipHashKey),
-  SIGNING_KEY: b64(signingSeed),
+  SIGNING_KEY: b64(signingSecret),
   // Test-only: private halves the tests need to open/verify envelopes.
-  TEST_OFFICE_SECRET: b64(officeSecret),
-  TEST_SELFTEST_SEED: b64(selftestSeed),
+  TEST_OFFICE_SEED: b64(officeSeed),
+  TEST_SELFTEST_SECRET: b64(selftestSecret),
+  // Static LGF2 vectors of the app (sha256-pinned), for the interop tests in workerd.
+  TEST_LGF2_VECTORS: readLgf2Vectors(),
 };
 
 export default defineConfig({

@@ -1,22 +1,22 @@
 import { env } from 'cloudflare:workers';
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
-import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { vi } from 'vitest';
 import worker, { type Env } from '../../src/index';
-import { concatBytes, fromBase64, sealBox, toBase64 } from '../../src/crypto';
+import { concatBytes, fromBase64, hs1Expand, hs1Sign, toBase64, xs1Seal } from '../../src/crypto';
 import { FORM_PLAINTEXT_SIZE, pad } from '../../src/envelope';
 
 export interface TestEnv extends Env {
-  TEST_OFFICE_SECRET: string;
-  TEST_SELFTEST_SEED: string;
+  TEST_OFFICE_SEED: string;
+  TEST_SELFTEST_SECRET: string;
+  TEST_LGF2_VECTORS: string;
 }
 
 export const baseEnv = env as unknown as TestEnv; // bindings from vitest.config.ts
-export const officePublic = fromBase64(baseEnv.OFFICE_X25519_PUB);
-export const officeSecret = fromBase64(baseEnv.TEST_OFFICE_SECRET);
-export const selftestSeed = fromBase64(baseEnv.TEST_SELFTEST_SEED);
-export const signerPublic = ed25519.getPublicKey(fromBase64(baseEnv.SIGNING_KEY));
+export const officePublic = fromBase64(baseEnv.OFFICE_FORM_PUB);
+export const officeSeed = fromBase64(baseEnv.TEST_OFFICE_SEED);
+export const selftestSecret = fromBase64(baseEnv.TEST_SELFTEST_SECRET);
+export const signerPublic = hs1Expand(fromBase64(baseEnv.SIGNING_KEY)).publicKey;
 export const SITE = 'https://posel-test.pl';
 
 export const FORM = {
@@ -41,7 +41,7 @@ export const FORM = {
 };
 
 export function sealedForm(plaintext: unknown = FORM): Uint8Array {
-  return sealBox(pad(JSON.stringify(plaintext), FORM_PLAINTEXT_SIZE), officePublic);
+  return xs1Seal(pad(JSON.stringify(plaintext), FORM_PLAINTEXT_SIZE), officePublic, 'form');
 }
 
 export interface Sent {
@@ -141,12 +141,12 @@ export function submitInit(body: unknown, headers: Record<string, string> = {}):
 }
 
 export function submitBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { v: 1, kid: baseEnv.OFFICE_KID, ct: toBase64(sealedForm()), turnstile: 'token-from-widget', hp: '', ...overrides };
+  return { v: 2, kid: baseEnv.OFFICE_KID, ct: toBase64(sealedForm()), turnstile: 'token-from-widget', hp: '', ...overrides };
 }
 
-export function selftestBody(ts = new Date().toISOString(), seed = selftestSeed, ct = sealedForm({ v: 1, kind: 'selftest', form: null, marker: 'a'.repeat(32), mode: 'ping' })): Record<string, unknown> {
+export function selftestBody(ts = new Date().toISOString(), secret = selftestSecret, ct = sealedForm({ v: 1, kind: 'selftest', form: null, marker: 'a'.repeat(32), mode: 'ping' })): Record<string, unknown> {
   const nonce = '0123456789abcdef0123456789abcdef';
   const enc = new TextEncoder();
-  const signed = concatBytes(enc.encode('legatto-selftest-v1\0'), enc.encode(ts), new Uint8Array([0]), enc.encode(nonce), new Uint8Array([0]), sha256(ct));
-  return { v: 1, kid: baseEnv.OFFICE_KID, ct: toBase64(ct), ts, nonce, sig: toBase64(ed25519.sign(signed, seed)) };
+  const signed = concatBytes(enc.encode('legatto-selftest-v2\0'), enc.encode(ts), new Uint8Array([0]), enc.encode(nonce), new Uint8Array([0]), sha256(ct));
+  return { v: 2, kid: baseEnv.OFFICE_KID, ct: toBase64(ct), ts, nonce, sig: toBase64(hs1Sign(hs1Expand(secret), signed)) };
 }

@@ -24,7 +24,7 @@ Pakiet powstaje na serwerze i nie przechodzi przez dostawcę. Zawiera:
 
 - konto awaryjne panelu `awaryjny` (hasło i seed TOTP; każde wygenerowanie nowego pakietu je zmienia i unieważnia poprzednie);
 - hasło konta `recovery`, które działa wyłącznie na konsoli VPS w Hetzner (`sudo` z hasłem);
-- klucz prywatny formularza (X25519) — bez niego nie da się odczytać zgłoszeń z kolejki;
+- klucz prywatny formularza (seed X-Wing, credential `legatto-form-key`) — bez niego nie da się odczytać zgłoszeń z kolejki;
 - klucz główny Vault (pgsodium) i klucz pól danych osobowych;
 - kontakty incydentów (karta).
 

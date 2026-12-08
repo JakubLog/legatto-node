@@ -1,5 +1,4 @@
-import { ed25519 } from '@noble/curves/ed25519.js';
-import { fromBase64, keyId, toHex } from './crypto';
+import { HS1_PUBLIC_SIZE, HS1_SECRET_SIZE, type Hs1SigningKey, XWING_PUBLIC_SIZE, fromBase64, hs1Expand, keyId, toHex } from './crypto';
 
 /** Bindings, vars and secrets of the legatto-forms Worker (set by legatto-worker-deploy). */
 export interface Env {
@@ -8,9 +7,9 @@ export interface Env {
   RL_GLOBAL: RateLimit;
   RL_SELFTEST: RateLimit;
   // vars (plain_text)
-  OFFICE_X25519_PUB: string;
+  OFFICE_FORM_PUB: string;
   OFFICE_KID: string;
-  SELFTEST_ED25519_PUB: string;
+  SELFTEST_PUB: string;
   SITE_ORIGIN: string;
   TURNSTILE_HOSTNAMES: string;
   TURNSTILE_ACTION: string;
@@ -27,8 +26,7 @@ export interface Config {
   officeKidHex: string;
   selftestPublic: Uint8Array;
   selftestKidHex: string;
-  signerSeed: Uint8Array;
-  signerKid: Uint8Array;
+  signer: Hs1SigningKey;
   signerKidHex: string;
   siteOrigin: string;
   turnstileHostnames: string[];
@@ -55,17 +53,17 @@ function decodeKey(name: string, value: string | undefined, size: number): Uint8
   return bytes;
 }
 
+// Keyed by the env object: the HS1 key (ML-DSA expanded from its seed) is derived once per isolate.
 let cached: { env: Env; config: Config } | undefined;
 
 /** Validates the Worker environment once per isolate; throws ConfigError when incomplete. */
 export function loadConfig(env: Env): Config {
   if (cached && cached.env === env) return cached.config;
-  const officePublic = decodeKey('OFFICE_X25519_PUB', env.OFFICE_X25519_PUB, 32);
+  const officePublic = decodeKey('OFFICE_FORM_PUB', env.OFFICE_FORM_PUB, XWING_PUBLIC_SIZE);
   const officeKid = keyId(officePublic);
-  if (toHex(officeKid) !== env.OFFICE_KID) throw new ConfigError('OFFICE_KID does not match OFFICE_X25519_PUB');
-  const selftestPublic = decodeKey('SELFTEST_ED25519_PUB', env.SELFTEST_ED25519_PUB, 32);
-  const signerSeed = decodeKey('SIGNING_KEY', env.SIGNING_KEY, 32);
-  const signerKid = keyId(ed25519.getPublicKey(signerSeed));
+  if (toHex(officeKid) !== env.OFFICE_KID) throw new ConfigError('OFFICE_KID does not match OFFICE_FORM_PUB');
+  const selftestPublic = decodeKey('SELFTEST_PUB', env.SELFTEST_PUB, HS1_PUBLIC_SIZE);
+  const signer = hs1Expand(decodeKey('SIGNING_KEY', env.SIGNING_KEY, HS1_SECRET_SIZE));
   const ipHashKey = decodeKey('IP_HASH_KEY', env.IP_HASH_KEY, 32);
   if (!ORIGIN_RE.test(env.SITE_ORIGIN ?? '')) throw new ConfigError('SITE_ORIGIN must be https://<host>');
   const turnstileHostnames = (env.TURNSTILE_HOSTNAMES ?? '').split(',').map((h) => h.trim()).filter(Boolean);
@@ -81,9 +79,8 @@ export function loadConfig(env: Env): Config {
     officeKidHex: env.OFFICE_KID,
     selftestPublic,
     selftestKidHex: toHex(keyId(selftestPublic)),
-    signerSeed,
-    signerKid,
-    signerKidHex: toHex(signerKid),
+    signer,
+    signerKidHex: toHex(signer.kid),
     siteOrigin: env.SITE_ORIGIN,
     turnstileHostnames,
     turnstileAction: env.TURNSTILE_ACTION,

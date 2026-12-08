@@ -8,15 +8,17 @@ role at installation:
   legatto-worker-deploy --release-dir /opt/legatto/releases/<v> [--actor JSON]
   legatto-worker-deploy status
 
-Steps: verify the artifact against the manifest, extract it, render the
-non-secret deploy config, run `tools.mjs worker-deploy` in the app image
-(network legatto-egress-publish, Pages/Workers token, pinned CA), then prove
-the full path with `legatto-intake selftest --wait`. A failed self-test rolls
-the Worker back to the previous version.
+Steps: verify the artifact against the manifest, extract it, check that the
+bundle speaks the envelope format of these host tools (bundle.json
+"envelope"), render the non-secret deploy config, run `tools.mjs
+worker-deploy` in the app image (network legatto-egress-publish, Pages/Workers
+token, pinned CA), then prove the full path with `legatto-intake selftest
+--wait`. A failed self-test rolls the Worker back to the previous version.
 
 Exit codes: 0 deployed (or already current), 1 error, 2 usage, 3 locked,
-4 precondition (Cloudflare not bootstrapped, no keys), 60 deployment failed
-and rolled back in Cloudflare (the server-side release stays installed).
+4 precondition (Cloudflare not bootstrapped, no keys), 5 the release's Worker
+speaks another envelope format (wait for a release with LGF2), 60 deployment
+failed and rolled back in Cloudflare (the server-side release stays installed).
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
-from . import common, ed25519
+from . import common, envelope, hs1
 from .common import ContainerSpec, Credentials, Mount, fail, path
 
 TOOL = "legatto-worker-deploy"
@@ -108,21 +110,16 @@ def tools_dir() -> Path:
     return extracted[0]
 
 
-def _read_pub(target: Path, what: str) -> bytes:
-    try:
-        pub = base64.b64decode(target.read_text(encoding="ascii").strip(), validate=True)
-    except (FileNotFoundError, ValueError):
-        fail(f"{what} ({target}) is missing", common.EXIT_PRECONDITION)
-    if len(pub) != 32:
-        fail(f"{what} ({target}) is not a 32-byte key", common.EXIT_PRECONDITION)
+def _read_hs1_pub(target: Path, what: str) -> bytes:
+    pub = envelope.read_hs1_public(target)
+    if pub is None:
+        fail(f"{what} ({target}) is missing or not an HS1 public key", common.EXIT_PRECONDITION)
     return pub
 
 
 def deploy_config(manifest: dict[str, Any], bundle: dict[str, Any], cf: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
-    form_key = common.read_json(path(common.P_INTAKE_ETC) / "keys" / "current.json")
-    if not isinstance(form_key, dict) or "kid" not in form_key:
-        fail("office form key is missing; run legatto-intake keygen", common.EXIT_PRECONDITION)
-    selftest_pub = _read_pub(path(common.P_INTAKE_ETC) / "selftest.pub", "self-test public key")
+    form_key = envelope.read_current_form_key()
+    selftest_pub = _read_hs1_pub(path(common.P_INTAKE_ETC) / "selftest.pub", "self-test public key")
     signer = common.read_json(path(common.P_WORKER_STATE) / "signer.json")
     if not isinstance(signer, dict) or "kid" not in signer:
         fail("Worker signer key is missing; run the cf_bootstrap role", common.EXIT_PRECONDITION)
@@ -139,9 +136,9 @@ def deploy_config(manifest: dict[str, Any], bundle: dict[str, Any], cf: dict[str
         "release": manifest["version"],
         "ratelimits": RATELIMITS,
         "vars": {
-            "OFFICE_X25519_PUB": form_key["x25519"],
+            "OFFICE_FORM_PUB": form_key["pub"],
             "OFFICE_KID": form_key["kid"],
-            "SELFTEST_ED25519_PUB": base64.b64encode(selftest_pub).decode(),
+            "SELFTEST_PUB": base64.b64encode(selftest_pub).decode(),
             "SITE_ORIGIN": f"https://{site}",
             "TURNSTILE_HOSTNAMES": site,
             "TURNSTILE_ACTION": TURNSTILE_ACTION,
@@ -220,6 +217,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             common.emit({"ok": True, "changed": False, "reason": "release has no worker bundle"})
             return common.EXIT_OK
         bundle_dir, bundle = extracted
+        envelope.require_format(bundle.get("envelope"), f"the worker bundle of release {manifest.get('version')}")
         cf = common.cloudflare_config()
         env = common.office_env()
         config = deploy_config(manifest, bundle, cf, env)
@@ -286,23 +284,28 @@ def cmd_deploy(args: argparse.Namespace) -> int:
 
 
 def stage_worker_secrets(turnstile_secret: str) -> str:
-    """New Worker signing key and IP hash key, pending until the next deploy.
+    """New Worker HS1 signing key and IP hash key, pending until the next deploy.
 
     The private signing key never leaves the server except into the Worker
     secret; after a successful deploy the pending file is shredded. Returns
-    the new signer kid; the public key goes to intake signers.d.
+    the new signer kid; the public key goes to intake signers.d, where files
+    that are not HS1 keys (LGF1 Ed25519 leftovers) are removed: the processor
+    in the app image refuses a signers.d with such a file.
     """
-    seed = ed25519.generate_seed()
-    pub = ed25519.public_key(seed)
-    kid = ed25519.key_id(pub).hex()
+    secret = hs1.generate_secret()
+    pub = hs1.public_key(secret)
+    kid = hs1.key_id(pub).hex()
     secrets_obj = {
         "TURNSTILE_SECRET": turnstile_secret,
         "IP_HASH_KEY": base64.b64encode(os.urandom(32)).decode(),
-        "SIGNING_KEY": base64.b64encode(seed).decode(),
+        "SIGNING_KEY": base64.b64encode(secret).decode(),
     }
     state_dir = common.ensure_dir(path(common.P_WORKER_STATE), 0o750)
     common.write_json_atomic(state_dir / "secrets-pending.json", secrets_obj, 0o600)
     signers = common.ensure_dir(path(common.P_INTAKE_ETC) / "signers.d", 0o755)
+    for entry in signers.glob("*.pub"):
+        if envelope.read_hs1_public(entry) is None:
+            entry.unlink()
     common.write_atomic(signers / f"{kid}.pub", base64.b64encode(pub) + b"\n", 0o644)
     common.write_json_atomic(state_dir / "signer.json", {"kid": kid, "created_at": common.utc_now()}, 0o644)
     return kid

@@ -11,10 +11,15 @@ import json
 import os
 import zoneinfo
 
-from . import bundle, const, schema, sshsig
+from . import bundle, const, pqsig, schema, sshsig
 from .host import (CommandError, fmt_ts, parse_semver, parse_ts, read_bytes, rmtree, semver_gt, sha256_bytes,
                    sha256_file)
 from .source import DirSource, FetchError, SizeError, copy_file
+
+# update.json sig_pq of one evaluation: the worst post-quantum outcome of the
+# documents verified (none: no document reached the ML-DSA check).
+PQ_RANK = {"none": 0, "ok": 1, "bad": 2}
+
 
 class PolicyError(Exception):
     pass
@@ -63,7 +68,9 @@ class Chain:
         self.local = DirSource(self.dl)
         self.allowed_signers = host.p(const.ALLOWED_SIGNERS)
         self.required = policy["signatures_required"]
-        self.verifier = sshsig.Verifier(host, self.allowed_signers, self._krls())
+        # The anchor is all or nothing: a malformed pq_signers raises pqsig.PqFormatError.
+        self.verifier = sshsig.Verifier(host, self.allowed_signers, self._krls(),
+                                        pqsig.parse_pq_signers(host.p(const.PQ_SIGNERS)))
         self.audit_queue = []
 
     # --- helpers -------------------------------------------------------------------------
@@ -80,13 +87,31 @@ class Chain:
     def _signer_ids(self, namespace: str) -> list:
         return sshsig.signer_ids(self.allowed_signers, namespace)
 
-    def _sigs(self, source, rel: str, namespace: str) -> dict:
-        sigs = {}
+    def _sig_names(self, rel: str, namespace: str) -> list:
+        """(signer id, relative path, size limit, kind) of every signature file of a document."""
+        out = []
         for sid in self._signer_ids(namespace):
-            data = source.get("%s.%s.sig" % (rel, sid), const.MAX_SIG_BYTES)
+            out.append((sid, "%s.%s.sig" % (rel, sid), const.MAX_SIG_BYTES, "sig"))
+            if namespace in const.PQ_NAMESPACES:
+                out.append((sid, "%s.%s.pqsig" % (rel, sid), const.MAX_PQSIG_BYTES, "pqsig"))
+        return out
+
+    def signatures(self, source, rel: str, namespace: str):
+        """({signer_id: .sig bytes}, {signer_id: .pqsig bytes}) of a document in `source`."""
+        found = {"sig": {}, "pqsig": {}}
+        for sid, srel, limit, kind in self._sig_names(rel, namespace):
+            data = source.get(srel, limit)
             if data is not None:
-                sigs[sid] = data
-        return sigs
+                found[kind][sid] = data
+        return found["sig"], found["pqsig"]
+
+    def _check(self, data: bytes, rel: str, namespace: str, required: int, principals, ev=None) -> dict:
+        """Verify a mirrored document; folds the post-quantum outcome into ev["sig_pq"]."""
+        sigs, pqsigs = self.signatures(self.local, rel, namespace)
+        res = self.verifier.verify(data, sigs, namespace, required, principals, pqsigs)
+        if ev is not None and PQ_RANK[res["pq"]] > PQ_RANK[ev["sig_pq"]]:
+            ev["sig_pq"] = res["pq"]
+        return res
 
     def _mirror(self, rel: str, data) -> None:
         path = os.path.join(self.dl, *rel.split("/"))
@@ -102,9 +127,8 @@ class Chain:
     def _mirror_doc(self, remote, rel: str, namespace: str):
         data = remote.get(rel, const.MAX_DOC_BYTES)
         self._mirror(rel, data)
-        for sid in self._signer_ids(namespace):
-            srel = "%s.%s.sig" % (rel, sid)
-            self._mirror(srel, remote.get(srel, const.MAX_SIG_BYTES))
+        for _sid, srel, limit, _kind in self._sig_names(rel, namespace):
+            self._mirror(srel, remote.get(srel, limit))
         return data
 
     def queue(self, event: str, params: dict, once_key=None) -> None:
@@ -126,8 +150,7 @@ class Chain:
         index_bytes = self._mirror_doc(remote, const.LAYOUT_INDEX, const.NS_INDEX)
         if index_bytes is None:
             raise FetchError("index.json not found")
-        res = self.verifier.verify(index_bytes, self._sigs(self.local, const.LAYOUT_INDEX, const.NS_INDEX),
-                                   const.NS_INDEX, self.required, const.RELEASE_PRINCIPALS)
+        res = self._check(index_bytes, const.LAYOUT_INDEX, const.NS_INDEX, self.required, const.RELEASE_PRINCIPALS)
         if not res["ok"]:
             # The publisher uploads signatures before the index: one retry
             # absorbs that window before the run reports sig=bad.
@@ -174,15 +197,15 @@ class Chain:
 
     def _mirror_doc_absent(self, rel: str, namespace: str) -> None:
         self._mirror(rel, None)
-        for sid in self._signer_ids(namespace):
-            self._mirror("%s.%s.sig" % (rel, sid), None)
+        for _sid, srel, _limit, _kind in self._sig_names(rel, namespace):
+            self._mirror(srel, None)
 
     # --- evaluation ---------------------------------------------------------------------
     def evaluate(self, remote=None, bootstrap=False) -> dict:
         """Verify the mirror and compute candidates. `remote` downloads missing artifacts."""
         st = self.store.state
-        ev = {"index_ok": False, "sig": "none", "sig_errors": [], "stale": None, "candidates": [],
-              "rejected": False, "chosen": None, "index": None}
+        ev = {"index_ok": False, "sig": "none", "sig_pq": "none", "sig_errors": [], "stale": None,
+              "candidates": [], "rejected": False, "chosen": None, "index": None}
         index_bytes = self.local.get(const.LAYOUT_INDEX, const.MAX_DOC_BYTES)
         if index_bytes is None:
             ev["stale"] = "index-missing"
@@ -197,8 +220,8 @@ class Chain:
             if not self._accept_krl(unverified["krl_sha256"], ev):
                 ev["stale"] = "krl-invalid"
                 return ev
-        res = self.verifier.verify(index_bytes, self._sigs(self.local, const.LAYOUT_INDEX, const.NS_INDEX),
-                                   const.NS_INDEX, self.required, const.RELEASE_PRINCIPALS)
+        res = self._check(index_bytes, const.LAYOUT_INDEX, const.NS_INDEX, self.required, const.RELEASE_PRINCIPALS,
+                          ev)
         if not res["ok"]:
             ev["sig"] = "bad"
             ev["sig_errors"].append("index.json: " + "; ".join(res["errors"]))
@@ -295,8 +318,7 @@ class Chain:
         if data is None or sha256_bytes(data) != krl_sha:
             ev["sig_errors"].append("revoked.krl: missing or sha256 differs from index")
             return False
-        res = self.verifier.verify(data, self._sigs(self.local, const.LAYOUT_KRL, const.NS_REVOKE),
-                                   const.NS_REVOKE, self.required, const.RELEASE_PRINCIPALS)
+        res = self._check(data, const.LAYOUT_KRL, const.NS_REVOKE, self.required, const.RELEASE_PRINCIPALS, ev)
         if not res["ok"]:
             ev["sig"] = "bad"
             ev["rejected"] = True
@@ -356,7 +378,7 @@ class Chain:
         data = self.local.get(rel, const.MAX_DOC_BYTES)
         if data is None:
             return None, None
-        res = self.verifier.verify(data, self._sigs(self.local, rel, namespace), namespace, required, principals)
+        res = self._check(data, rel, namespace, required, principals, ev)
         if not res["ok"]:
             ev["sig"] = "bad"
             ev["sig_errors"].append("%s: %s" % (rel, "; ".join(res["errors"])))

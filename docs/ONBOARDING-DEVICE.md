@@ -9,6 +9,7 @@ Miejsca oznaczone **[do sprawdzenia]** nie zostały jeszcze przećwiczone na pra
 ## 1. Co jest potrzebne
 
 - Urządzenie: telefon z Androidem albo iPhone; laptop z macOS albo Windows.
+- Aktualne oprogramowanie. CRM i panel przyjmują tylko połączenia szyfrowane odpornie na komputery kwantowe (TLS 1.3 z `X25519MLKEM768`), więc potrzebna jest przeglądarka, która to obsługuje: Chrome albo Edge od wersji 131, Firefox na komputerze od 132, Safari na iOS, iPadOS albo macOS 26 **[do sprawdzenia]**. Starsza przeglądarka pokaże błąd połączenia. Aplikacja Tailscale: wersja 1.106 lub nowsza — starsza połączy się, ale tunel do serwera nie będzie wtedy odporny na komputery kwantowe.
 - Ktoś z dostępem do **panelu biura** (admin biura) — wygeneruje jednorazowy klucz.
 - 30 minut od wygenerowania klucza: klucz jest jednorazowy i po 30 minutach wygasa. Jeśli nie zdążysz, admin wygeneruje nowy.
 

@@ -1,0 +1,25 @@
+# Post-quantum release trust anchor of production office servers (legatto_env: prod).
+# Installed to /etc/legatto/update/pq_signers by the `updater` role, only inside a
+# break-glass window; a release can never change this file (CONTRACT §4.7).
+#
+# Every release document (index, manifest, promotion, KRL) carries next to each
+# <document>.<signer-id>.sig a <document>.<signer-id>.pqsig: a pure ML-DSA-65
+# signature (FIPS 204) with context = the sshsig namespace. A principal counts
+# only when both verify, so the release principals of allowed_signers need
+# exactly one key each here. Canary attestations stay sshsig only.
+#
+# Format, one key per line, "#" starts a comment:
+#   <principal> ml-dsa-65 <base64 of the 1952-byte public key>
+#   release-a@legatto.pl ml-dsa-65 ...
+#   release-b@legatto.pl ml-dsa-65 ...
+#
+# Keys (key ceremony, RUNBOOK §0.2, together with YK-2/YK-3):
+#   openssl genpkey -algorithm ML-DSA-65 | age -p > release-a.mldsa65.age   (OpenSSL >= 3.5)
+#   age -d release-a.mldsa65.age | openssl pkey -pubout -outform DER | tail -c 1952 | base64 | tr -d '\n'
+# The private half exists only age-encrypted with a passphrase (paper copy kept
+# like the black box one); release-b's file stays offline with YK-3. Revoking a
+# lost ML-DSA key = KRL of the paired ssh key of that principal.
+#
+# The role refuses legatto_env=prod until every release principal of
+# allowed_signers has a key here. Test keys live only in legatto-offices
+# inventories with legatto_env: test (legatto_update_pq_signers_src).

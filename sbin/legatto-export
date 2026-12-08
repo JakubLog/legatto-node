@@ -12,9 +12,10 @@ uncompressed tar — README.txt, db/globals.sql, db/postgres.dump (pg_dump
 volume>, manifest.json (sha256 of every member) — and streams it straight
 into `age -p` under a passphrase of ten diceware words (EFF large list). The
 plaintext never touches the disk: a tar header needs the size of the dump,
-so the dump first goes through age to an ephemeral X25519 recipient whose
-identity lives only in this process, and the tar stream decrypts it on the
-fly. The result <ID>/legatto-eksport-<slug>-<YYYY-MM-DD>.tar.age
+so the dump first goes through age to an ephemeral post-quantum recipient
+(`age-keygen -pq`) whose identity lives only in this process, and the tar
+stream decrypts it on the fly. age is the pinned binary of module legatto_age
+(legatto_paths.age, >= 1.3). The result <ID>/legatto-eksport-<slug>-<YYYY-MM-DD>.tar.age
 (0640 root:legatto-console) is verified by decrypting it once with the
 passphrase. The passphrase exists only in <ID>/result.json; `prune` deletes
 <ID>/ 600 s after finished_at.
@@ -36,17 +37,17 @@ import json
 import os
 import re
 import secrets
-import select
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
-import termios
-import threading
 import time
 from datetime import datetime, timezone
+
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "age"))
+import legatto_age  # noqa: E402
 
 ROOT = os.environ.get("LEGATTO_ROOT", "")  # test hook; empty on servers
 
@@ -364,9 +365,14 @@ def new_passphrase() -> str:
 
 
 def require_binaries() -> None:
-    for name in ("age", "age-keygen", "docker", "systemctl"):
+    for name in ("docker", "systemctl"):
         if shutil.which(name) is None:
             raise Failure(4, f"{name} is not installed")
+    try:
+        legatto_age.require()
+        legatto_age.require_keygen()
+    except legatto_age.AgeError as exc:
+        raise Failure(4, str(exc)) from None
 
 
 def docker(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
@@ -473,98 +479,28 @@ def audit(actor: dict, params: dict) -> int | None:
         return None
 
 
-# --- age -----------------------------------------------------------------------------------
-
-class AgePty:
-    """age reading its passphrase from a private pseudo-terminal (as in legatto-recovery-pack).
-
-    `age -p` and `age -d` read passphrases only from a terminal. The child gets
-    a new session with the pty slave as controlling terminal; the passphrase
-    never appears in argv, environment or a file. A thread answers the
-    prompts while the caller streams stdin/stdout.
-    """
-
-    def __init__(self, args: list[str], passphrase: str, prompts: int, stdin, stdout):
-        master, slave = os.openpty()
-
-        def make_tty() -> None:
-            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-
-        self.err = tempfile.TemporaryFile()
-        try:
-            self.proc = subprocess.Popen(["age", *args], stdin=stdin, stdout=stdout, stderr=self.err,
-                                         start_new_session=True, preexec_fn=make_tty, pass_fds=(slave,),
-                                         env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C",
-                                              "TERM": "dumb"})
-        except FileNotFoundError:
-            os.close(master)
-            os.close(slave)
-            self.err.close()
-            raise Failure(4, "age is not installed") from None
-        os.close(slave)
-        self.master: int | None = master
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._answer, args=(passphrase.encode("utf-8") + b"\n", prompts),
-                                       daemon=True)
-        self.thread.start()
-
-    def _answer(self, line: bytes, prompts: int) -> None:
-        pending = b""
-        sent = 0
-        master = self.master
-        assert master is not None
-        while not self.stop.is_set():
-            try:
-                readable, _, _ = select.select([master], [], [], 0.5)
-                if not readable:
-                    continue
-                chunk = os.read(master, 4096)
-            except (OSError, ValueError):
-                return
-            if not chunk:
-                return
-            pending = (pending + chunk)[-4096:]
-            if b"passphrase" in pending.lower() and sent < prompts:
-                os.write(master, line)
-                sent += 1
-                pending = b""
-
-    def finish(self, timeout: float) -> int:
-        try:
-            rc = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            rc = self.proc.wait()
-        self.close()
-        return rc
-
-    def close(self) -> None:
-        if self.master is None:
-            return
-        if self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait()
-        self.stop.set()
-        self.thread.join(timeout=5)
-        os.close(self.master)
-        self.master = None
-        for stream in (self.proc.stdin, self.proc.stdout):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        self.err.close()
-
+# --- age (module legatto_age: pinned binary, post-quantum keys, passphrase pty) -----------------
 
 def ephemeral_identity() -> tuple[bytes, str]:
-    """X25519 identity for the dump's detour through the disk; it never leaves this process."""
-    proc = subprocess.run(["age-keygen"], capture_output=True, timeout=30, check=False)
-    identity = proc.stdout
-    m = re.search(rb"^# public key: (age1[0-9a-z]{58})$", identity, re.M)
-    if proc.returncode != 0 or m is None or b"AGE-SECRET-KEY-" not in identity:
-        raise Failure(10, "age-keygen failed", "encrypt_failed")
-    return identity, m.group(1).decode("ascii")
+    """Post-quantum identity for the dump's detour through the disk; it never leaves this process."""
+    try:
+        return legatto_age.keygen()
+    except legatto_age.AgeError as exc:
+        raise Failure(10, str(exc), "encrypt_failed") from None
+
+
+def age_passphrase(args: list[str], passphrase: str, prompts: int, stdin, stdout) -> legatto_age.Passphrase:
+    try:
+        return legatto_age.Passphrase(args, passphrase, prompts, stdin, stdout)
+    except legatto_age.AgeError as exc:
+        raise Failure(10, str(exc), "encrypt_failed") from None
+
+
+def age_popen(args: list[str], **kwargs) -> subprocess.Popen:
+    try:
+        return legatto_age.popen(args, **kwargs)
+    except legatto_age.AgeError as exc:
+        raise Failure(10, str(exc), "encrypt_failed") from None
 
 
 # --- archive -------------------------------------------------------------------------------
@@ -688,7 +624,7 @@ class Exporter:
         self.dir = export_dir(export_id)
         self.deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
         self.children: list[subprocess.Popen] = []
-        self.ages: list[AgePty] = []
+        self.ages: list[legatto_age.Passphrase] = []
 
     def check_deadline(self) -> None:
         if time.monotonic() > self.deadline:
@@ -720,7 +656,7 @@ class Exporter:
                                      "-d", DB_NAME, "--format=custom", "--compress=6"],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=dump_err)
             self.children.append(dump)
-            enc = subprocess.Popen(["age", "-r", recipient], stdin=subprocess.PIPE, stdout=out, stderr=age_err)
+            enc = age_popen(["-r", recipient], stdin=subprocess.PIPE, stdout=out, stderr=age_err)
             self.children.append(enc)
             assert dump.stdout is not None and enc.stdin is not None
             try:
@@ -770,8 +706,8 @@ class Exporter:
             os.close(w)
         with tempfile.TemporaryFile() as err:
             try:
-                dec = subprocess.Popen(["age", "-d", "-i", f"/dev/fd/{r}", cipher], stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=err, pass_fds=(r,))
+                dec = age_popen(["-d", "-i", f"/dev/fd/{r}", cipher], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=err, pass_fds=(r,))
             finally:
                 os.close(r)
             self.children.append(dec)
@@ -826,7 +762,7 @@ class Exporter:
         entries: list[dict] = []
         with open(partial, "xb") as out:
             os.fchmod(out.fileno(), 0o600)
-            age = AgePty(["-p"], self.passphrase, 2, subprocess.PIPE, out)
+            age = age_passphrase(["-p"], self.passphrase, 2, subprocess.PIPE, out)
             self.ages.append(age)
             assert age.proc.stdin is not None
             sink = HashingWriter(age.proc.stdin)
@@ -870,7 +806,7 @@ class Exporter:
             while chunk := fh.read(CHUNK):
                 cipher_digest.update(chunk)
                 cipher_size += len(chunk)
-        age = AgePty(["-d", archive], self.passphrase, 1, subprocess.DEVNULL, subprocess.PIPE)
+        age = age_passphrase(["-d", archive], self.passphrase, 1, subprocess.DEVNULL, subprocess.PIPE)
         self.ages.append(age)
         assert age.proc.stdout is not None
         digest = hashlib.sha256()

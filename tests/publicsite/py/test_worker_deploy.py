@@ -1,14 +1,16 @@
-"""legatto-worker-deploy: bundle verification against the manifest, first
-deployment with pending secrets (then shredded), idempotence, exit 60."""
+"""legatto-worker-deploy: bundle verification against the manifest, envelope
+format of the bundle (exit 5), first deployment with pending HS1 secrets (then
+shredded), idempotence, exit 60."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 
-from fixture import Harness
+from fixture import SIGNER_PUB, Harness
 
-from legatto_publicsite import worker_deploy
+from legatto_publicsite import hs1, worker_deploy
 
 
 class WorkerDeployTest(Harness):
@@ -29,7 +31,10 @@ class WorkerDeployTest(Harness):
         self.install_release("1.4.0")
         pending = self.root / "var/lib/legatto/worker/secrets-pending.json"
         self.assertTrue(pending.exists())
-        self.assertTrue((self.root / f"etc/legatto/intake/signers.d/{self.signer_kid}.pub").exists())
+        signer_file = self.root / f"etc/legatto/intake/signers.d/{self.signer_kid}.pub"
+        secret = base64.b64decode(json.loads(pending.read_text())["SIGNING_KEY"])
+        self.assertEqual(len(secret), hs1.SECRET_SIZE)
+        self.assertEqual(base64.b64decode(signer_file.read_text()), hs1.public_key(secret))
         code, out, err = self.deploy("1.4.0", "--no-selftest")
         self.assertEqual(code, 0, err)
         self.assertTrue(out["changed"])
@@ -42,6 +47,11 @@ class WorkerDeployTest(Harness):
         self.assertTrue(call["readonly"]["/w"])
         config = json.loads((self.root / "var/lib/legatto/worker/deploy.json").read_text())
         self.assertEqual(config["vars"]["SITE_ORIGIN"], "https://posel-kowalski.pl")
+        form_key = json.loads((self.root / "etc/legatto/intake/keys/current.json").read_text())
+        self.assertEqual((config["vars"]["OFFICE_FORM_PUB"], config["vars"]["OFFICE_KID"]), (form_key["pub"], form_key["kid"]))
+        selftest_pub = (self.root / "etc/legatto/intake/selftest.pub").read_text().strip()
+        self.assertEqual(config["vars"]["SELFTEST_PUB"], selftest_pub)
+        self.assertEqual(len(base64.b64decode(selftest_pub)), hs1.PUBLIC_SIZE)
         self.assertEqual(config["expected_signer_kid"], self.signer_kid)
         self.assertNotIn("turnstile-secret-value", json.dumps(config) + json.dumps(out) + err)
         self.assertEqual(list((self.root / "run/legatto/credentials").iterdir()), [])
@@ -94,3 +104,37 @@ class WorkerDeployTest(Harness):
     def test_release_without_worker_bundle_is_a_noop(self) -> None:
         code, out, _ = self.tool("legatto-worker-deploy", "--release-dir", str(self.root / "opt/legatto/releases/1.4.0"))
         self.assertEqual((code, out["changed"]), (0, False))
+
+    def test_lgf1_bundle_waits_with_exit_5(self) -> None:
+        self.install_release("1.3.0", envelope_format=None)
+        code, out, err = self.deploy("1.3.0")
+        self.assertEqual(code, 5, err)
+        self.assertIn("LGF1", err)
+        self.assertIsNone(self.fake_json("cf.json"), "nothing was sent to Cloudflare")
+        self.assertTrue((self.root / "var/lib/legatto/worker/secrets-pending.json").exists(), "secrets stay pending")
+        self.install_release("1.3.1", worker_js=b"export default { v: 3 }", envelope_format="LGF3")
+        code, _, err = self.deploy("1.3.1")
+        self.assertEqual(code, 5, err)
+        self.assertIn("speaks envelope LGF3", err)
+
+    def test_lgf1_form_key_is_a_precondition(self) -> None:
+        self.install_release("1.4.0")
+        (self.root / "etc/legatto/intake/keys/current.json").write_text(json.dumps(
+            {"v": 1, "kid": "0" * 16, "x25519": base64.b64encode(b"\x09" * 32).decode()}))
+        code, _, err = self.deploy("1.4.0", "--no-selftest")
+        self.assertEqual(code, 4, err)
+        self.assertIn("X-Wing", err)
+
+    def test_staging_new_secrets_drops_lgf1_signer_files(self) -> None:
+        signers = self.root / "etc/legatto/intake/signers.d"
+        old = signers / "0011223344556677.pub"
+        old.write_text(base64.b64encode(b"\x01" * 32).decode() + "\n")
+        os.environ["LEGATTO_ROOT"] = str(self.root)
+        try:
+            kid = worker_deploy.stage_worker_secrets("turnstile-secret-value")
+        finally:
+            del os.environ["LEGATTO_ROOT"]
+        self.assertFalse(old.exists())
+        # HS1 keys stay: the previous Worker key still signs envelopes in flight during a rotation.
+        self.assertEqual(sorted(p.stem for p in signers.glob("*.pub")),
+                         sorted({kid, self.signer_kid, hs1.key_id(SIGNER_PUB).hex()}))

@@ -21,6 +21,8 @@ Subcommands:
                                   (legatto-cron@NAME.service, DynamicUser, LoadCredential=cron_secret)
   probe --internal PATH | --surface crm|admin PATH
                                   release health checks: app internal listener, or HTTPS through Caddy
+                                  from a short-lived container of the running app image (TLS client
+                                  with X25519MLKEM768; the host's OpenSSL 3.0 cannot reach Caddy)
 
 Exit codes: 0 ok, 1 unexpected error, 2 bad arguments, 3 lock busy, 4 precondition,
 10 migrator check rejected, 13 migration failed, 42 compose validation failed,
@@ -30,12 +32,11 @@ Exit codes: 0 ok, 1 unexpected error, 2 bad arguments, 3 lock busy, 4 preconditi
 import argparse
 import fcntl
 import http.client
+import ipaddress
 import json
 import os
 import re
 import shutil
-import socket
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,8 @@ SBIN = "/opt/legatto/sbin"
 CADDY_CERT = "/etc/caddy/certs/app.crt"
 # contract: legatto_ip_host_net.app + legatto_ports.local.app_http
 APP_HTTP = ("172.30.0.10", 3000)
+# contract: legatto_container_uid
+CONTAINER_UID = 65532
 # contract: legatto_compose_services
 SERVICES = ("db", "auth", "rest", "realtime", "storage", "functions", "api-gw", "app",
             "egress-app", "egress-auth", "egress-fn", "egress-intake", "egress-publish")
@@ -422,16 +425,104 @@ def cmd_cron(args):
     return 0 if 200 <= status < 300 else 44
 
 
-class PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPS to a fixed IP with SNI/verification for the real host name (tailnet-only names)."""
+# HTTPS probe through Caddy (`probe --surface`). Caddy offers only the hybrid group
+# X25519MLKEM768 (contract legatto_tls_curves); OpenSSL 3.0 of Ubuntu 24.04 cannot
+# negotiate it, so the request runs in a throwaway container of the running app image
+# (Node 24, OpenSSL >= 3.5) with this fixed script. Same name -> address mapping as the
+# pg_net hairpin and the tailnet clients: crm -> LEGATTO_TS_IP4, admin -> LEGATTO_TS_IP6,
+# SNI and Host = the surface's host name, certificate checked against that name.
+# Network: the host's namespace, because Caddy listens only on the host's tailnet
+# addresses (admin on IPv6) and nft lets no other container than db reach them; the
+# container is otherwise locked down (uid 65532, read-only, no capabilities).
+PROBE_NETWORK = "host"
+PROBE_TIMEOUT = 30
+PROBE_NODE = "/nodejs/bin/node"
+PROBE_JS = r"""'use strict';
+const https = require('node:https');
+const tls = require('node:tls');
+const env = process.env;
+const report = (result) => { process.stdout.write(JSON.stringify(result) + '\n'); process.exit(0); };
+const timeoutMs = Number(env.LEGATTO_PROBE_TIMEOUT_MS);
+setTimeout(() => report({ error: 'ETIMEDOUT' }), timeoutMs).unref();
+const req = https.request({
+  host: env.LEGATTO_PROBE_IP, port: 443, method: 'GET', path: env.LEGATTO_PROBE_PATH,
+  servername: env.LEGATTO_PROBE_HOST,
+  headers: { Host: env.LEGATTO_PROBE_HOST, 'User-Agent': 'legatto-probe' },
+  ca: env.LEGATTO_PROBE_CA ? [...tls.rootCertificates, env.LEGATTO_PROBE_CA] : undefined,
+  agent: false, timeout: timeoutMs,
+}, (res) => {
+  const key = res.socket.getEphemeralKeyInfo() || {};
+  report({ status: res.statusCode, protocol: res.socket.getProtocol(), group: key.name || null });
+});
+req.on('timeout', () => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })));
+req.on('error', (err) => report({ error: String(err.code || err.name) }));
+req.end();
+"""
+HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 
-    def __init__(self, host, ip, **kwargs):
-        super().__init__(host, 443, **kwargs)
-        self._ip = ip
 
-    def connect(self):
-        sock = socket.create_connection((self._ip, 443), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+def app_image():
+    """Image ID of the running app container (the installed release's app image), or None."""
+    proc = docker("ps", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT,
+                  "--filter", "label=com.docker.compose.service=app", check=False)
+    ids = proc.stdout.split() if proc.returncode == 0 else []
+    if not ids:
+        return None
+    proc = docker("inspect", "--format", "{{.Image}}", ids[0], check=False)
+    image = (proc.stdout or "").strip()
+    return image if proc.returncode == 0 and re.match(r"^sha256:[0-9a-f]{64}$", image) else None
+
+
+def probe_argv(image, host, ip, path, ca_pem):
+    argv = ["docker", "run", "--rm", "--pull=never", "--name", "legatto-probe-%d" % os.getpid(),
+            "--network", PROBE_NETWORK, "--user", "%d:%d" % (CONTAINER_UID, CONTAINER_UID),
+            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "64", "--memory", "256m", "--log-driver", "none", "--entrypoint", PROBE_NODE,
+            "-e", "LEGATTO_PROBE_HOST=" + host, "-e", "LEGATTO_PROBE_IP=" + ip, "-e", "LEGATTO_PROBE_PATH=" + path,
+            "-e", "LEGATTO_PROBE_TIMEOUT_MS=%d" % (PROBE_TIMEOUT * 1000)]
+    if ca_pem:
+        argv += ["-e", "LEGATTO_PROBE_CA=" + ca_pem]
+    return argv + [image, "-e", PROBE_JS]
+
+
+def https_probe(surface, path):
+    """(HTTP status, None) or (None, error code) of GET https://<surface host><path> via Caddy."""
+    office = parse_env_file(OFFICE_ENV)
+    host, ip = {"crm": (office["LEGATTO_HOST_CRM"], office["LEGATTO_TS_IP4"]),
+                "admin": (office["LEGATTO_HOST_ADMIN"], office["LEGATTO_TS_IP6"])}[surface]
+    try:
+        ip = str(ipaddress.ip_address(ip))
+    except ValueError:
+        ip = ""
+    if not HOST_RE.match(host) or not ip:
+        raise Fail(4, "%s: invalid host name or address for %s" % (OFFICE_ENV, surface))
+    # Until handover (P7) Caddy serves a short-lived self-signed certificate (proxy role) and
+    # the first release is health-checked against it: the probe also trusts the server's own
+    # certificate file (root-owned, public). Host name verification stays on.
+    ca_pem = None
+    if os.path.isfile(CADDY_CERT):
+        with open(CADDY_CERT, "r", encoding="ascii") as fh:
+            ca_pem = fh.read()
+    image = app_image()
+    if image is None:
+        return None, "app container not running"
+    argv = probe_argv(image, host, ip, path, ca_pem)
+    try:
+        proc = subprocess.run(argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=PROBE_TIMEOUT + 20)
+    except subprocess.TimeoutExpired:
+        docker("rm", "-f", argv[argv.index("--name") + 1], check=False)
+        return None, "ETIMEDOUT"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    try:
+        result = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        result = None
+    if proc.returncode != 0 or not isinstance(result, dict):
+        return None, "container exit %d: %s" % (proc.returncode, " ".join(proc.stderr.split())[-200:])
+    if isinstance(result.get("status"), int):
+        return result["status"], None
+    return None, str(result.get("error", "no status"))[:100]
 
 
 def cmd_probe(args):
@@ -450,24 +541,10 @@ def cmd_probe(args):
             detail = " (exit %d: %s)" % (proc.returncode, " ".join(out.split())[-300:])
         log("probe internal %s: %s%s" % (args.path, "ok" if ok else "fail", detail))
         return 0 if ok else 43
-    office = parse_env_file(OFFICE_ENV)
-    host, ip = {"crm": (office["LEGATTO_HOST_CRM"], office["LEGATTO_TS_IP4"]),
-                "admin": (office["LEGATTO_HOST_ADMIN"], office["LEGATTO_TS_IP6"])}[args.surface]
-    # Until handover (P7) Caddy serves a short-lived self-signed certificate (proxy role) and
-    # the first release is health-checked against it: the probe also trusts the server's own
-    # certificate file (root-owned). Host name verification stays on.
-    context = ssl.create_default_context()
-    if os.path.isfile(CADDY_CERT):
-        context.load_verify_locations(cafile=CADDY_CERT)
-    conn = PinnedHTTPSConnection(host, ip, timeout=30, context=context)
-    try:
-        conn.request("GET", args.path, headers={"User-Agent": "legatto-probe"})
-        status = conn.getresponse().status
-    except (OSError, ssl.SSLError) as exc:
-        log("probe %s %s: %s" % (args.surface, args.path, exc.__class__.__name__))
+    status, error = https_probe(args.surface, args.path)
+    if status is None:
+        log("probe %s %s: %s" % (args.surface, args.path, error))
         return 43
-    finally:
-        conn.close()
     log("probe %s %s: HTTP %d" % (args.surface, args.path, status))
     return 0 if 200 <= status < 300 else 43
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 
-CONTRACT_VERSION = 2  # contract: legatto_contract_version
+CONTRACT_VERSION = 3  # contract: legatto_contract_version
 
 # --- Paths -------------------------------------------------------------------
 CONSOLE_APP = "/opt/legatto/console"  # contract: legatto_paths.console_app

@@ -5,12 +5,14 @@
     legatto-recovery-pack verify FILE [--passphrase-stdin] [--json]
 
 The pack holds what the office needs when the server, the vendor or the
-console is gone: the form private key (X25519), the emergency console account
+console is gone: the form private key (credential legatto-form-key: the
+X-Wing seeds of the public form, LGF2), the emergency console account
 (fresh password + TOTP, rotated on every generation), the password of the
 VPS-console-only account `recovery`, the pgsodium root key (Vault) and the
-PII field key. It is a tar.gz encrypted with `age -p -a` (scrypt) under a
-passphrase of ten diceware words (EFF large list, ~129 bit) that exists only
-in the --json result for the executor, which shows it once in the console.
+PII field key. It is a tar.gz encrypted with `age -p -a` (scrypt; the pinned
+age of module legatto_age) under a passphrase of ten diceware words (EFF
+large list, ~129 bit) that exists only in the --json result for the
+executor, which shows it once in the console.
 
 Next to the pack goes a printable card (HTML, no external resources): the
 armored ciphertext as QR codes (qrencode) and as numbered text lines with a
@@ -39,22 +41,22 @@ import json
 import os
 import re
 import secrets
-import select
 import subprocess
 import sys
 import tarfile
 import tempfile
-import termios
-import time
 import zlib
 from datetime import datetime, timezone
+
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "age"))
+import legatto_age  # noqa: E402
 
 ROOT = os.environ.get("LEGATTO_ROOT", "")  # test hook; empty on servers
 
 OUT_DIR = "/var/lib/legatto/recovery"                      # contract: legatto_paths.recovery
 OFFICE_ENV = "/etc/legatto/office.env"                     # contract: legatto_paths.office_env
 CREDSTORE = "/etc/credstore.encrypted"                     # contract: legatto_paths.credstore
-FORM_KEY_CREDENTIAL = "legatto-form-x25519"                # contract: legatto_credentials.form_x25519
+FORM_KEY_CREDENTIAL = "legatto-form-key"                   # contract: legatto_credentials.form_key
 RECOVERY_PASSWORD = "/etc/legatto/secrets/recovery-password"  # contract: legatto_paths.recovery_password
 PGSODIUM_KEY = "/etc/legatto/secrets/pgsodium_root.key"    # contract: legatto_paths.pgsodium_key_src
 PII_KEY = "/etc/legatto/secrets/pii_field_key"             # contract: legatto_paths.pii_key_src
@@ -71,8 +73,8 @@ WORDLIST_SHA256 = "addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b9
 WORDS = 10
 DEFAULT_ACTOR = {"kind": "system", "id": "legatto-recovery-pack"}
 
-ITEMS = ("form-x25519", "console-emergency", "recovery-account", "pgsodium-root-key", "pii-field-key")
-ITEM_FILES = {"form-x25519": "form-x25519.key", "console-emergency": "console-emergency.json",
+ITEMS = ("form-key", "console-emergency", "recovery-account", "pgsodium-root-key", "pii-field-key")
+ITEM_FILES = {"form-key": "form-key.txt", "console-emergency": "console-emergency.json",
               "recovery-account": "recovery-account.txt", "pgsodium-root-key": "pgsodium_root.key",
               "pii-field-key": "pii_field_key"}
 ARMOR_BEGIN = "-----BEGIN AGE ENCRYPTED FILE-----"
@@ -112,75 +114,11 @@ def sha256(data: bytes) -> str:
 # --- age with a passphrase -----------------------------------------------------------------
 
 def run_age(args: list[str], passphrase: str, data: bytes, prompts: int, timeout: int = 120) -> tuple[int, bytes]:
-    """Run age reading the passphrase from a private pseudo-terminal.
-
-    `age -p` and `age -d` read passphrases only from a terminal. The child gets
-    a new session with the pty slave as controlling terminal (/dev/tty); the
-    passphrase never appears in argv, environment or a file. stdout carries
-    the result; prompts and age's own messages stay on the pty/stderr.
-    """
-    master, slave = os.openpty()
-
-    def make_tty() -> None:
-        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-
+    """age `args` on `data` with the passphrase typed into a private pty (legatto_age.run_passphrase)."""
     try:
-        proc = subprocess.Popen(["age", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True, preexec_fn=make_tty,
-                                pass_fds=(slave,), env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                                                        "LC_ALL": "C", "TERM": "dumb"})
-    except FileNotFoundError:
-        os.close(master)
-        os.close(slave)
-        raise Failure(4, "age is not installed") from None
-    os.close(slave)
-    assert proc.stdin and proc.stdout and proc.stderr
-    out = bytearray()
-    sent = 0
-    pending_prompt = b""
-    deadline = time.monotonic() + timeout
-    stdin_buf = memoryview(data)
-    streams = {proc.stdout.fileno(): "out", proc.stderr.fileno(): "err", master: "tty"}
-    writers = [proc.stdin.fileno()] if data else []
-    if not data:
-        proc.stdin.close()
-    try:
-        while streams and time.monotonic() < deadline:
-            readable, writable, _ = select.select(list(streams), writers, [], 1.0)
-            for fd in writable:
-                n = os.write(fd, stdin_buf[:65536])
-                stdin_buf = stdin_buf[n:]
-                if not stdin_buf:
-                    writers = []
-                    proc.stdin.close()
-            for fd in readable:
-                try:
-                    chunk = os.read(fd, 65536)
-                except OSError:
-                    chunk = b""
-                if not chunk:
-                    del streams[fd]
-                    continue
-                kind = streams[fd]
-                if kind == "out":
-                    out += chunk
-                elif kind == "tty":
-                    pending_prompt += chunk
-                    if b"passphrase" in pending_prompt.lower() and sent < prompts:
-                        os.write(master, passphrase.encode("utf-8") + b"\n")
-                        sent += 1
-                        pending_prompt = b""
-            if proc.poll() is not None and not readable:
-                break
-        else:
-            if streams:
-                proc.kill()
-    finally:
-        os.close(master)
-        if writers:
-            proc.stdin.close()
-    rc = proc.wait(timeout=10)
-    return rc, bytes(out)
+        return legatto_age.run_passphrase(args, passphrase, data, prompts, timeout)
+    except legatto_age.AgeError as exc:
+        raise Failure(4, str(exc)) from None
 
 
 # --- pack building -------------------------------------------------------------------------
@@ -269,7 +207,7 @@ i sumy CRC na końcu wiersza) do pliku .age i odszyfruj jak wyżej.
 Kontrola bez ujawniania treści: legatto-recovery-pack verify PLIK
 
 Zawartość:
-- form-x25519.key       klucz prywatny formularza strony (odczyt zgłoszeń z kolejki)
+- form-key.txt          klucz prywatny formularza strony (odczyt zgłoszeń z kolejki)
 - console-emergency.json  konto awaryjne panelu biura `{EMERGENCY_LOGIN}`: hasło i TOTP
                           (dodaj otpauth_uri do aplikacji uwierzytelniającej)
 - recovery-account.txt  hasło konta `recovery` — logowanie TYLKO z konsoli VPS
@@ -447,7 +385,7 @@ def current_fingerprints() -> dict[str, str | None]:
         return {}
     current: dict[str, str | None] = {}
     key = form_key()
-    current["form-x25519"] = sha256(key) if key else None
+    current["form-key"] = sha256(key) if key else None
     for item, src in (("recovery-account", RECOVERY_PASSWORD), ("pgsodium-root-key", PGSODIUM_KEY),
                       ("pii-field-key", PII_KEY)):
         data = read_secret_file(src)
@@ -563,11 +501,15 @@ def cmd_generate(args: argparse.Namespace) -> int:
         raise Failure(3, "another legatto-recovery-pack is running") from None
     try:
         slug = office_slug()
-        sources = {"form-x25519": form_key(), "recovery-account": read_secret_file(RECOVERY_PASSWORD),
+        sources = {"form-key": form_key(), "recovery-account": read_secret_file(RECOVERY_PASSWORD),
                    "pgsodium-root-key": read_secret_file(PGSODIUM_KEY), "pii-field-key": read_secret_file(PII_KEY)}
         missing = [k for k, v in sources.items() if v is None]
         if missing:
             raise Failure(4, "key source missing: " + ", ".join(missing))
+        try:
+            legatto_age.require()  # before the emergency account rotates
+        except legatto_age.AgeError as exc:
+            raise Failure(4, str(exc)) from None
         phrase = passphrase()
         # Last source: rotates the emergency console account (old packs stop working for the console).
         sources["console-emergency"] = emergency_credentials(actor)

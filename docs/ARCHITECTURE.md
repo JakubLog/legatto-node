@@ -23,7 +23,7 @@ Nazwy hostów biura:
 | `app.<domena>` | CRM | tylko MagicDNS w tailnecie, adres IPv4 tailnetu serwera |
 | `admin.app.<domena>` | panel biura (`/console/`) i funkcje wrażliwe aplikacji | tylko MagicDNS, adres IPv6 tailnetu serwera |
 
-Certyfikat `app.<domena>` + `*.app.<domena>` wystawia Let's Encrypt przez DNS-01 (lego, token Cloudflare ograniczony do strefy biura). Headscale ma własny certyfikat dla `vpn.<domena>` przez TLS-ALPN-01. Rekordy CAA: `vpn.` tylko `tls-alpn-01`, `app.` tylko `dns-01`.
+Certyfikat `app.<domena>` + `*.app.<domena>` wystawia Let's Encrypt przez DNS-01 (lego, klucz ECDSA P-256, token Cloudflare ograniczony do strefy biura). Headscale ma własny certyfikat dla `vpn.<domena>` przez TLS-ALPN-01. Rekordy CAA: `vpn.` tylko `tls-alpn-01`, `app.` tylko `dns-01`. Caddy przyjmuje wyłącznie TLS 1.3 z hybrydową wymianą kluczy `X25519MLKEM768` (`legatto_tls_curves`, bez klasycznego wariantu); certyfikaty uwierzytelniają klasycznie (inwentarz kryptografii: `docs/SECURITY.md` §9).
 
 ## 2. Schemat całości
 
@@ -99,17 +99,17 @@ Z internetu na serwerze widać tylko Headscale: `443/tcp` (HTTPS i DERP), `3478/
 ### 3.1 Sieć i dostęp
 
 - **Firewall:** własna tabela nftables `inet legatto` z polityką drop. Nie korzysta z łańcucha `DOCKER-USER`; Docker zostaje przy backendzie iptables. Każda podmiana reguł idzie przez `legatto-fw-apply` z automatycznym wycofaniem po 120 s, jeśli nowe połączenie jej nie potwierdzi.
-- **Tailnet:** Headscale 0.29.8 na tym samym serwerze, własny DERP, MagicDNS w domenie `tn.<domena>`. Serwer jest węzłem z tagiem `tag:server`. Rejestracja urządzeń wyłącznie jednorazowymi kluczami pre-auth (ważność 30 min) z panelu biura. Rejestracja urządzenia wygasa po 180 dniach (`legatto_node_expiry`).
+- **Tailnet:** Headscale 0.29.8 na tym samym serwerze, własny DERP, MagicDNS w domenie `tn.<domena>`. Serwer jest węzłem z tagiem `tag:server` (Tailscale 1.106: WireGuard z hybrydą ML-KEM-768, gdy urządzenie też ma ≥ 1.106). Rejestracja urządzeń wyłącznie jednorazowymi kluczami pre-auth (ważność 30 min) z panelu biura. Rejestracja urządzenia wygasa po 180 dniach (`legatto_node_expiry`).
 - **Polityka ACL** (`headscale/acl.hujson.j2`, renderowana na serwerze przez `legatto-policy`):
   - `group:staff` → `app` (IPv4 serwera, `tcp/443`);
   - `tag:office-device` → `app` i `admin` (IPv6 serwera, `tcp/443`);
   - `group:vendor` → SSH (`tcp/22`) i `admin` **tylko w wariancie break-glass**;
   - warianty blokady (`legatto-lockdown`): `lockdown` — CRM zamknięty dla wszystkich, `tag:office-device` → tylko `admin` (można dodać okno break-glass: `lockdown-breakglass`); `blackbox` — wyłącznie `group:vendor` → SSH;
   - `tag:server` nigdy nie jest źródłem; brak ruchu między użytkownikami.
-- **SSH:** OpenSSH tylko na `legatto_ts_ip4:22`, tylko klucze `sk-ssh-ed25519` kont `v-<imię>` z grupy `legatto-ops`. Poza oknem break-glass dostawcę odcinają dwie niezależne warstwy: polityka Headscale i sety nftables (`vendor4/6`, `bg4/6`).
+- **SSH:** OpenSSH tylko na `legatto_ts_ip4:22`, tylko klucze `sk-ssh-ed25519` kont `v-<imię>` z grupy `legatto-ops`; wymiana kluczy tylko hybrydowa (`legatto_sshd_kex_preferred` ograniczone do `ssh -Q kex` serwera, na Ubuntu 24.04 `sntrup761x25519-sha512`). Poza oknem break-glass dostawcę odcinają dwie niezależne warstwy: polityka Headscale i sety nftables (`vendor4/6`, `bg4/6`).
 - **Konto `recovery`:** hasło powstaje na serwerze, logowanie wyłącznie na konsoli VPS (pam_access), `sudo` z hasłem. Hasło trafia tylko do pakietu odzyskiwania.
 - **Break-glass:** okno 1–8 h otwierane przez admina biura w panelu (`breakglass.enable`). Reconcile co minutę zamyka okno po czasie, zrywa sesje i zapisuje podsumowanie (logowania SSH, polecenia sudo, uruchomienia Ansible).
-- **Blokada tymczasowa i czarna skrzynka** (`legatto-lockdown`, panel biura). Blokada (admin + TOTP) zamyka CRM w polityce Headscale, kasuje wszystkie sesje GoTrue i zamyka okno break-glass; usługi działają, panel zostaje dostępny z urządzeń biura, żeby blokadę zdjąć. Czarna skrzynka (admin + TOTP + wpisany identyfikator biura) odcina biuro całkowicie, zatrzymuje stos i timery danych, a `legatto-lockdown-seal.service` szyfruje strumieniowo (`age -R`, odbiorcy X25519 dostawcy z `/etc/legatto/lockdown/recipients.txt`) wolumeny bazy i Storage, lokalne dumpy oraz klucze danych do jednego pliku; jawne kopie są niszczone dopiero, gdy szyfrogram jest kompletny i zapisany (`fsync`). Odszyfrowuje wyłącznie dostawca (`legatto-lockdown unseal`, SSH kluczem FIDO2 — w czarnej skrzynce zapora i polityka wpuszczają `group:vendor` tylko na SSH bez okna break-glass). Kopie Hetzner wykonane później zawierają już tylko szyfrogram. Tryb (`lk`) trafia do monitoringu jako `down` — to powiadomienie centrali.
+- **Blokada tymczasowa i czarna skrzynka** (`legatto-lockdown`, panel biura). Blokada (admin + TOTP) zamyka CRM w polityce Headscale, kasuje wszystkie sesje GoTrue i zamyka okno break-glass; usługi działają, panel zostaje dostępny z urządzeń biura, żeby blokadę zdjąć. Czarna skrzynka (admin + TOTP + wpisany identyfikator biura) odcina biuro całkowicie, zatrzymuje stos i timery danych, a `legatto-lockdown-seal.service` szyfruje strumieniowo (przypięte `age` ≥ 1.3 `-R`, wyłącznie post-kwantowi odbiorcy dostawcy `age1pq1…` — ML-KEM-768 + X25519 — z `/etc/legatto/lockdown/recipients.txt`) wolumeny bazy i Storage, lokalne dumpy oraz klucze danych do jednego pliku; jawne kopie są niszczone dopiero, gdy szyfrogram jest kompletny i zapisany (`fsync`). Odszyfrowuje wyłącznie dostawca (`legatto-lockdown unseal`, SSH kluczem FIDO2 — w czarnej skrzynce zapora i polityka wpuszczają `group:vendor` tylko na SSH bez okna break-glass). Kopie Hetzner wykonane później zawierają już tylko szyfrogram. Tryb (`lk`) trafia do monitoringu jako `down` — to powiadomienie centrali.
 
 ### 3.2 Usługi
 
@@ -118,7 +118,7 @@ Z internetu na serwerze widać tylko Headscale: `443/tcp` (HTTPS i DERP), `3478/
 | Wejście | Caddy (`legatto-caddy`), lego (`legatto-acme`) | Caddy słucha na `ts_ip4:443` (crm) i `[ts_ip6]:443` (admin); ścieżki `admin-*`, `/api/admin*`, `/api/export*` zwracają 404 na `app.` |
 | Aplikacja | Supabase self-hosted v0.8.4 (bez Studio, postgres-meta, imgproxy, poolera, analytics), gateway `api-gw` (Envoy), obrazy `app`, `functions`, `migrator` | obrazy po digest z paczki; `app` read-only, `cap_drop ALL`, uid 65532 |
 | Panel biura | `legatto-console` (bez uprawnień, gniazdo unix) + `legatto-console-exec` (root, spool żądań) | logowanie: hasło (scrypt) w panelu, TOTP sprawdza executor, więc przejęcie samego panelu nie wystarcza |
-| Formularz | `legatto-intake fetch` (sieć, token kolejki, bez klucza i bazy), `legatto-intake process` (klucz X25519 i baza, bez sieci) | timer co 2 min |
+| Formularz | `legatto-intake fetch` (sieć, token kolejki, bez klucza i bazy), `legatto-intake process` (klucz formularza X-Wing i baza, bez sieci) | timer co 2 min |
 | Strona | `legatto-site-publish` (timer co 1 min szuka zadań publikacji), `legatto-worker-deploy` | build bez sieci, strażnik „zero adresu biura" |
 | Aktualizacje | `legatto-update` (timer: canary co 15 min, early i stable co 1 h, z rozrzutem) | §5 |
 | Monitoring | `legatto-health` (co 5 min) | §4.4 |
@@ -151,16 +151,16 @@ sequenceDiagram
   participant P as intake process (bez sieci)
   participant DB as Baza CRM
 
-  B->>B: szyfrowanie treści kluczem publicznym biura (X25519)
-  B->>W: POST /api/submit (szyfrogram 24 624 B, token Turnstile)
+  B->>B: szyfrowanie treści kluczem publicznym biura (X-Wing: ML-KEM-768 + X25519)
+  B->>W: POST /api/submit (szyfrogram 25 712 B, token Turnstile)
   W->>W: Origin, rozmiar, limity per IP, honeypot, kid, Turnstile
-  W->>W: zaszyfrowanie metadanych, podpis Ed25519 koperty (25 278 B)
+  W->>W: zaszyfrowanie metadanych, podpis hybrydowy koperty HS1 (Ed25519 + ML-DSA-65; LGF2, 30 763 B)
   W->>Q: koperta
   W-->>B: 202 + numer zgłoszenia
   loop co 2 min
     F->>Q: pull przez proxy egress-intake
     F->>G: szyfrogramy do inbox/
-    G->>G: rozmiar, podpis Workera, kid, wiek, powtórki
+    G->>G: rozmiar, podpis hybrydowy Workera (oba składniki), kid, wiek, powtórki
     G->>P: koperty poprawne (złe do kwarantanny)
     P->>P: odszyfrowanie, walidacja treści
     P->>DB: intake.submit_public_case (rola legatto_intake)
@@ -211,7 +211,7 @@ sequenceDiagram
 
   T->>U: run
   U->>R: index.json, revoked.krl, manifest, atestacja, promocje, artefakty (przez 127.0.0.1:4750)
-  U->>U: podpisy sshsig (allowed_signers, KRL), sha256 i rozmiary, digesty obrazów, schematy
+  U->>U: podpisy sshsig (allowed_signers, KRL) i ML-DSA-65 .pqsig (pq_signers), sha256 i rozmiary, digesty obrazów, schematy
   U->>U: anty-rollback: sequence i wersja większe od zainstalowanych
   U->>U: bramki: promocja kanału, opóźnienie od first-seen, zgoda, okno instalacji
   alt feature albo poszerzenie egress albo security przy wyłączonym automacie
@@ -314,10 +314,10 @@ Kroki:
 
 1. **Wejście aplikacji.** CI repo `legatto` buduje obrazy i `release.json` (bez publikacji, bez sekretów). Dostawca przypina to wydanie po digestach w `release/app.lock` tego repozytorium (podpisany commit); wydanie zbudowane z brudnego drzewa jest odrzucane.
 2. **Build** (`release/build.sh`, publiczny): z jednego zatwierdzonego commita `legatto-node` (`bundle/**`, `egress/`, `worker/`, `contract/versions.yml`, `release/notes/`, `release/app.lock`) i przypiętego wydania aplikacji — tylko te dwa źródła trafiają do `manifest.source`. Przebudowuje obrazy aplikacji z przypiętego commita i wymaga identycznych digestów. Obraz o niezmienionym digest zachowuje bajty archiwum z wcześniejszego wydania, więc serwer nie pobiera go ponownie. Wynik: manifest zgodny ze schematem `release/schema/manifest.schema.json`, SBOM-y i allowlista egress w `manifest.egress`. Ten sam program buduje wzorzec w CI tego repozytorium (tag `v<wersja>`), z atestacją pochodzenia, którą każdy sprawdzi `gh attestation verify`.
-3. **Podpis**: przed dotknięciem klucza narzędzie dostawcy sprawdza paczkę, porównuje ją ze wzorcem z CI `legatto-node` (artefakt z weryfikowaną atestacją pochodzenia; różnić mogą się tylko bajty archiwów obrazów, nie digesty), pokazuje podsumowanie i diff względem poprzedniego wydania (w tym poszerzenia egress). Podpis: `ssh-keygen -Y sign -n legatto-release` kluczem `ed25519-sk` (PIN i dotyk).
+3. **Podpis**: przed dotknięciem klucza narzędzie dostawcy sprawdza paczkę, porównuje ją ze wzorcem z CI `legatto-node` (artefakt z weryfikowaną atestacją pochodzenia; różnić mogą się tylko bajty archiwów obrazów, nie digesty), pokazuje podsumowanie i diff względem poprzedniego wydania (w tym poszerzenia egress). Podpis jest podwójny: `ssh-keygen -Y sign -n legatto-release` kluczem `ed25519-sk` (PIN i dotyk) i ML-DSA-65 tego samego podpisującego (`openssl pkeyutl`, kontekst = namespace; klucz w pliku `age -p`, odszyfrowany raz na przebieg, hasło z terminala) do `<plik>.<podpisujący>.pqsig`. Serwer liczy podpisującego tylko z obydwoma podpisami (`docs/CONTRACT.md` §4.7).
 4. **Publikacja**: artefakty jako obiekty niezmienne (także po stronie hostingu: blokada bucketu na `releases/`; artefakt identyczny z wcześniejszym jest kopiowany na hostingu, nie wysyłany ponownie), potem podpisy, manifest, wpis do `transparency.log` (JSONL z łańcuchem hashy), podpisany `index.json`.
 5. **Canary** instaluje każde poprawne wydanie i po testach akceptacyjnych podpisuje atestację programowym kluczem serwera canary (`legatto-update attest`, namespace `legatto-canary`). Dostawca pobiera atestację, sprawdza jej podpis i zgodność z opublikowanym manifestem, wgrywa ją jako obiekt niezmienny do `releases/<wersja>/attest/` i dopisuje wpis `release.attested` do `transparency.log` (bez użycia klucza wydań).
-6. **Promocja** do `early` i `stable`: wymaga atestacji `PASS` dla dokładnie tego manifestu; `stable` wymaga też ważnej promocji `early`. Dokument promocji i nowy indeks są podpisane kluczem sprzętowym.
+6. **Promocja** do `early` i `stable`: wymaga atestacji `PASS` dla dokładnie tego manifestu; `stable` wymaga też ważnej promocji `early`. Dokument promocji i nowy indeks są podpisane kluczem sprzętowym i ML-DSA-65.
 7. **Pull i weryfikacja na serwerze** (§4.3): serwer liczy minimalne opóźnienie od chwili, w której **sam** pierwszy raz zobaczył promocję swojego kanału (`promoted_at` niczego nie przyspiesza):
 
 | Typ | early | stable |
@@ -331,15 +331,15 @@ Kroki:
 
    Indeks jest ważny 35 dni. Gdy w tym czasie nie ma nowego wydania ani promocji, dostawca podpisuje ten sam indeks ponownie z wyższym `sequence`; bez tego serwery niczego nie instalują i zgłaszają `upd=stale`. Wycofane wydanie ma w indeksie `yanked: true` z powodem: serwer pomija je przy wyborze wydań, a serwer, który już je ma, czeka na nowsze wydanie.
 
-Klucze zaufania na serwerze (`/etc/legatto/update/allowed_signers`, `policy.json`, początkowy KRL) zmienia wyłącznie dostawca w oknie break-glass otwartym przez biuro. Wymagana liczba podpisów: `signatures_required` (dziś 1).
+Klucze zaufania na serwerze (`/etc/legatto/update/allowed_signers`, `/etc/legatto/update/pq_signers`, `policy.json`, początkowy KRL) zmienia wyłącznie dostawca w oknie break-glass otwartym przez biuro. Wymagana liczba podpisów: `signatures_required` (dziś 1); podpis liczy się, gdy sshsig i `.pqsig` tego samego podpisującego są ważne.
 
-Publiczne klucze wydań: `trust/allowed_signers` — `release-a` (YubiKey wydań) i `release-b` (zapasowy YubiKey offline), oba sprzętowe; do tego dwa klucze atestacji canary pod jednym principalem `canary@legatto.pl` (klucz serwera canary i zapasowy `canary-b` trzymany offline). Bez klucza produkcyjnego w `trust/allowed_signers` serwer produkcyjny odmawia instalacji.
+Publiczne klucze wydań: `trust/allowed_signers` — `release-a` (YubiKey wydań) i `release-b` (zapasowy YubiKey offline), oba sprzętowe; do tego dwa klucze atestacji canary pod jednym principalem `canary@legatto.pl` (klucz serwera canary i zapasowy `canary-b` trzymany offline). `trust/pq_signers` — klucze ML-DSA-65 `release-a` i `release-b` (atestacja canary zostaje tylko sshsig). Bez klucza produkcyjnego w `trust/allowed_signers` i jego pary w `trust/pq_signers` serwer produkcyjny odmawia instalacji.
 
 ### 5.1 Co paczka może zmienić, a co tylko break-glass
 
 | Przez paczkę (pull) | Tylko dostawca w oknie break-glass |
 |---|---|
-| obrazy, compose, strony Caddy (`sites.d`), jednostki `legatto-stack`, `legatto-cron*`, `legatto-secrets-render`, funkcje, migracje, binaria `caddy`/`lego`/`smokescreen`, pakiety `headscale`/`tailscale`, dane allowlisty egress, Worker | `allowed_signers`, `policy.json`, KRL startowy, polityka Headscale, nftables, sshd, sudoers, auditd, globalny Caddyfile, `legatto-acme`, jednostki i ACL bazowe proxy hosta, `office.env`, `pinned.json`, sekrety, sam updater i executor panelu |
+| obrazy, compose, strony Caddy (`sites.d`), jednostki `legatto-stack`, `legatto-cron*`, `legatto-secrets-render`, funkcje, migracje, binaria `caddy`/`lego`/`smokescreen`, pakiety `headscale`/`tailscale`, dane allowlisty egress, Worker | `allowed_signers`, `pq_signers`, `policy.json`, KRL startowy, polityka Headscale, nftables, sshd, sudoers, auditd, globalny Caddyfile, `legatto-acme`, binarka `age`, jednostki i ACL bazowe proxy hosta, `office.env`, `pinned.json`, sekrety, sam updater i executor panelu |
 
 Pakiety `.deb` i binaria działają jako root, więc podpis wydania jest docelowo równoważny rootowi. Typowane appliery chronią przed przypadkową zmianą granic i wymuszają jawność, nie przed złośliwym podpisującym. Uczciwy opis: `docs/SECURITY.md` §4.
 
@@ -432,8 +432,8 @@ flowchart TB
 | Internet → serwer | 3 porty publiczne, wszystko inne w tailnecie | błąd w Headscale/tailscaled |
 | Personel → CRM | ACL Headscale, logowanie w aplikacji | zainfekowane urządzenie z ważną sesją (`docs/SECURITY.md` §4) |
 | Dostawca → serwer | okno break-glass (polityka + sety nft + wygaśnięcie), audyt z łańcuchem hashy | w oknie dostawca ma roota |
-| Dostawca → serwer przez wydania | podpis sprzętowy, canary, promocja, opóźnienia, zgoda na feature i egress, jawny `transparency.log` | podpisane wydanie jest docelowo równoważne rootowi |
-| Cloudflare → treść formularza | szyfrowanie w przeglądarce | czynna podmiana skryptu strony lub Workera |
+| Dostawca → serwer przez wydania | podpis sprzętowy i ML-DSA-65 (oba wymagane), canary, promocja, opóźnienia, zgoda na feature i egress, jawny `transparency.log` | podpisane wydanie jest docelowo równoważne rootowi |
+| Cloudflare → treść formularza | szyfrowanie w przeglądarce (X-Wing, odporne na komputery kwantowe) | czynna podmiana skryptu strony lub Workera |
 | Hetzner → dane | — | dostawca VPS ma dysk, pamięć i kopie (`docs/SECURITY.md` §4) |
 | Serwer → internet | proxy z allowlistą nazw, nft per użytkownik | usługi wielodostępne na allowliście są kanałem wycieku (`docs/SECURITY.md` §4) |
 

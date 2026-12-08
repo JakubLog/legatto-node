@@ -11,9 +11,11 @@ import time
 import unittest
 from pathlib import Path
 
-from fixture import OFFICE_KID, SIGNER_SEED, Harness, make_envelope
+from fixture import OFFICE_KID, OFFICE_PUB, SIGNER_SECRET, Harness, make_envelope
 
-from legatto_publicsite import envelope
+import hs1_sign  # noqa: I001  (fakes/, on sys.path once fixture is imported)
+
+from legatto_publicsite import ed25519, envelope, hs1
 from legatto_publicsite.intake import scram_verifier
 
 
@@ -34,14 +36,15 @@ class IntakeTest(Harness):
         self.assertEqual(fetch["network"], "legatto-egress-intake")
         self.assertEqual(fetch["env"]["HTTPS_PROXY"], "http://egress-intake:4750")
         self.assertIn("/run/credentials/legatto-cf-queues-token", fetch["mounts"])
-        self.assertNotIn("/run/credentials/legatto-form-x25519", fetch["mounts"])
+        self.assertNotIn("/run/credentials/legatto-form-key", fetch["mounts"])
         self.assertNotIn("/run/credentials/legatto-db-intake", fetch["mounts"])
         self.assertNotIn("/intake/quarantine", fetch["mounts"])
 
         self.assertEqual(process["network"], "legatto-int")
         self.assertNotIn("HTTPS_PROXY", process["env"])
         self.assertNotIn("/run/credentials/legatto-cf-queues-token", process["mounts"])
-        self.assertIn("/run/credentials/legatto-form-x25519", process["mounts"])
+        self.assertIn("/run/credentials/legatto-form-key", process["mounts"])
+        self.assertEqual(process["env"]["LEGATTO_FORM_KEY_FILE"], "/run/credentials/legatto-form-key")
         self.assertIn("/run/credentials/legatto-db-intake", process["mounts"])
         self.assertTrue(process["readonly"]["/etc/legatto/intake/signers.d"])
         # The processor sees only gate-approved envelopes (ready/), mounted as its inbox.
@@ -174,10 +177,14 @@ class IntakeTest(Harness):
         self.assertEqual((status["quarantined"], status["failed"]), (1, 1))
 
     def test_other_gate_rejections(self) -> None:
+        good = make_envelope()
         cases = {
-            "size": make_envelope()[:-1],
-            "magic": b"XXXX" + make_envelope()[4:],
-            "signer": make_envelope(seed=hashlib.sha256(b"rogue worker").digest()),
+            "size": good[:-1],
+            "lgf1size": good[:25278],
+            "magic": b"LGF1" + make_envelope()[4:],
+            "version": make_envelope()[:4] + b"\x01" + good[5:],
+            "kind": good[:5] + b"\x03" + good[6:],
+            "signer": make_envelope(secret=hashlib.sha256(b"rogue worker").digest() * 2),
             "office": make_envelope(office_kid=b"\x00" * 8),
             "old": make_envelope(received_at_ms=1_600_000_000_000),
         }
@@ -185,26 +192,59 @@ class IntakeTest(Harness):
             self.push(body, msg_id)
         self.fetch()
         reasons = {p.stem: json.loads(p.read_text())["reason"] for p in self.intake_dir("quarantine").glob("*.json")}
-        self.assertEqual(reasons, {"size": "bad_size", "magic": "bad_magic", "signer": "unknown_signer",
+        self.assertEqual(reasons, {"size": "bad_size", "lgf1size": "bad_size", "magic": "bad_magic",
+                                   "version": "bad_version", "kind": "bad_kind", "signer": "unknown_signer",
                                    "office": "unknown_office_kid", "old": "expired"})
         self.assertEqual(self.fake_json("db.json", {"cases": []})["cases"], [])
+
+    def test_each_half_of_the_hybrid_signature_is_required(self) -> None:
+        body = make_envelope()
+        signed = envelope.SIGNATURE_DOMAIN + body[:envelope.SIGNED_HEADER_SIZE] + body[envelope.META_OFFSET:]
+        other = hashlib.sha256(b"other worker").digest() * 2
+        halves = {
+            # valid Ed25519 of the listed Worker + ML-DSA of another key over the same bytes, and vice versa
+            "ed_only": ed25519.sign(SIGNER_SECRET[:32], signed) + hs1_sign.mldsa_sign(other[32:], signed),
+            "mldsa_only": ed25519.sign(other[:32], signed) + hs1_sign.mldsa_sign(SIGNER_SECRET[32:], signed),
+            "both": hs1_sign.sign(SIGNER_SECRET, signed),
+        }
+        for msg_id, sig in halves.items():
+            self.push(body[:envelope.SIGNED_HEADER_SIZE] + sig + body[envelope.META_OFFSET:], msg_id)
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, err)
+        reasons = {p.stem: json.loads(p.read_text())["reason"] for p in self.intake_dir("quarantine").glob("*.json")}
+        self.assertEqual(reasons, {"ed_only": "bad_signature", "mldsa_only": "bad_signature"})
+        self.assertEqual(out["gate"]["ready"], 1)
+
+    def test_lgf1_signer_files_are_ignored(self) -> None:
+        signers = self.root / "etc/legatto/intake/signers.d"
+        (signers / "0011223344556677.pub").write_text(base64.b64encode(b"\x01" * 32).decode() + "\n")
+        self.assertEqual(list(envelope.load_signers(signers)), [hs1.key_id(hs1.public_key(SIGNER_SECRET))])
+        self.push(make_envelope(), "m1")
+        code, out, err = self.fetch()
+        self.assertEqual((code, out["gate"]["ready"]), (0, 1), err)
 
     def test_worker_generated_vectors_pass_the_gate(self) -> None:
         vectors_file = os.environ.get("LEGATTO_VECTOR_FILE")
         if not vectors_file:
             self.skipTest("LEGATTO_VECTOR_FILE not set (run.sh sets it after the Worker tests)")
         vectors = json.loads(Path(vectors_file).read_text())
-        signers = {bytes.fromhex(vectors["signer_kid"]): base64.b64decode(vectors["signer_ed25519_pub"])}
+        signer = base64.b64decode(vectors["signer_pub"])
+        self.assertEqual(hs1.key_id(signer).hex(), vectors["signer_kid"])
+        signers = {bytes.fromhex(vectors["signer_kid"]): signer}
         kids = {bytes.fromhex(vectors["office_kid"])}
+        self.assertEqual(vectors["office_kid"], hs1.key_id(base64.b64decode(vectors["office_pub"])).hex())
+        self.assertEqual({v["kind"] for v in vectors["envelopes"]}, {1, 2})
         for v in vectors["envelopes"]:
             body = base64.b64decode(v["envelope_b64"])
-            verdict = envelope.check(body, kids, signers, int(time.time() * 1000))
+            now = int(time.time() * 1000)
+            verdict = envelope.check(body, kids, signers, now)
             self.assertTrue(verdict.ok, verdict.reason)
             self.assertEqual(verdict.kind, {1: "submission", 2: "selftest"}[v["kind"]])
             self.assertEqual(verdict.digest, v["sha256"])
-            flipped = bytearray(body)
-            flipped[100] ^= 0x80
-            self.assertEqual(envelope.check(bytes(flipped), kids, signers, int(time.time() * 1000)).reason, "bad_signature")
+            for offset in (40, 100, envelope.META_OFFSET + 1, envelope.CT_OFFSET + 1, envelope.ENVELOPE_SIZE - 1):
+                flipped = bytearray(body)
+                flipped[offset] ^= 0x80
+                self.assertEqual(envelope.check(bytes(flipped), kids, signers, now).reason, "bad_signature", offset)
 
     def test_missing_cloudflare_bootstrap_is_a_precondition(self) -> None:
         (self.root / "etc/legatto/publicsite/cloudflare.json").unlink()
@@ -215,23 +255,55 @@ class IntakeTest(Harness):
     def test_keygen_refuses_to_overwrite_and_writes_credstore(self) -> None:
         code, out, _ = self.tool("legatto-intake", "keygen")
         self.assertEqual(code, 31)
-        (self.root / "etc/credstore.encrypted/legatto-form-x25519").unlink()
-        (self.root / "etc/credstore.encrypted/legatto-selftest-ed25519").unlink()
+        (self.root / "etc/credstore.encrypted/legatto-form-key").unlink()
+        (self.root / "etc/credstore.encrypted/legatto-selftest-key").unlink()
+        (self.root / "etc/legatto/intake/keys/current.json").write_text(json.dumps(
+            {"v": 1, "kid": "00" * 8, "x25519": base64.b64encode(b"\x09" * 32).decode()}))  # LGF1 leftover
         code, out, err = self.tool("legatto-intake", "keygen")
         self.assertEqual(code, 0, err)
-        self.assertEqual(out["kid"], OFFICE_KID.hex())
-        stored = (self.root / "etc/credstore.encrypted/legatto-form-x25519").read_bytes()
+        self.assertEqual((out["kid"], out["alg"], out["rotated"]), (OFFICE_KID.hex(), "xwing", False))
+        stored = (self.root / "etc/credstore.encrypted/legatto-form-key").read_bytes()
         self.assertTrue(stored.startswith(b"FAKE-CREDS\n"))
-        self.assertNotIn("x25519_secret", json.dumps(out))
+        self.assertEqual(stored.split(b"\n")[1].split(b" ")[0], OFFICE_KID.hex().encode())
+        current = json.loads((self.root / "etc/legatto/intake/keys/current.json").read_text())
+        self.assertEqual(current, {"v": 2, "kid": OFFICE_KID.hex(), "alg": "xwing",
+                                   "pub": base64.b64encode(OFFICE_PUB).decode()})
         keygen = [d for d in self.jsonl("docker.jsonl") if d["command"][1] == "keygen"][0]
         self.assertEqual(keygen["network"], "none")
-        self.assertTrue((self.root / "etc/credstore.encrypted/legatto-selftest-ed25519").exists())
+        # New HS1 self-test key: base64 of the 64-byte secret in the credstore, its public half in selftest.pub.
+        secret = base64.b64decode((self.root / "etc/credstore.encrypted/legatto-selftest-key").read_bytes()[11:])
+        self.assertEqual(len(secret), hs1.SECRET_SIZE)
+        pub = base64.b64decode((self.root / "etc/legatto/intake/selftest.pub").read_text())
+        self.assertEqual(pub, hs1.public_key(secret))
+        self.assertEqual(out["selftest_kid"], hs1.key_id(pub).hex())
+
+    def test_keygen_waits_for_an_lgf2_release(self) -> None:
+        (self.root / "etc/credstore.encrypted/legatto-form-key").unlink()
+        self.install_release("1.3.0", worker_js=b"export default { lgf1: true }", envelope_format=None)
+        code, out, err = self.tool("legatto-intake", "keygen")
+        self.assertEqual(code, 5, err)
+        self.assertIn("LGF1", err)
+        self.assertEqual([d for d in self.jsonl("docker.jsonl") if d["command"][1:2] == ["keygen"]], [])
+        # A bundle that speaks LGF2 but an app image that answers like LGF1: also 5, no key stored.
+        self.install_release("1.4.1")
+        self.flag("keygen_lgf1")
+        code, out, err = self.tool("legatto-intake", "keygen")
+        self.assertEqual(code, 5, err)
+        self.assertFalse((self.root / "etc/credstore.encrypted/legatto-form-key").exists())
+        self.assertEqual(list((self.root / "run/legatto/credentials").rglob("key")), [])
+
+    def test_selftest_needs_an_xwing_form_key(self) -> None:
+        (self.root / "etc/legatto/intake/keys/current.json").write_text(json.dumps(
+            {"v": 1, "kid": OFFICE_KID.hex(), "x25519": base64.b64encode(b"\x09" * 32).decode()}))
+        code, out, err = self.selftest()
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.runs("selftest"), [])
 
     # --- selftest --wait: the three proofs verify.sh form.selftest relies on --------------
 
     def selftest(self, *extra: str) -> tuple[int, dict, str]:
         # The fake Worker signs with the key worker-deploy would have uploaded (signers.d has its public half).
-        (self.state / "worker_signing_key").write_text(base64.b64encode(SIGNER_SEED).decode())
+        (self.state / "worker_signing_key").write_text(base64.b64encode(SIGNER_SECRET).decode())
         return self.tool("legatto-intake", "selftest", "--mode", "verify", *extra)
 
     def test_selftest_without_wait_only_sends(self) -> None:

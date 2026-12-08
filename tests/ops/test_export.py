@@ -7,7 +7,10 @@ with the passphrase (pg_dump + globals + Storage files with xattrs + README +
 manifest with matching sha256), the passphrase only in result.json (never in
 status, audit or stderr), failures (pg_dump error, SIGTERM mid-dump) leaving
 a failed result.json and no partial file, stale running exports, and the
-600 s prune TTL. docker and systemctl are stand-ins; age is the real binary.
+600 s prune TTL. docker and systemctl are stand-ins; age is the pinned binary
+at legatto_paths.age (the ephemeral dump recipient is post-quantum; Ubuntu's
+age 1.1 there is refused), and the archive is read back with Ubuntu's age 1.1
+(passphrase files open with any age).
 """
 
 from __future__ import annotations
@@ -19,22 +22,24 @@ import io
 import json
 import os
 import secrets
-import select
 import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
-import termios
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(__file__))
+from contract_util import APT_AGE, age_decrypt  # noqa: E402
+
 REPO = Path(os.environ.get("REPO", Path(__file__).resolve().parents[2]))
 SBIN = REPO / "sbin"
 TOOL = SBIN / "legatto-export"
+AGE = "/opt/legatto/sbin/age"  # versions.yml legatto_host_binaries.age (tests/ops/Dockerfile)
 SLUG = "biuro-testowe"
 ACTOR = json.dumps({"kind": "office-admin", "id": "anna", "ip": "100.64.0.7"})
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -64,31 +69,6 @@ def ensure_groups() -> bool:
     return True
 
 
-def age_decrypt(archive: Path, passphrase: str, timeout: int = 300) -> tuple[int, bytes]:
-    """`age -d FILE` with the passphrase typed into a private pty (independent of the tool's own helper)."""
-    master, slave = os.openpty()
-    with tempfile.TemporaryFile() as out:
-        proc = subprocess.Popen(["age", "-d", str(archive)], stdin=subprocess.DEVNULL, stdout=out,
-                                stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(slave,),
-                                preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0))
-        os.close(slave)
-        prompt = b""
-        deadline = time.monotonic() + timeout
-        try:
-            while b"passphrase" not in prompt.lower() and proc.poll() is None and time.monotonic() < deadline:
-                if select.select([master], [], [], 0.5)[0]:
-                    prompt += os.read(master, 4096)
-            os.write(master, passphrase.encode() + b"\n")
-            rc = proc.wait(timeout=max(1, deadline - time.monotonic()))
-        except (OSError, subprocess.TimeoutExpired):
-            proc.kill()
-            rc = proc.wait()
-        finally:
-            os.close(master)
-        out.seek(0)
-        return rc, out.read()
-
-
 class Sandbox:
     def __init__(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -98,10 +78,12 @@ class Sandbox:
         self.bin = base / "bin"
         self.storage = base / "volumes/legatto_storage-data/_data"
         for d in ("etc/legatto", "var/lib/legatto/status", "usr/local/sbin", "opt/legatto/share/recovery-pack",
-                  "run"):
+                  "opt/legatto/sbin", "run"):
             (self.root / d).mkdir(parents=True)
         for d in (self.state, self.bin, self.storage):
             d.mkdir(parents=True)
+        self.install_age(AGE)
+        (self.root / "opt/legatto/sbin/age-keygen").symlink_to(AGE + "-keygen")
         (self.root / "opt/legatto/share/recovery-pack/eff_large_wordlist.txt").write_bytes(
             (SBIN / "eff_large_wordlist.txt").read_bytes())
         (self.root / "etc/legatto/office.env").write_text(f"LEGATTO_SLUG={SLUG}\nLEGATTO_ENV=test\n")
@@ -147,6 +129,14 @@ esac
         audit = self.root / "usr/local/sbin/legatto-audit"
         audit.write_text(f'#!/bin/sh\necho "audit $*" >> {self.calls}\necho \'{{"seq":7,"hash":"00"}}\'\n')
         audit.chmod(0o755)
+
+    def install_age(self, target: str | None) -> None:
+        """legatto_paths.age under the sandbox root: a link to `target`, or absent."""
+        link = self.root / "opt/legatto/sbin/age"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        if target is not None:
+            link.symlink_to(target)
 
     def _script(self, name: str, body: str) -> None:
         p = self.bin / name
@@ -195,7 +185,7 @@ class ExportReady(unittest.TestCase):
         assert cls.proc.returncode == 0, cls.proc.stderr
         cls.res = cls.box.result(cls.id)
         cls.archive = cls.box.export_dir(cls.id) / cls.res["file"]
-        rc, cls.plain = age_decrypt(cls.archive, cls.res["password"])
+        rc, cls.plain = age_decrypt(APT_AGE, cls.archive, cls.res["password"])
         assert rc == 0, rc
         cls.words = {line.split("\t")[1] for line in (SBIN / "eff_large_wordlist.txt").read_text().splitlines()}
 
@@ -311,7 +301,7 @@ class ExportReady(unittest.TestCase):
 
     def test_wrong_passphrase_fails(self) -> None:
         words = self.res["password"].split(" ")
-        rc, out = age_decrypt(self.archive, " ".join(words[1:] + words[:1]), timeout=120)
+        rc, out = age_decrypt(APT_AGE, self.archive, " ".join(words[1:] + words[:1]), timeout=120)
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, b"")
 
@@ -353,6 +343,15 @@ class ExportRefusals(unittest.TestCase):
         old = self.box.result(other)
         self.assertEqual((old["state"], old["error"]), ("failed", "interrupted"))
         self.assertEqual([p.name for p in self.box.export_dir(other).iterdir()], ["result.json"])
+
+    def test_refuse_old_or_missing_age(self) -> None:
+        for target in (APT_AGE, None):  # Ubuntu's apt age 1.1 at the contract path; nothing there
+            with self.subTest(age=target):
+                self.box.install_age(target)
+                proc = self.box.start(new_id())
+                self.assert_refused(proc, 4, "precondition")
+                if target is not None:
+                    self.assertIn("need age >= 1.3.0", proc.stderr)
 
     def test_refuse_in_black_box(self) -> None:
         lockdown = self.box.root / "var/lib/legatto/status/lockdown.json"
@@ -423,6 +422,9 @@ class ExportFailures(unittest.TestCase):
         while time.monotonic() < deadline and not (cipher.exists() and cipher.stat().st_size > 1024 * 1024):
             time.sleep(0.1)
         self.assertTrue(cipher.exists(), "the ephemeral dump ciphertext was not written")
+        # the ephemeral recipient is post-quantum (age-keygen -pq), never classical X25519
+        header = cipher.read_bytes()[:4096]
+        self.assertTrue(header.startswith(b"age-encryption.org/v1\n-> mlkem768x25519 "), header[:80])
         proc.send_signal(signal.SIGTERM)
         _, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 10, err)

@@ -79,6 +79,12 @@ def write_status(host, store, policy, now: float) -> dict:
         "yanked_reason": yanked["reason"] if yanked else None,
         "channel": policy["channel"] if policy else None,
         "sig": sig,
+        # ok: the documents verified in the last evaluation (index, KRL, manifests,
+        # promotions) carried a valid sshsig AND a valid ML-DSA-65 .pqsig of the
+        # required principals; bad: a document was refused for its post-quantum
+        # signature (missing, invalid, no key in pq_signers); none: nothing reached
+        # that check (no index yet, or the sshsig already failed).
+        "sig_pq": st.get("sig_pq", "none"),
         "upd": upd,
         "auto_security": {"policy": bool(policy and policy["auto_security"]),
                           "admin_optout": bool(store.admin["auto_security_optout"])},

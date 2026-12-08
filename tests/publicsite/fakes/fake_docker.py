@@ -25,6 +25,11 @@ from pathlib import Path
 STATE = Path(os.environ.get("FAKE_STATE", "/var/lib/fake-cloud"))  # default: inside the roles test container
 STATE.mkdir(parents=True, exist_ok=True)
 LEASE_SECONDS = 900
+# The host tools' package (envelope layout, HS1 public half); hs1_sign sits next to this file.
+sys.path.insert(1, os.environ.get("FAKE_SBIN", "/opt/legatto/sbin"))
+FAKE_XWING_PUB = hashlib.shake_256(b"fake xwing public").digest(1216)  # what the fake keygen hands out
+VAR_NAMES = ["OFFICE_FORM_PUB", "OFFICE_KID", "SELFTEST_PUB", "SITE_ORIGIN", "TURNSTILE_HOSTNAMES",
+             "TURNSTILE_ACTION", "RELEASE"]  # worker/tools/worker.ts VAR_NAMES
 
 
 def parse(argv: list[str]) -> dict:
@@ -130,6 +135,8 @@ def intake_fetch(spec: dict) -> None:
 
 
 def intake_process(spec: dict) -> None:
+    from legatto_publicsite import envelope
+
     if (STATE / "process_crash").exists():
         print("simulated crash", file=sys.stderr)
         sys.exit(1)
@@ -142,7 +149,7 @@ def intake_process(spec: dict) -> None:
     for entry in sorted(inbox.glob("*.json")):
         msg = json.loads(entry.read_text())
         body = base64.b64decode(msg["body_b64"])
-        receipt = hashlib.sha256(body[654:]).hexdigest()  # app receipts are keyed on the sealed form
+        receipt = hashlib.sha256(body[envelope.CT_OFFSET:]).hexdigest()  # app receipts are keyed on the sealed form
         if db_down:
             outcome, action = "retry", "retry"
             counts["retry"] += 1
@@ -168,6 +175,8 @@ def intake_process(spec: dict) -> None:
 
 
 def intake_selftest(spec: dict, args: list[str]) -> None:
+    from legatto_publicsite import envelope as lgf2
+
     marker = args[args.index("--marker") + 1]
     if (STATE / "selftest_lost").exists():
         out({"ok": True, "status": 202, "ref": "deadbeef"})
@@ -183,27 +192,29 @@ def intake_selftest(spec: dict, args: list[str]) -> None:
     queue["messages"].append({"id": f"selftest-{marker[:8]}", "body_b64": base64.b64encode(envelope).decode(), "lease": None,
                               "leased_until": 0, "acked": False, "attempts": 0, "sent": time.time()})
     save("queue.json", queue)
-    out({"ok": True, "status": 202, "ref": hashlib.sha256(envelope[654:]).hexdigest()[:8]})  # sha256 of the sealed form
+    out({"ok": True, "status": 202, "ref": hashlib.sha256(envelope[lgf2.CT_OFFSET:]).hexdigest()[:8]})  # SPEC ref
 
 
 def intake_keygen(spec: dict, args: list[str]) -> None:
     key_out = host(spec, args[args.index("--out") + 1])
-    pub = hashlib.sha256(b"fake x25519 public").digest()
-    key_out.write_text(f"{hashlib.sha256(pub).hexdigest()[:16]} {base64.b64encode(b'k' * 32).decode()}\n")
-    out({"kid": hashlib.sha256(pub).hexdigest()[:16], "x25519": base64.b64encode(pub).decode()})
+    kid = hashlib.sha256(FAKE_XWING_PUB).hexdigest()[:16]
+    key_out.write_text(f"{kid} {base64.b64encode(b'k' * 32).decode()}\n")
+    if (STATE / "keygen_lgf1").exists():  # an LGF1 app image: X25519 key, no alg
+        out({"kid": kid, "x25519": base64.b64encode(b"x" * 32).decode()})
+    out({"kid": kid, "alg": "xwing", "pub": base64.b64encode(FAKE_XWING_PUB).decode()})
 
 
 def worker_envelope(kind: int, office_kid: bytes, leak: bytes = b"") -> bytes:
-    """Envelope signed with the Worker key that worker-deploy uploaded (like the real Worker)."""
-    sys.path.insert(0, os.environ.get("FAKE_SBIN", "/opt/legatto/sbin"))
-    from legatto_publicsite import ed25519, envelope
+    """LGF2 envelope HS1-signed with the key that worker-deploy uploaded (like the real Worker)."""
+    import hs1_sign
+    from legatto_publicsite import envelope, hs1
 
-    seed = base64.b64decode((STATE / "worker_signing_key").read_text())
+    secret = base64.b64decode((STATE / "worker_signing_key").read_text())
     header = (envelope.MAGIC + bytes([envelope.VERSION, kind]) + office_kid
-              + ed25519.key_id(ed25519.public_key(seed)) + int(time.time() * 1000).to_bytes(8, "big"))
+              + hs1.key_id(hs1.public_key(secret)) + int(time.time() * 1000).to_bytes(8, "big"))
     rest = os.urandom(envelope.META_CT_SIZE + envelope.FORM_CT_SIZE)
     rest = rest[:envelope.META_CT_SIZE] + leak + rest[envelope.META_CT_SIZE + len(leak):]
-    return header + ed25519.sign(seed, envelope.SIGNATURE_DOMAIN + header + rest) + rest
+    return header + hs1_sign.sign(secret, envelope.SIGNATURE_DOMAIN + header + rest) + rest
 
 
 # --- site ------------------------------------------------------------------------------------
@@ -223,6 +234,7 @@ def site(spec: dict, args: list[str]) -> None:
     if command == "build":
         dist = host(spec, args[args.index("--out") + 1])
         config = json.loads(host(spec, args[args.index("--site-config") + 1]).read_text())
+        save("site_config.json", config)
         (dist / "data").mkdir(exist_ok=True)
         (dist / "index.html").write_text("<!doctype html><h1>Jan Poseł</h1><script src=/app.js></script>")
         (dist / "app.js").write_text(Path(STATE / "site_js.txt").read_text() if (STATE / "site_js.txt").exists() else "console.log(1)")
@@ -245,9 +257,13 @@ def tools(spec: dict, args: list[str]) -> None:
     cf = load("cf.json", {"worker_versions": [], "pages": None, "deploy_fail": False, "seq": 0})
     if command == "worker-deploy":
         config = json.loads(host(spec, "/cfg/deploy.json").read_text())
+        if sorted(config["vars"]) != sorted(VAR_NAMES):  # tools.mjs needs each; a stale name would linger as a binding
+            out({"ok": False, "error": f"vars {sorted(config['vars'])} != {sorted(VAR_NAMES)}"}, 1)
         secrets_given = "--secrets" in args
         if secrets_given:  # Cloudflare keeps the Worker secret; the fake Worker signs with it
             uploaded = json.loads(host(spec, "/cfg/secrets.json").read_text())
+            if len(base64.b64decode(uploaded["SIGNING_KEY"])) != 64:
+                out({"ok": False, "error": "SIGNING_KEY is not an HS1 secret (64 bytes)"}, 1)
             (STATE / "worker_signing_key").write_text(uploaded["SIGNING_KEY"])
         if not cf["worker_versions"] and not secrets_given:
             out({"ok": False, "error": "first deployment needs the Worker secrets"}, 1)

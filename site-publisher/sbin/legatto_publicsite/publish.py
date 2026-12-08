@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import common, guard, worker_deploy
+from . import common, envelope, guard, worker_deploy
 from .common import ContainerSpec, Credentials, Mount, fail, path
 
 TOOL = "legatto-site-publish"
@@ -72,14 +72,12 @@ def deny_hosts(env: dict[str, str]) -> list[str]:
 
 
 def site_config(env: dict[str, str], cf: dict[str, Any]) -> dict[str, Any]:
-    form_key = common.read_json(path(common.P_INTAKE_ETC) / "keys" / "current.json")
-    if not isinstance(form_key, dict):
-        fail("office form key is missing; run legatto-intake keygen", common.EXIT_PRECONDITION)
+    form_key = envelope.read_current_form_key()
     return {
         "v": 1,
         "origin": f"https://{env['LEGATTO_HOST_SITE']}",
         "turnstile_sitekey": cf["turnstile"]["sitekey"],
-        "form_key": {"v": 1, "kid": form_key["kid"], "x25519": form_key["x25519"]},
+        "form_key": {k: form_key[k] for k in ("v", "kid", "alg", "pub")},
     }
 
 

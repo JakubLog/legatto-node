@@ -23,6 +23,8 @@ class FakeCloudflare {
   deployed: { version_id: string; percentage: number }[] = [];
   routes: { id: string; pattern: string; script: string }[] = [];
   unhealthyReleases = new Set<string>();
+  /** Releases whose live Worker still answers health as the LGF1 bundle (no "envelope"). */
+  lgf1Releases = new Set<string>();
   pagesAssets = new Set<string>();
   pagesDeployments: Recorded[] = [];
   private seq = 0;
@@ -41,7 +43,8 @@ class FakeCloudflare {
       const live = this.deployed.find((d) => d.percentage === 100);
       const release = live ? this.versions.get(live.version_id)?.release : undefined;
       if (!release || this.unhealthyReleases.has(release)) return { status: 503, body: { error: 'misconfigured' } };
-      return { status: 200, body: { v: 1, release, office_kid: '0123456789abcdef', signer_kid: 'fedcba9876543210', selftest_kid: '1111111111111111' } };
+      const envelope = this.lgf1Releases.has(release) ? {} : { envelope: 'LGF2' };
+      return { status: 200, body: { v: 1, ...envelope, release, office_kid: '0123456789abcdef', signer_kid: 'fedcba9876543210', selftest_kid: '1111111111111111' } };
     }
     if (req.headers.authorization !== `Bearer ${TOKEN}` && !req.path.startsWith('/client/v4/pages/assets/')) {
       return cfError(403, 10000, 'Authentication error');
@@ -136,9 +139,9 @@ function bundle(release: string): { dir: string; config: DeployConfig } {
       RL_SELFTEST: { namespace_id: '1003', limit: 2, period: 60 },
     },
     vars: {
-      OFFICE_X25519_PUB: 'b2ZmaWNl',
+      OFFICE_FORM_PUB: 'b2ZmaWNl',
       OFFICE_KID: '0123456789abcdef',
-      SELFTEST_ED25519_PUB: 'c2VsZg==',
+      SELFTEST_PUB: 'c2VsZg==',
       SITE_ORIGIN: `https://${SITE}`,
       TURNSTILE_HOSTNAMES: SITE,
       TURNSTILE_ACTION: 'submit_case',
@@ -186,6 +189,15 @@ describe('worker deploy', () => {
     const metadata = JSON.parse(multipart(put!).metadata) as { bindings: { type: string; name: string; text?: string }[]; keep_bindings?: string[]; observability: unknown; logpush: boolean };
     expect(metadata.bindings.filter((b) => b.type === 'secret_text').map((b) => b.name).sort()).toEqual(['IP_HASH_KEY', 'SIGNING_KEY', 'TURNSTILE_SECRET']);
     expect(metadata.bindings).toContainEqual({ type: 'queue', name: 'FORMS', queue_name: 'forms' });
+    expect(metadata.bindings.filter((b) => b.type === 'plain_text').map((b) => b.name)).toEqual([
+      'OFFICE_FORM_PUB',
+      'OFFICE_KID',
+      'SELFTEST_PUB',
+      'SITE_ORIGIN',
+      'TURNSTILE_HOSTNAMES',
+      'TURNSTILE_ACTION',
+      'RELEASE',
+    ]);
     expect(metadata.bindings).toContainEqual({ type: 'ratelimit', name: 'RL_IP', namespace_id: '1001', simple: { limit: 2, period: 60 } });
     expect(metadata.keep_bindings).toBeUndefined();
     expect(metadata).toMatchObject({ logpush: false, observability: { enabled: false } });
@@ -210,6 +222,23 @@ describe('worker deploy', () => {
     expect(metadata.bindings.some((b) => b.type === 'secret_text')).toBe(false);
     expect(fake.deployed).toEqual([{ version_id: result.version_id, percentage: 100 }]);
     expect(fake.routes).toHaveLength(1);
+  });
+
+  it('a live Worker that does not report envelope LGF2 is unhealthy and rolled back', async () => {
+    const { dir, config } = bundle('1.1.1');
+    const previous = fake.deployed;
+    fake.lgf1Releases.add('1.1.1');
+    const result = await deployWorker(deps(), config, dir, null);
+    expect(result).toMatchObject({ ok: false, rolled_back: true, error: 'unhealthy' });
+    expect(result.health).toMatchObject({ ok: false, envelope: null, release: '1.1.1' });
+    expect(fake.deployed).toEqual(previous);
+  });
+
+  it('validateDeployConfig refuses the LGF1 variable names', () => {
+    const { config } = bundle('1.1.2');
+    const { OFFICE_FORM_PUB, SELFTEST_PUB, ...rest } = config.vars;
+    const lgf1 = { ...config, vars: { ...rest, OFFICE_X25519_PUB: OFFICE_FORM_PUB, SELFTEST_ED25519_PUB: SELFTEST_PUB } };
+    expect(() => validateDeployConfig(lgf1)).toThrow(/vars\.OFFICE_FORM_PUB missing/);
   });
 
   it('an unhealthy release is rolled back to the previous version (CLI exit 60)', async () => {

@@ -1,11 +1,13 @@
-"""tests/ops: legatto-lockdown (inside the tests/ops image, real `age`, fake docker/systemctl/host tools).
+"""tests/ops: legatto-lockdown (inside the tests/ops image, the pinned age, fake docker/systemctl/host tools).
 
 Covers CONTRACT §4.6 legatto-lockdown: the enable/disable state machine and its
 exit codes, session revocation (database up and down), the black box slug
-confirmation and availability, `seal` (ciphertext first, destruction only
-after it is complete; failures leave the data), `seal` resume after an
-incomplete destruction, and the `unseal` round trip (contents, modes and
-owners identical; wrong identity and damaged box refused).
+confirmation and availability (post-quantum recipients only, the pinned age
+>= 1.3 at legatto_paths.age; Ubuntu's age 1.1 there is refused), `seal`
+(ciphertext first, destruction only after it is complete; failures leave the
+data), `seal` resume after an incomplete destruction, and the `unseal` round
+trip (contents, modes and owners identical; ML-KEM-768 + X25519 stanza only;
+wrong, X25519 and plugin identities and a damaged box refused).
 """
 
 from __future__ import annotations
@@ -27,6 +29,18 @@ OFFICE = json.dumps({"kind": "office-admin", "id": "szef-biura", "node": "biuro-
 VENDOR = json.dumps({"kind": "vendor", "id": "v-jan"})
 REASON = "Podejrzenie włamania na laptop biura"
 VOLUMES = ("legatto_db-data", "legatto_storage-data", "legatto_db-config")
+AGE = Path("/opt/legatto/sbin/age")  # versions.yml legatto_host_binaries.age (tests/ops/Dockerfile)
+AGE_KEYGEN = Path("/opt/legatto/sbin/age-keygen")
+APT_AGE = Path("/usr/bin/age")  # Ubuntu noble age 1.1: no post-quantum recipients
+
+
+def keygen(pq: bool = True) -> tuple[str, str]:
+    """(identity file, recipient) from the pinned age-keygen: post-quantum, or plain X25519 with pq=False."""
+    proc = subprocess.run([str(AGE_KEYGEN), "-pq" if pq else "-pq=false"], capture_output=True, text=True,
+                          check=True)
+    recipient = next(line.split(": ", 1)[1] for line in proc.stderr.splitlines() if line.startswith("Public key: "))
+    return proc.stdout, recipient
+
 
 FAKE = r'''#!/usr/bin/python3
 """Fake docker and systemctl for tests/ops/test_lockdown.py."""
@@ -137,22 +151,21 @@ class Sandbox:
         self.bin = base / "bin"
         self.volumes = self.fake / "volumes"
         for d in ("etc/legatto/secrets", "etc/legatto/lockdown", "etc/credstore.encrypted", "run/legatto/keys",  # gitleaks:allow
-                  "var/backups/legatto/pg/20261130T020000Z", "var/lib/legatto/status", "usr/local/sbin"):
+                  "var/backups/legatto/pg/20261130T020000Z", "var/lib/legatto/status", "usr/local/sbin",
+                  "opt/legatto/sbin"):
             (self.root / d).mkdir(parents=True)
         self.volumes.mkdir(parents=True)
         self.bin.mkdir()
+        self.install_age(AGE)
         (self.root / "etc/legatto/office.env").write_text("LEGATTO_SLUG=biuro-testowe\nLEGATTO_ENV=test\n")
-        keygen = subprocess.run(["age-keygen"], capture_output=True, text=True, check=True)
-        self.identity = keygen.stdout
-        self.recipient = next(line.split(": ", 1)[1] for line in keygen.stderr.splitlines()
-                              if line.startswith("Public key: "))
-        other = subprocess.run(["age-keygen"], capture_output=True, text=True, check=True)
-        self.other_identity = other.stdout
+        self.identity, self.recipient = keygen()
+        self.other_identity, _ = keygen()
+        self.x25519_identity, self.x25519_recipient = keygen(pq=False)
         (self.root / "etc/legatto/lockdown/recipients.txt").write_text(self.recipient + "\n")
         # data: secrets, dumps, volumes (owners as inside the containers)
         self.secret("etc/legatto/secrets/pii_field_key", os.urandom(32).hex().encode(), 0o400)
         self.secret("etc/legatto/secrets/pgsodium_root.key", os.urandom(32).hex().encode(), 0o400)
-        self.secret("etc/credstore.encrypted/legatto-form-x25519", os.urandom(96), 0o600)
+        self.secret("etc/credstore.encrypted/legatto-form-key", os.urandom(96), 0o600)
         self.secret("run/legatto/keys/pii_field_key", b"tmpfs-copy", 0o400)
         dump = self.root / "var/backups/legatto/pg/20261130T020000Z"
         (dump / "db.dump").write_bytes(b"PGDMP" + os.urandom(200_000))
@@ -197,6 +210,14 @@ class Sandbox:
         p.write_bytes(data)
         p.chmod(mode)
 
+    def install_age(self, target: Path | None) -> None:
+        """legatto_paths.age under the sandbox root: a link to `target`, or absent."""
+        link = self.root / "opt/legatto/sbin/age"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        if target is not None:
+            link.symlink_to(target)
+
     def volume(self, name: str, labels: dict) -> Path:
         base = self.volumes / name
         (base / "_data").mkdir(parents=True)
@@ -209,14 +230,13 @@ class Sandbox:
                      for v in VOLUMES if (self.volumes / v).is_dir()})
         snap["pg"] = tree(self.root / "var/backups/legatto/pg")
         for rel in ("etc/legatto/secrets/pii_field_key", "etc/legatto/secrets/pgsodium_root.key",
-                    "etc/credstore.encrypted/legatto-form-x25519"):
+                    "etc/credstore.encrypted/legatto-form-key"):
             p = self.root / rel
             snap[rel] = (stat.S_IMODE(p.stat().st_mode), p.read_bytes()) if p.exists() else None
         return snap
 
-    def run(self, *args: str, stdin: str | None = None, path_prefix: str = "") -> subprocess.CompletedProcess:
-        env = {"PATH": f"{path_prefix}{self.bin}:/usr/bin:/bin", "LEGATTO_ROOT": str(self.root),
-               "FAKE_STATE": str(self.fake)}
+    def run(self, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "LEGATTO_ROOT": str(self.root), "FAKE_STATE": str(self.fake)}
         return subprocess.run([sys.executable, str(TOOL), *args], input=stdin, capture_output=True, text=True,
                               env=env, timeout=300)
 
@@ -327,8 +347,14 @@ class LockdownTest(unittest.TestCase):
 
     def test_blackbox_unavailable_without_recipients(self) -> None:
         recipients = self.box.root / "etc/legatto/lockdown/recipients.txt"
-        for content in (None, "", "age1-not-a-key\n", self.box.recipient + "\nssh-ed25519 AAAA\n"):
-            with self.subTest(content=content):
+        last = self.box.recipient[-1]
+        broken_checksum = self.box.recipient[:-1] + ("q" if last != "q" else "p")
+        for content in (None, "", "age1-not-a-key\n", self.box.recipient + "\nssh-ed25519 AAAA\n",
+                        self.box.x25519_recipient + "\n",  # classical X25519 only: not post-quantum
+                        self.box.recipient + "\n" + self.box.x25519_recipient + "\n",  # mixed: age refuses it too
+                        "age1yubikey1" + "q" * 59 + "\n",  # plugin recipient: no plugins on the server
+                        broken_checksum + "\n"):  # PQ format but invalid Bech32: age itself rejects it
+            with self.subTest(content=content if content is None else content[:40]):
                 if content is None:
                     recipients.unlink()
                 else:
@@ -339,6 +365,32 @@ class LockdownTest(unittest.TestCase):
                 self.assertEqual(self.box.state()["mode"] if (self.box.root / "var/lib/legatto/lockdown/state.json")
                                  .exists() else "normal", "normal")
         self.assertEqual(self.box.calls("systemctl"), [])
+
+    def test_recipients_file_with_comment_and_two_keys(self) -> None:
+        _, second = keygen()
+        (self.box.root / "etc/legatto/lockdown/recipients.txt").write_text(
+            f"# black box (RUNBOOK §0.7)\n{self.box.recipient}\n\n{second}\n")
+        self.assertTrue(self.ok(self.box.run("status", "--json"))["blackbox_available"])
+
+    def test_blackbox_unavailable_without_usable_age(self) -> None:
+        for target in (None, APT_AGE):  # missing; Ubuntu's apt age 1.1 at the contract path
+            with self.subTest(age=str(target)):
+                self.box.install_age(target)
+                self.assertFalse(self.ok(self.box.run("status", "--json"))["blackbox_available"])
+                proc = self.blackbox()
+                self.assertEqual(self.ok(proc, 22)["error"], "unavailable")
+                if target is not None:
+                    self.assertIn("need age >= 1.3.0", proc.stderr)
+        self.assertFalse((self.box.root / "var/lib/legatto/lockdown/state.json").exists())
+        self.assertEqual(self.box.calls("systemctl"), [])
+        # age replaced between `blackbox` and the seal unit: nothing is destroyed
+        self.box.install_age(AGE)
+        self.ok(self.blackbox())
+        self.box.install_age(APT_AGE)
+        self.ok(self.box.run("seal"), 30)
+        self.assertEqual(self.box.status()["blackbox"]["error"], "age_unavailable")
+        self.assertEqual(self.box.snapshot(), self.box.before)
+        self.assertEqual(self.box.boxes(), [])
 
     def test_blackbox_seal_unseal_round_trip(self) -> None:
         self.box.flag("bg_open")
@@ -379,17 +431,21 @@ class LockdownTest(unittest.TestCase):
             self.assertFalse((self.box.volumes / v).exists())
         self.assertEqual(list((self.box.root / "var/backups/legatto/pg").iterdir()), [])
         for rel in ("etc/legatto/secrets/pii_field_key", "etc/legatto/secrets/pgsodium_root.key",
-                    "etc/credstore.encrypted/legatto-form-x25519", "run/legatto/keys/pii_field_key"):
+                    "etc/credstore.encrypted/legatto-form-key", "run/legatto/keys/pii_field_key"):
             self.assertFalse((self.box.root / rel).exists(), rel)
         self.assertEqual(list((self.box.root / "var/lib/legatto/lockdown").glob(".*part")), [])
         status = self.box.status()
         self.assertEqual((status["mode"], status["blackbox"]["state"], status["blackbox"]["sha256"]),
                          ("blackbox", "sealed", sealed["sha256"]))
         self.assertIn("--event lockdown.sealed", self.box.log("audit.log"))
-        # the vendor can read the box with plain age + tar
+        # post-quantum stanza only (ML-KEM-768 + X25519), never a classical X25519 one
+        header = boxes[0].read_bytes()[:4096]
+        self.assertIn(b"\n-> mlkem768x25519 ", header)
+        self.assertNotIn(b"\n-> X25519 ", header)
+        # the vendor can read the box with plain age (>= 1.3) + tar
         ident = Path(self.box.tmp.name) / "id.txt"
         ident.write_text(self.box.identity)
-        listing = subprocess.run(f"age -d -i {ident} {boxes[0]} | tar -t", shell=True, capture_output=True,
+        listing = subprocess.run(f"{AGE} -d -i {ident} {boxes[0]} | tar -t", shell=True, capture_output=True,
                                  text=True, check=True).stdout.split()
         self.assertEqual((listing[0], listing[-1]), ("header.json", "manifest.json"))
         self.assertIn("secrets/pgsodium_root.key", listing)
@@ -403,6 +459,9 @@ class LockdownTest(unittest.TestCase):
         self.assertEqual(self.box.state()["mode"], "blackbox")
         self.ok(self.box.run("unseal", "--identity-stdin", "--actor", VENDOR, "--json", stdin="AGE-PLUGIN-YUBIKEY-1X"),
                 2)
+        self.ok(self.box.run("unseal", "--identity-stdin", "--actor", VENDOR, "--json",
+                             stdin=self.box.x25519_identity), 2)
+        self.assertEqual(self.box.state()["mode"], "blackbox")
         out = self.ok(self.box.run("unseal", "--identity-stdin", "--actor", VENDOR, "--json",
                                    stdin=self.box.identity))
         self.assertEqual((out["mode"], out["restored"]), ("normal", True))
@@ -423,11 +482,13 @@ class LockdownTest(unittest.TestCase):
 
     def test_seal_failure_leaves_data(self) -> None:
         self.ok(self.blackbox())
-        broken = Path(self.box.tmp.name) / "broken"
-        broken.mkdir()
-        (broken / "age").write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n")
-        (broken / "age").chmod(0o755)
-        self.ok(self.box.run("seal", path_prefix=f"{broken}:"), 30)
+        # answers --version and the empty availability probe like age 1.4, fails on real data
+        broken = Path(self.box.tmp.name) / "broken-age"
+        broken.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo v1.4.0; exit 0; }\n"
+                          "n=$(wc -c)\n[ \"$n\" -eq 0 ] && { printf 'age-encryption.org/v1\\n'; exit 0; }\nexit 1\n")
+        broken.chmod(0o755)
+        self.box.install_age(broken)
+        self.ok(self.box.run("seal"), 30)
         self.assertEqual(self.box.status()["blackbox"]["error"], "age_failed")
         self.assertEqual(self.box.snapshot(), self.box.before)
         self.assertEqual(self.box.boxes(), [])

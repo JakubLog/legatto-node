@@ -29,7 +29,7 @@ CLEAN = {
     "index.html": "<!doctype html><title>Jan Kowalski</title><a href=\"https://posel-kowalski.pl/kontakt\">Kontakt</a>"
                   "<p>Biuro: ul. Długa 1, tel. 22 100 64 00, 100.64 tys. zł; wersja 100.63.255.255</p>",
     "assets/app.js": "fetch('/api/submit',{method:'POST'});const w='webapp.posel-kowalski.pl';",
-    "data/form-key.json": "{\"v\":1,\"kid\":\"0123456789abcdef\"}",
+    "data/form-key.json": "{\"v\":2,\"kid\":\"0123456789abcdef\",\"alg\":\"xwing\",\"pub\":\"AAAA\"}",
     "_headers": "/*\n  Content-Security-Policy: default-src 'self'; connect-src 'self'\n",
 }
 
@@ -109,6 +109,9 @@ class PublishTest(Harness):
         self.assertNotIn("/run/credentials/legatto-db-publisher", deploy["mounts"])
         self.assertTrue(deploy["readonly"]["/work/dist"])
         self.assertIn("data/form-key.json", self.fake_json("cf.json")["pages_files"])
+        current = json.loads((self.root / "etc/legatto/intake/keys/current.json").read_text())
+        self.assertEqual(self.fake_json("site_config.json")["form_key"], current)
+        self.assertEqual(current["alg"], "xwing")
         self.assertEqual(self.fake_json("finished.json"), [["--job", JOB, "--status", "ok", "--deployment-id", "pages-1"]])
         status = self.status("publish")
         self.assertEqual((status["state"], status["deployment_id"], status["ok"]), ("ok", "pages-1", True))

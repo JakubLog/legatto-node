@@ -6,7 +6,7 @@ the appliers are code, never manifest data.
 """
 
 TOOL = "legatto-update"  # contract: legatto_cli.update
-CONTRACT_VERSION = 2  # contract: legatto_contract_version
+CONTRACT_VERSION = 3  # contract: legatto_contract_version
 
 # --- paths ---------------------------------------------------------------
 OPT = "/opt/legatto"  # contract: legatto_paths.opt
@@ -18,6 +18,7 @@ BIN_CURRENT = "/opt/legatto/bin/current"  # contract: legatto_paths.bin_current
 OFFICE_ENV = "/etc/legatto/office.env"  # contract: legatto_paths.office_env
 UPDATE_TRUST = "/etc/legatto/update"  # contract: legatto_paths.update_trust
 ALLOWED_SIGNERS = "/etc/legatto/update/allowed_signers"  # contract: legatto_paths.allowed_signers
+PQ_SIGNERS = "/etc/legatto/update/pq_signers"  # contract: legatto_paths.pq_signers
 POLICY = "/etc/legatto/update/policy.json"  # contract: legatto_paths.update_policy
 KRL = "/etc/legatto/update/revoked.krl"  # contract: legatto_paths.krl
 UPDATE_STATE = "/var/lib/legatto/update"  # contract: legatto_paths.update_state
@@ -57,6 +58,14 @@ NS_CANARY = "legatto-canary"  # contract: legatto_signature.namespaces.canary
 RELEASE_PRINCIPALS = ["release-a@legatto.pl", "release-b@legatto.pl"]  # contract: legatto_signature.principals.release
 CANARY_PRINCIPALS = ["canary@legatto.pl"]  # contract: legatto_signature.principals.canary
 SIGNATURES_REQUIRED_DEFAULT = 1  # contract: legatto_signature.signatures_required_default
+# Post-quantum second signature (<document>.<signer-id>.pqsig, CONTRACT §4.7): a
+# principal counts only when its sshsig and its ML-DSA-65 signature both verify.
+PQ_ALG = "ml-dsa-65"  # contract: legatto_signature.pq.alg
+PQ_FILE_PATTERN = "<document>.<signer-id>.pqsig"  # contract: legatto_signature.pq.file_pattern
+PQ_NAMESPACE_KEYS = ["release", "promote", "index", "revoke"]  # contract: legatto_signature.pq.namespaces
+PQ_NAMESPACES = [{"release": NS_RELEASE, "promote": NS_PROMOTE, "index": NS_INDEX, "revoke": NS_REVOKE}[k]
+                 for k in PQ_NAMESPACE_KEYS]
+PQSIG_MAGIC = "legatto-pqsig-v1"
 LAYOUT_INDEX = "index.json"  # contract: legatto_release_layout.index
 LAYOUT_KRL = "revoked.krl"  # contract: legatto_release_layout.krl
 SCHEMA_IDS = {  # contract: legatto_release_schemas
@@ -159,6 +168,7 @@ WORKER_FAILED = 60
 # --- limits ------------------------------------------------------------------------
 MAX_DOC_BYTES = 1 << 20
 MAX_SIG_BYTES = 16 << 10
+MAX_PQSIG_BYTES = 8 << 10  # one line: magic, alg, base64 of 3309 bytes (4412 chars)
 MAX_NOTES_BYTES = 64 << 10
 MAX_FUNCTIONS_BYTES = 256 << 20
 MAX_CONFIG_BYTES = 64 << 20

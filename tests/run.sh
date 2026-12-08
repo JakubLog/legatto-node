@@ -8,7 +8,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 areas=("$@")
 if ((${#areas[@]} == 0)); then
-	areas=(net platform updater console publicsite ops egress release)
+	areas=(net platform updater console publicsite ops egress release pq)
 fi
 
 failed=()

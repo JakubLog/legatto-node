@@ -4,11 +4,14 @@
 # bundle/systemd units, bundle/caddy/sites.d) and the host tools legatto-secrets,
 # -acme, -stack (sbin/). `docker compose config` of upstream + override with
 # env files rendered by legatto-secrets, the updater's compose/unit/caddy-site
-# validators, `# contract:` constants against contract/contract.yml and
-# `systemd-analyze verify` of the release units.
+# validators, `# contract:` constants against contract/contract.yml,
+# `systemd-analyze verify` of the release units, and `legatto-stack probe --surface`
+# end to end: its container of the app runtime image against a TLS server that,
+# like Caddy, accepts only X25519MLKEM768.
 #
 # Needs: docker (with compose >= 2.24 and linux/amd64 emulation), python3, yq,
-# the linter shellcheck and network access to build the test image. No secrets, no Ansible.
+# the linter shellcheck and network access to build the test image and pull the
+# app runtime base image. No secrets, no Ansible.
 # Optional: LEGATTO_PLATFORM_WORK=<existing dir> runs in that work directory and
 # keeps it (the caller removes it; files under env/ are owned by root of the test
 # container). Exit 0 = PASS. Works with bash 3.2 and 5.
@@ -65,5 +68,8 @@ docker run --rm --platform linux/amd64 \
 
 log "host checks (upstream copy, compose, contract, updater validators, templates)"
 LEGATTO_TEST_WORK="$work" PYTHONDONTWRITEBYTECODE=1 python3 "$here/host_checks.py"
+
+log "legatto-stack probe --surface through hybrid-only TLS (app runtime image)"
+LEGATTO_PLATFORM_IMAGE="$image" PYTHONDONTWRITEBYTECODE=1 python3 "$here/probe_tls.py"
 
 log "PASS platform (node)"

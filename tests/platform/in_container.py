@@ -413,6 +413,86 @@ class T4Stack(unittest.TestCase):
         self.assertEqual(run([STACK, "start", "db"]).returncode, 2, "no on-demand services")
         self.assertEqual(run([STACK, "stop", "studio"]).returncode, 2, "studio is not a stack service")
 
+    FAKE_DOCKER = """#!/usr/bin/python3
+import json, os, sys
+state = os.environ["FAKE_DOCKER_STATE"]
+with open(state + "/calls.jsonl", "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+mode = open(state + "/mode").read().strip()
+cmd = sys.argv[1]
+if cmd == "ps" and mode != "no-app":
+    print("c0ffee")
+elif cmd == "inspect":
+    print("sha256:" + "ab" * 32)
+elif cmd == "run":
+    answers = {"ok": {"status": 200, "protocol": "TLSv1.3", "group": "X25519MLKEM768"}, "503": {"status": 503},
+               "refused": {"error": "ECONNREFUSED"}}
+    if mode == "broken":
+        sys.stderr.write("docker: Error response from daemon: No such image\\n")
+        sys.exit(125)
+    print(json.dumps(answers[mode]))
+"""
+
+    def fake_probe(self, mode, surface="crm", path="/healthz"):
+        state = "/tmp/fake-docker"
+        shutil.rmtree(state, ignore_errors=True)
+        os.makedirs(state + "/bin")
+        with open(state + "/bin/docker", "w") as fh:
+            fh.write(self.FAKE_DOCKER)
+        os.chmod(state + "/bin/docker", 0o755)
+        with open(state + "/mode", "w") as fh:
+            fh.write(mode)
+        env = dict(os.environ, FAKE_DOCKER_STATE=state, PATH=state + "/bin:" + os.environ["PATH"])
+        proc = run([STACK, "probe", "--surface", surface, path], env=env)
+        with open(state + "/calls.jsonl") as fh:
+            calls = [json.loads(line) for line in fh]
+        return proc, calls
+
+    def test_surface_probe_runs_in_a_locked_down_app_container(self):
+        """The HTTPS probe leaves the host (OpenSSL 3.0, no X25519MLKEM768): docker run of the running
+        app image with the fixed script; the real TLS path is tests/platform/probe_tls.py."""
+        proc, calls = self.fake_probe("ok")
+        self.assertEqual((proc.returncode, proc.stderr.strip()), (0, "legatto-stack: probe crm /healthz: HTTP 200"))
+        self.assertEqual(calls[0], ["ps", "-q", "--filter", "label=com.docker.compose.project=legatto",
+                                    "--filter", "label=com.docker.compose.service=app"])
+        self.assertEqual(calls[1], ["inspect", "--format", "{{.Image}}", "c0ffee"])
+        argv = calls[2]
+        image = argv.index("sha256:" + "ab" * 32)
+        options, command = argv[:image], argv[image + 1:]
+        self.assertEqual(command[0], "-e")
+        self.assertIn("require('node:https')", command[1])
+        self.assertEqual(len(command), 2)
+        for flag in (["--network", "host"], ["--user", "65532:65532"], ["--cap-drop", "ALL"],
+                     ["--security-opt", "no-new-privileges"], ["--entrypoint", "/nodejs/bin/node"]):
+            self.assertIn(flag, [options[i:i + 2] for i in range(len(options) - 1)])
+        for flag in ("--rm", "--read-only", "--pull=never"):
+            self.assertIn(flag, options)
+        env = {options[i + 1].split("=", 1)[0]: options[i + 1].split("=", 1)[1]
+               for i, a in enumerate(options) if a == "-e"}
+        self.assertEqual((env["LEGATTO_PROBE_HOST"], env["LEGATTO_PROBE_IP"], env["LEGATTO_PROBE_PATH"]),
+                         (CRM, TS4, "/healthz"))
+        if os.path.isfile("/etc/caddy/certs/app.crt"):
+            self.assertEqual(env["LEGATTO_PROBE_CA"], open("/etc/caddy/certs/app.crt").read())
+        else:
+            self.assertNotIn("LEGATTO_PROBE_CA", env)
+        self.assertNotIn("-v", options)
+        self.assertNotIn("--mount", options)
+
+        proc, calls = self.fake_probe("ok", "admin", "/console/logowanie")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("LEGATTO_PROBE_IP=" + TS6, calls[2])
+        self.assertIn("LEGATTO_PROBE_HOST=" + ADMIN, calls[2])
+
+    def test_surface_probe_failures_are_43(self):
+        expected = {"503": "HTTP 503", "refused": "ECONNREFUSED", "no-app": "app container not running",
+                    "broken": "container exit 125: docker: Error response from daemon: No such image"}
+        for mode, detail in expected.items():
+            with self.subTest(mode):
+                proc, calls = self.fake_probe(mode)
+                self.assertEqual((proc.returncode, proc.stderr.strip()),
+                                 (43, "legatto-stack: probe crm /healthz: " + detail))
+                self.assertEqual(len(calls), 1 if mode == "no-app" else 3)
+
 
 # --- systemd units ------------------------------------------------------------------------------
 

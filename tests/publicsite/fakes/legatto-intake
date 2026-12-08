@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""Test stand-in for legatto_cli.intake as legatto-worker-deploy calls it: the real
+tool from $FAKE_SBIN, run without the shebang's -I so that PYTHONPATH (the
+repository's sbin/ with legatto_pq.py, legatto_paths.lib_pq on servers) applies."""
+import os
+import runpy
+
+runpy.run_path(os.path.join(os.environ["FAKE_SBIN"], "legatto-intake"), run_name="__main__")

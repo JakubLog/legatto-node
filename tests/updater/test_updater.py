@@ -1,7 +1,8 @@
 """End-to-end tests of legatto-update on a local release mirror (CONTRACT section 6, updater).
 
 Every test builds a fresh server root (LEGATTO_TEST_ROOT), a mirror served over
-HTTP and programmatic ed25519 keys, then runs the real CLI as a subprocess.
+HTTP, programmatic ed25519 keys and ML-DSA-65 keys (lib/mldsa_sign.py; every
+release document also carries a .pqsig), then runs the real CLI as a subprocess.
 Host tools (docker, systemctl, legatto-*) are the fakes in fakebin/.
 """
 
@@ -22,8 +23,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(HERE, "lib"))
 sys.path.insert(0, os.path.join(REPO, "updater"))
+sys.path.insert(0, os.path.join(REPO, "sbin"))  # legatto_pq (installed to legatto_paths.lib_pq)
 
-from mirror import Keys, Mirror, Release, allowed_signers, sha, ts  # noqa: E402
+from mirror import Keys, Mirror, Release, allowed_signers, pq_signers, sha, ts  # noqa: E402
 
 from legatto_update import check, schema  # noqa: E402
 
@@ -46,7 +48,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 
 class Env:
     def __init__(self, channel="canary", window=("00:00", "00:00"), required=1, auto_security=True,
-                 signers_file=None):
+                 signers_file=None, pq_signers_file=None):
         self.tmp = tempfile.mkdtemp(prefix="legatto-upd-test-")
         self.root = os.path.join(self.tmp, "root")
         self.keys = Keys(os.path.join(self.tmp, "keys"))
@@ -66,7 +68,7 @@ class Env:
             "auto_security": auto_security, "install_window": {"start": window[0], "end": window[1]},
             "timezone": "Europe/Warsaw", "index_max_validity_days": 35, "health_timeout_seconds": 30,
             "keep_releases": 2, "clock_jump_block_minutes": 60, "max_bundle_bytes": 1 << 30}
-        self.layout(signers_file)
+        self.layout(signers_file, pq_signers_file)
 
     def p(self, rel):
         return os.path.join(self.root, rel.lstrip("/"))
@@ -78,7 +80,7 @@ class Env:
             fh.write(data)
         os.chmod(path, mode)
 
-    def layout(self, signers_file):
+    def layout(self, signers_file, pq_signers_file=None):
         self.write("/etc/legatto/office.env", "\n".join([
             "LEGATTO_CONTRACT_VERSION=1", "LEGATTO_SLUG=testowe", "LEGATTO_ENV=test",
             "LEGATTO_OFFICE_TITLE=Biuro testowe", "LEGATTO_OFFICE_DOMAIN=example.test",
@@ -87,6 +89,7 @@ class Env:
             "LEGATTO_TS_IP4=100.64.0.1",
             "LEGATTO_TS_IP6=fd7a:115c:a1e0::1", "LEGATTO_PUBLIC_IPV4=192.0.2.10", "LEGATTO_TZ=Europe/Warsaw", ""]))
         self.write("/etc/legatto/update/allowed_signers", signers_file or allowed_signers(self.keys))
+        self.write("/etc/legatto/update/pq_signers", pq_signers_file or pq_signers())
         self.write_policy()
         self.keys.krl(self.p("/etc/legatto/update/revoked.krl"))
         self.write("/etc/caddy/Caddyfile", "{\n}\nimport {$LEGATTO_CADDY_SITES:/etc/caddy/sites.d}/*.caddy\n")
@@ -113,7 +116,8 @@ class Env:
         env = dict(os.environ)
         env.update({"LEGATTO_TEST_ROOT": self.root, "LEGATTO_TEST_NOW": ts(self.now),
                     "LEGATTO_TEST_MONO": str(self.mono), "LEGATTO_TEST_BOOT_ID": self.boot,
-                    "LEGATTO_TEST_NO_SLEEP": "1", "PYTHONPATH": os.path.join(REPO, "updater"),
+                    "LEGATTO_TEST_NO_SLEEP": "1",
+                    "PYTHONPATH": os.pathsep.join([os.path.join(REPO, "updater"), os.path.join(REPO, "sbin")]),
                     "PATH": FAKEBIN + os.pathsep + os.environ["PATH"]})
         return env
 
@@ -643,6 +647,170 @@ class GateTests(Base):
         self.m.promote("1.1.0", "stable")
         self.m.index(2)
         self.assert_rejected(self.e.run("run"), "attestation-signature")
+
+
+# --- post-quantum second signature (CONTRACT §4.7) ---------------------------------------------
+NO_PQ = "release-a:release-a:-"              # .sig only
+PQ_OTHER_KEY = "release-a:release-a:release-b"  # .pqsig by release-b's ML-DSA key
+
+
+class PqSignatureTests(Base):
+    """A principal counts only with a valid sshsig AND a valid ML-DSA-65 .pqsig."""
+
+    def assert_pq_rejected(self, res, code_word, detail):
+        st = self.assert_rejected(res, code_word)
+        self.assertEqual((st["sig"], st["sig_pq"]), ("bad", "bad"))
+        self.assertIn(detail, json.dumps(self.e.pending("1.1.0")["verify"]))
+        return st
+
+    def test_status_reports_sig_pq_and_release_keeps_pqsig(self):
+        self.bootstrap()
+        st = self.e.status()
+        self.assertEqual((st["sig"], st["sig_pq"], st["ok"]), ("ok", "ok", True))
+        kept = self.e.p("/opt/legatto/releases/1.0.0/manifest.json.release-a.pqsig")
+        with open(kept, "rb") as fh:
+            self.assertTrue(fh.read().startswith(b"legatto-pqsig-v1 ml-dsa-65 "))
+        res = subprocess.run([PYTHON, "-m", "legatto_update", "status"], capture_output=True, env=self.e.env())
+        self.assertIn("sig=ok sig_pq=ok", res.stdout.decode())
+
+    def test_manifest_without_pqsig_rejected(self):
+        self.bootstrap()
+        self.next_release().build(self.m, signers=(NO_PQ,))
+        self.m.index(2)
+        self.assert_pq_rejected(self.e.run("run"), "manifest-signature", "release-a.pqsig: missing")
+
+    def test_manifest_pqsig_of_another_key_rejected(self):
+        self.bootstrap()
+        self.next_release().build(self.m, signers=(PQ_OTHER_KEY,))
+        self.m.index(2)
+        self.assert_pq_rejected(self.e.run("run"), "manifest-signature", "ML-DSA-65 signature invalid")
+
+    def test_manifest_pqsig_of_another_namespace_rejected(self):
+        self.bootstrap()
+        self.next_release().build(self.m, signers=("release-a:release-a:release-a@legatto-index",))
+        self.m.index(2)
+        self.assert_pq_rejected(self.e.run("run"), "manifest-signature", "ML-DSA-65 signature invalid")
+
+    def test_malformed_pqsig_rejected(self):
+        self.bootstrap()
+        self.next_release().build(self.m)
+        path = os.path.join(self.m.root, "releases", "1.1.0", "manifest.json.release-a.pqsig")
+        with open(path, "rb") as fh:
+            line = fh.read()
+        with open(path, "wb") as fh:
+            fh.write(line.replace(b"ml-dsa-65", b"ml-dsa-87"))
+        self.m.index(2)
+        self.assert_pq_rejected(self.e.run("run"), "manifest-signature", "malformed")
+
+    def test_pqsig_without_sshsig_rejected(self):
+        self.bootstrap()
+        self.next_release().build(self.m)
+        os.unlink(os.path.join(self.m.root, "releases", "1.1.0", "manifest.json.release-a.sig"))
+        self.m.index(2)
+        st = self.assert_rejected(self.e.run("run"), "manifest-signature")
+        self.assertEqual(st["sig"], "bad")
+
+    def test_index_without_pqsig_rejected(self):
+        self.bootstrap()
+        self.next_release().build(self.m)
+        self.m.index(2, signers=(NO_PQ,))
+        self.ok(self.e.run("run"), 10)
+        st = self.e.status()
+        self.assertEqual((st["sig"], st["sig_pq"], st["ok"]), ("bad", "bad", False))
+        self.assertEqual(self.e.installed(), "1.0.0")
+        self.assertIn("update.rejected", self.e.event_names())
+
+    def test_krl_without_pqsig_rejected(self):
+        self.bootstrap()
+        self.next_release().build(self.m)
+        self.m.index(2, krl_revoke=[])
+        os.unlink(os.path.join(self.m.root, "revoked.krl.release-a.pqsig"))
+        self.ok(self.e.run("run"), 10)
+        st = self.e.status()
+        self.assertEqual((st["sig"], st["sig_pq"], st["upd"]), ("bad", "bad", "rej"))
+        self.assertEqual(self.e.installed(), "1.0.0")
+        rejected = [e for e in self.e.events() if e["event"] == "update.rejected"]
+        self.assertEqual(rejected[-1]["params"]["code"], "krl-signature")
+
+    def test_second_principal_without_pq_key_does_not_count(self):
+        self.e.policy["signatures_required"] = 2
+        self.e.write_policy()
+        both = ("release-a", "release-b")
+        self.bootstrap(signers=both)
+        self.assertEqual(self.e.status()["sig_pq"], "ok")
+        # pq_signers without release-b: its valid .sig and .pqsig no longer count.
+        only_a = "".join(line for line in pq_signers().splitlines(True) if line.startswith("release-a@"))
+        self.e.write("/etc/legatto/update/pq_signers", only_a)
+        self.next_release().build(self.m, signers=both)
+        self.m.index(2, signers=both)
+        self.ok(self.e.run("run"), 10)
+        st = self.e.status()
+        self.assertEqual((st["sig"], st["sig_pq"]), ("bad", "bad"))
+        self.assertEqual(self.e.installed(), "1.0.0")
+
+    def test_one_principal_with_both_signatures_suffices(self):
+        both = ("release-a", NO_PQ.replace("release-a", "release-b"))
+        self.bootstrap(signers=("release-a",))
+        self.next_release().build(self.m, signers=both)
+        self.m.index(2, signers=both)
+        self.ok(self.e.run("run"))
+        st = self.e.status()
+        self.assertEqual((self.e.installed(), st["sig"], st["sig_pq"]), ("1.1.0", "ok", "ok"))
+
+    def test_missing_or_malformed_pq_signers_is_precondition(self):
+        self.bootstrap()
+        os.unlink(self.e.p("/etc/legatto/update/pq_signers"))
+        rc, result, _err = self.e.run("run")
+        self.assertEqual(rc, 4)
+        self.assertIn("pq_signers", result["message"])
+        self.e.write("/etc/legatto/update/pq_signers", pq_signers() + pq_signers())
+        rc, result, _err = self.e.run("run")
+        self.assertEqual(rc, 4)
+        self.assertIn("second key", result["message"])
+        self.e.write("/etc/legatto/update/pq_signers", pq_signers().replace("ml-dsa-65", "ed25519", 1))
+        self.assertEqual(self.e.run("run")[0], 4)
+
+    def test_rollback_to_release_without_pqsig_is_precondition(self):
+        self.bootstrap()
+        self.next_release().build(self.m)
+        self.m.index(2)
+        self.ok(self.e.run("run"))
+        self.assertEqual(self.e.installed(), "1.1.0")
+        # 1.0.0 as kept by an updater from before contract 3: no .pqsig next to its manifest.
+        os.unlink(self.e.p("/opt/legatto/releases/1.0.0/manifest.json.release-a.pqsig"))
+        rc, result, _err = self.e.run("rollback", actor=ADMIN)
+        self.assertEqual((rc, result["code"]), (4, "precondition"))
+        self.assertIn("no post-quantum signature", result["message"])
+        self.assertEqual((self.e.installed(), self.e.current()), ("1.1.0", "1.1.0"))
+        self.assertNotIn("update.rolled_back", self.e.event_names())
+        self.assertEqual(self.e.status()["upd"], "ok")
+
+
+class PqPromotionTests(Base):
+    env_args = {"channel": "stable"}
+
+    def test_promotion_without_pqsig_rejected(self):
+        self.bootstrap(promote=True)
+        self.next_release().build(self.m)
+        self.m.attestation("1.1.0")
+        self.m.promote("1.1.0", "early", signers=(NO_PQ,))
+        self.m.promote("1.1.0", "stable")
+        self.m.index(2)
+        st = self.assert_rejected(self.e.run("run"), "promotion-signature")
+        self.assertEqual(st["sig_pq"], "bad")
+
+    def test_canary_attestation_needs_no_pqsig(self):
+        self.bootstrap(promote=True)
+        self.next_release().build(self.m)
+        self.m.attestation("1.1.0")
+        self.m.promote("1.1.0", "early")
+        self.m.promote("1.1.0", "stable")
+        self.m.index(2)
+        attest = os.path.join(self.m.root, "releases", "1.1.0", "attest")
+        self.assertEqual(sorted(os.listdir(attest)), ["canary.json", "canary.json.canary.sig"])
+        self.ok(self.e.run("run"))
+        st = self.e.status()
+        self.assertEqual((st["pending"][0]["state"], st["sig"], st["sig_pq"]), ("waiting-delay", "ok", "ok"))
 
 
 class ApprovalTests(Base):

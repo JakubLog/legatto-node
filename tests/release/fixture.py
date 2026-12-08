@@ -58,6 +58,32 @@ def keygen():
     return path if os.path.isfile(path) else shutil.which("ssh-keygen")
 
 
+FAKE_OPENSSL = os.path.join(HERE, "fake_openssl.py")
+
+
+def openssl():
+    """OpenSSL with ML-DSA-65 for the release signer ($LEGATTO_OPENSSL): $LEGATTO_OPENSSL or
+    Homebrew openssl@3 when it has ML-DSA-65 (macOS control machine), else the test
+    stand-in fake_openssl.py (CI on Ubuntu 24.04, OpenSSL 3.0)."""
+    for path in (os.environ.get("LEGATTO_OPENSSL"), rc.DEFAULT_OPENSSL):
+        if path and os.path.isfile(path):
+            res = subprocess.run([path, "list", "-signature-algorithms"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+            if res.returncode == 0 and b"ML-DSA-65" in res.stdout:
+                return path
+    return FAKE_OPENSSL
+
+
+def pq_keygen(path, principal, openssl_path):
+    """ML-DSA-65 private key PEM at path (for LEGATTO_PQ_SIGNING_KEY); returns its pq_signers line."""
+    sh([openssl_path, "genpkey", "-algorithm", "ML-DSA-65", "-out", path])
+    os.chmod(path, 0o600)
+    der = sh([openssl_path, "pkey", "-in", path, "-pubout", "-outform", "DER"]).stdout
+    if not der.startswith(rc.ML_DSA_SPKI_PREFIX):
+        raise RuntimeError("%s: not an ML-DSA-65 public key" % path)
+    return rc.pqsig().format_pq_signer(principal, der[len(rc.ML_DSA_SPKI_PREFIX):])
+
+
 def git_commit(repo, epoch, message):
     env = {"GIT_AUTHOR_DATE": "@%d +0000" % epoch, "GIT_COMMITTER_DATE": "@%d +0000" % epoch,
            "GIT_AUTHOR_NAME": "ci-test", "GIT_AUTHOR_EMAIL": "ci@legatto.invalid",
@@ -209,7 +235,9 @@ def setup(t, with_worker):
     # updater's fixed values (unit names the builder accepts)
     e.node = os.path.join(t, "legatto-node")
     for rel in ("release/build.sh", "release/lib", "release/schema", "contract/contract.yml",
-                "egress/legatto-egress", "bundle/egress", "updater/legatto_update/const.py", ".gitignore"):
+                "egress/legatto-egress", "bundle/egress", "updater/legatto_update/const.py",
+                "updater/legatto_update/__init__.py", "updater/legatto_update/pqsig.py", "sbin/legatto_pq.py",
+                ".gitignore"):
         src, dst = os.path.join(NODE, rel), os.path.join(e.node, rel)
         if os.path.isdir(src):
             shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))

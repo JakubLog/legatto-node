@@ -1,8 +1,9 @@
-"""Ed25519 (RFC 8032, PureEdDSA) and X25519 public keys, Python stdlib only.
+"""Ed25519 (RFC 8032, PureEdDSA), Python stdlib only: the classical half of the
+HS1 hybrid signature of LGF2 (hs1.py).
 
 Used on the office server for:
   * verifying the Worker signature on every queued envelope (intake gate),
-  * generating the Worker signing key and the self-test key (cf_bootstrap).
+  * generating the Worker signing key and the self-test key (cf_bootstrap, keygen).
 
 Verification follows RFC 8032 section 5.1.7 with the strict checks of
 section 5.1.7 step 1 (canonical S < L, canonical point encodings). Timing is
@@ -139,43 +140,10 @@ def generate_seed() -> bytes:
     return os.urandom(32)
 
 
-# --- X25519 (RFC 7748) ----------------------------------------------------------
-
-_A24 = 121665
-
-
-def x25519(scalar: bytes, u_bytes: bytes) -> bytes:
-    if len(scalar) != 32 or len(u_bytes) != 32:
-        raise ValueError("X25519 inputs must be 32 bytes")
-    k = bytearray(scalar)
-    k[0] &= 248
-    k[31] &= 127
-    k[31] |= 64
-    k_int = int.from_bytes(k, "little")
-    u = int.from_bytes(u_bytes, "little") & ((1 << 255) - 1)
-    x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
-    for t in reversed(range(255)):
-        bit = (k_int >> t) & 1
-        swap ^= bit
-        if swap:
-            x2, x3, z2, z3 = x3, x2, z3, z2
-        swap = bit
-        a, b = (x2 + z2) % P, (x2 - z2) % P
-        aa, bb = a * a % P, b * b % P
-        e = (aa - bb) % P
-        c, d = (x3 + z3) % P, (x3 - z3) % P
-        da, cb = d * a % P, c * b % P
-        x3 = (da + cb) ** 2 % P
-        z3 = x1 * (da - cb) ** 2 % P
-        x2 = aa * bb % P
-        z2 = e * (aa + _A24 * e) % P
-    if swap:
-        x2, z2 = x3, z3
-    return int.to_bytes(x2 * pow(z2, P - 2, P) % P, 32, "little")
-
-
-def x25519_public_key(secret: bytes) -> bytes:
-    return x25519(secret, int.to_bytes(9, 32, "little"))
+def valid_public_key(pub: bytes) -> bool:
+    """A canonical encoding of a curve point (what verify() needs from a public key)."""
+    point = _decompress(pub)
+    return point is not None and _compress(point) == pub
 
 
 def key_id(public: bytes) -> bytes:

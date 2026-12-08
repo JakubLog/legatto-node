@@ -6,8 +6,9 @@ resign-index, yank; they reach this module through the node checkout)
 use one copy of this module and of schema.py.
 
 Python stdlib only (3.9+). External programs: yq (YAML -> JSON), OpenSSH
-ssh-keygen ($LEGATTO_SSH_KEYGEN), curl (R2 S3 API), docker and syft (build).
-Nothing here prints secret values.
+ssh-keygen ($LEGATTO_SSH_KEYGEN), OpenSSL >= 3.5 ($LEGATTO_OPENSSL; ML-DSA-65
+release signatures), age (decrypts the ML-DSA key), curl (R2 S3 API), docker
+and syft (build). Nothing here prints secret values.
 """
 
 from __future__ import annotations
@@ -30,10 +31,13 @@ NODE = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 CONTRACT_YML = os.path.join(NODE, "contract", "contract.yml")
 VERSIONS_YML = os.path.join(NODE, "contract", "versions.yml")
 DEFAULT_ALLOWED_SIGNERS = os.path.join(NODE, "trust", "allowed_signers")
+DEFAULT_PQ_SIGNERS = os.path.join(NODE, "trust", "pq_signers")
+DEFAULT_OPENSSL = "/opt/homebrew/opt/openssl@3/bin/openssl"
 OUT_ROOT = os.path.join(NODE, "release", "out")
 DEFAULT_UPDATES_URL = "https://updates.legatto.pl/v1"
 GENESIS = "0" * 64
 SK_KEY_TYPE = "sk-ssh-ed25519@openssh.com"
+ML_DSA_SPKI_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")  # SubjectPublicKeyInfo, ML-DSA-65
 SEMVER_RE = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$")
@@ -311,8 +315,130 @@ def _split_signers_line(line: str) -> List[str]:
     return tokens
 
 
+# --- post-quantum signature (CONTRACT §4.7) ---------------------------------------------------
+# Next to every <document>.<signer-id>.sig of legatto_signature.pq.namespaces lies
+# <document>.<signer-id>.pqsig (ML-DSA-65, context = namespace). The vendor signs
+# with `openssl pkeyutl` (key on stdin, never on disk in clear) and both sides verify
+# with the server's own pure-Python verifier (sbin/legatto_pq.py through the
+# updater's pqsig.py: one parser of pq_signers and .pqsig for vendor and server).
+
+_PQ_MODULE = None
+_PQ_KEY_CACHE: Dict[str, bytes] = {}
+_OPENSSL_OK: Dict[str, bool] = {}
+
+
+def pqsig():
+    """The updater's pqsig module (with legatto_pq) from this node checkout."""
+    global _PQ_MODULE
+    if _PQ_MODULE is None:
+        for sub in ("updater", "sbin"):
+            path = os.path.join(NODE, sub)
+            if path not in sys.path:
+                sys.path.insert(0, path)
+        from legatto_update import pqsig as module
+        _PQ_MODULE = module
+    return _PQ_MODULE
+
+
+def pq_namespaces() -> List[str]:
+    return [namespace(k) for k in contract()["legatto_signature"]["pq"]["namespaces"]]
+
+
+def pq_signers_path() -> str:
+    return os.environ.get("LEGATTO_PQ_SIGNERS") or DEFAULT_PQ_SIGNERS
+
+
+def pq_signers(path: Optional[str] = None) -> Dict[str, bytes]:
+    """{principal: ML-DSA-65 public key} of pq_signers (the same parser as the server)."""
+    path = path or pq_signers_path()
+    if not os.path.isfile(path):
+        raise ReleaseError("brak pq_signers: %s (ustaw LEGATTO_PQ_SIGNERS)" % path, 4)
+    try:
+        return pqsig().parse_pq_signers(path)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise ReleaseError("niepoprawny pq_signers %s: %s" % (path, e), 4)
+
+
+def openssl() -> str:
+    """OpenSSL >= 3.5 with ML-DSA-65 ($LEGATTO_OPENSSL, default Homebrew openssl@3)."""
+    path = os.environ.get("LEGATTO_OPENSSL") or DEFAULT_OPENSSL
+    if path not in _OPENSSL_OK:
+        ok = os.path.isfile(path) and os.access(path, os.X_OK)
+        if ok:
+            res = subprocess.run([path, "list", "-signature-algorithms"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+            ok = res.returncode == 0 and b"ML-DSA-65" in res.stdout
+        _OPENSSL_OK[path] = ok
+    if not _OPENSSL_OK[path]:
+        raise ReleaseError("%s nie zna ML-DSA-65 (potrzebny OpenSSL >= 3.5; ustaw LEGATTO_OPENSSL)" % path, 4)
+    return path
+
+
+def load_pq_key(path: str) -> bytes:
+    """PEM (PKCS#8) of the ML-DSA-65 signing key, decrypted at most once per process.
+
+    *.age: `age -d` (passphrase from the terminal, age prompts itself); *.pem (clear
+    text) only for tests with LEGATTO_ALLOW_SOFTWARE_KEY=1.
+    """
+    if path in _PQ_KEY_CACHE:
+        return _PQ_KEY_CACHE[path]
+    if not os.path.isfile(path):
+        raise ReleaseError("brak klucza PQ: %s" % path, 4)
+    if path.endswith(".age"):
+        age = os.environ.get("LEGATTO_AGE") or need_tool("age", "age >= 1.3 (brew install age)")
+        info(">>> Hasło klucza ML-DSA-65 (%s) <<<" % os.path.basename(path))
+        res = subprocess.run([age, "-d", path], stdout=subprocess.PIPE)
+        if res.returncode != 0:
+            raise ReleaseError("age -d %s nie powiódł się (%d)" % (path, res.returncode), 4)
+        pem = res.stdout
+    elif path.endswith(".pem"):
+        if os.environ.get("LEGATTO_ALLOW_SOFTWARE_KEY") != "1":
+            raise ReleaseError("klucz PQ %s nie jest zaszyfrowany (.age); klucze w czystym PEM tylko dla testów: "
+                               "LEGATTO_ALLOW_SOFTWARE_KEY=1" % path, 4)
+        info("UWAGA: podpis PQ kluczem w czystym PEM (%s) — tylko środowisko testowe" % path)
+        with open(path, "rb") as f:
+            pem = f.read()
+    else:
+        raise ReleaseError("klucz PQ musi mieć rozszerzenie .age (albo .pem w testach): %s" % path, 4)
+    _PQ_KEY_CACHE[path] = pem
+    return pem
+
+
+def pq_public_key(pem: bytes) -> bytes:
+    """ML-DSA-65 public key (1952 B) of a PEM private key, via openssl (key on stdin)."""
+    res = subprocess.run([openssl(), "pkey", "-in", "/dev/stdin", "-pubout", "-outform", "DER"], input=pem,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    der = res.stdout
+    if res.returncode != 0 or not der.startswith(ML_DSA_SPKI_PREFIX) or len(der) != len(ML_DSA_SPKI_PREFIX) + 1952:
+        raise ReleaseError("klucz PQ nie jest kluczem ML-DSA-65 (openssl pkey: %s)"
+                           % res.stderr.decode(errors="replace").strip()[-300:], 4)
+    return der[len(ML_DSA_SPKI_PREFIX):]
+
+
+def pqsig_path(document: str, signer_id: str) -> str:
+    return "%s.%s.pqsig" % (document, signer_id)
+
+
+def verify_pq_signature(document: str, pqsig_file: str, principal: str, ns: str,
+                        keys: Optional[Dict[str, bytes]] = None) -> None:
+    keys = pq_signers() if keys is None else keys
+    if principal not in keys:
+        raise ReleaseError("%s: brak klucza ML-DSA-65 dla %s w %s" % (os.path.basename(pqsig_file), principal,
+                                                                     pq_signers_path()))
+    if not os.path.isfile(pqsig_file):
+        raise ReleaseError("brak podpisu PQ %s" % os.path.basename(pqsig_file))
+    with open(document, "rb") as f:
+        data = f.read()
+    with open(pqsig_file, "rb") as f:
+        why = pqsig().check(keys[principal], data, f.read(), ns)
+    if why is not None:
+        raise ReleaseError("podpis PQ %s nie przechodzi weryfikacji (%s, %s): %s" % (
+            os.path.basename(pqsig_file), principal, ns, why))
+
+
 class Signer:
-    """A release signing key: $LEGATTO_SIGNING_KEY (private key or FIDO2 handle) + its principal."""
+    """A release signing key: $LEGATTO_SIGNING_KEY (private key or FIDO2 handle) + its principal,
+    and in the post-quantum namespaces its ML-DSA-65 key $LEGATTO_PQ_SIGNING_KEY."""
 
     def __init__(self, required_namespace: str):
         key = os.environ.get("LEGATTO_SIGNING_KEY")
@@ -347,29 +473,75 @@ class Signer:
         self.signer_id = self.principal.split("@", 1)[0]
         if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", self.signer_id):
             raise ReleaseError("niepoprawny identyfikator podpisującego: %r" % self.signer_id)
+        self.pq_pem: Optional[bytes] = None
+        self.pq_keys: Dict[str, bytes] = {}
+        if required_namespace in pq_namespaces():
+            pq_key = os.environ.get("LEGATTO_PQ_SIGNING_KEY")
+            if not pq_key:
+                raise ReleaseError("ustaw LEGATTO_PQ_SIGNING_KEY (klucz ML-DSA-65 principala %s, plik .age)"
+                                   % self.principal, 4)
+            self.pq_keys = pq_signers()
+            if self.principal not in self.pq_keys:
+                raise ReleaseError("principal %s nie ma klucza ML-DSA-65 w %s" % (self.principal, pq_signers_path()), 4)
+            self.pq_pem = load_pq_key(pq_key)
+            if pq_public_key(self.pq_pem) != self.pq_keys[self.principal]:
+                raise ReleaseError("klucz PQ %s nie odpowiada wpisowi %s w %s" % (
+                    pq_key, self.principal, pq_signers_path()), 4)
 
     def sig_path(self, document: str) -> str:
         return "%s.%s.sig" % (document, self.signer_id)
 
-    def sign(self, document: str, ns: str) -> str:
-        """Sign document with namespace ns; returns <document>.<signer-id>.sig."""
+    def sign(self, document: str, ns: str) -> List[str]:
+        """Sign document with namespace ns. Returns the written files: <document>.<signer-id>.sig
+        and, in the post-quantum namespaces, <document>.<signer-id>.pqsig (both verified)."""
         target = self.sig_path(document)
-        if os.path.exists(target):
-            raise ReleaseError("podpis już istnieje: %s" % target)
+        pq_target = pqsig_path(document, self.signer_id)
+        pq = ns in pq_namespaces()
+        if pq and self.pq_pem is None:
+            raise ReleaseError("namespace %s wymaga podpisu PQ, a klucz załadowano dla innego namespace" % ns)
+        for path in (target, pq_target) if pq else (target,):
+            if os.path.exists(path):
+                raise ReleaseError("podpis już istnieje: %s" % path)
         produced = document + ".sig"
         if os.path.exists(produced):
             raise ReleaseError("pozostałość po poprzednim podpisie: %s — usuń ją" % produced)
+        written = []
+        if pq:
+            # Software key first: a failure here leaves no half-signed document behind
+            # and costs no YubiKey touch.
+            self._sign_pq(document, ns, pq_target)
+            written.append(pq_target)
         if self.keytype == SK_KEY_TYPE:
             info(">>> Dotknij klucza sprzętowego (podpis %s, namespace %s) <<<" % (os.path.basename(document), ns))
         res = subprocess.run([ssh_keygen(), "-Y", "sign", "-f", self.key, "-n", ns, document])
         if res.returncode != 0 or not os.path.isfile(produced):
-            if os.path.exists(produced):
-                os.unlink(produced)
+            for path in [produced] + written:
+                if os.path.exists(path):
+                    os.unlink(path)
             raise ReleaseError("ssh-keygen -Y sign nie powiódł się (%d)" % res.returncode)
         os.replace(produced, target)
         verify_signature(document, target, self.principal, ns, self.allowed)
-        info("podpisano: %s (%s, %s)" % (os.path.basename(target), self.principal, ns))
-        return target
+        written.insert(0, target)
+        info("podpisano: %s (%s, %s)" % (", ".join(os.path.basename(p) for p in written), self.principal, ns))
+        return written
+
+    def _sign_pq(self, document: str, ns: str, pq_target: str) -> None:
+        res = subprocess.run([openssl(), "pkeyutl", "-sign", "-inkey", "/dev/stdin", "-in", document,
+                              "-pkeyopt", "context-string:" + ns], input=self.pq_pem,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode != 0:
+            raise ReleaseError("openssl pkeyutl -sign nie powiódł się (%d): %s" % (
+                res.returncode, res.stderr.decode(errors="replace").strip()[-300:]))
+        try:
+            line = pqsig().format_pqsig(res.stdout)
+        except ValueError as e:
+            raise ReleaseError("openssl pkeyutl: %s" % e)
+        write_bytes(pq_target, line)
+        try:
+            verify_pq_signature(document, pq_target, self.principal, ns, self.pq_keys)
+        except ReleaseError:
+            os.unlink(pq_target)
+            raise
 
 
 def verify_signature(document: str, sig: str, principal: str, ns: str, allowed: str) -> None:
@@ -391,9 +563,11 @@ def find_principals(sig: str, allowed: str, ns: str) -> List[str]:
 
 
 def verified_principals(document: str, ns: str, allowed: str, principal_set: Iterable[str]) -> List[str]:
-    """Distinct principals from principal_set with a valid signature file next to document."""
+    """Distinct principals from principal_set with a valid signature file next to document;
+    in the post-quantum namespaces the principal's .pqsig must verify too (AND)."""
     allowed_principals = set(principal_set)
     directory, base = os.path.split(os.path.abspath(document))
+    pq_keys = pq_signers() if ns in pq_namespaces() else None
     good: List[str] = []
     for name in sorted(os.listdir(directory)):
         if not (name.startswith(base + ".") and name.endswith(".sig")) or name == base + ".sig":
@@ -405,6 +579,8 @@ def verified_principals(document: str, ns: str, allowed: str, principal_set: Ite
                 continue
             try:
                 verify_signature(document, sig, principal, ns, allowed)
+                if pq_keys is not None:
+                    verify_pq_signature(document, pqsig_path(document, signer_id), principal, ns, pq_keys)
             except ReleaseError as e:
                 info("odrzucony podpis: %s" % e)
                 continue
@@ -710,7 +886,7 @@ def content_type(name: str) -> str:
         return "application/json"
     if name.endswith(".md"):
         return "text/markdown; charset=utf-8"
-    if name.endswith(".sig") or name.endswith(".log"):
+    if name.endswith((".sig", ".pqsig", ".log")):
         return "text/plain; charset=utf-8"
     if name.endswith(".gz"):
         return "application/gzip"
@@ -737,7 +913,7 @@ def verify_bundle_files(bundle: str, manifest: Dict[str, Any]) -> None:
         if os.path.getsize(p) != a["size"] or sha256_file(p) != a["sha256"]:
             raise ReleaseError("artefakt %s nie zgadza się z manifestem (rozmiar/sha256)" % a["name"])
     for name in os.listdir(bundle):
-        if name == "manifest.json" or (name.startswith("manifest.json.") and name.endswith(".sig")):
+        if name == "manifest.json" or (name.startswith("manifest.json.") and name.endswith((".sig", ".pqsig"))):
             continue
         if name not in listed:
             raise ReleaseError("plik spoza manifestu w paczce: %s" % name)
@@ -769,12 +945,14 @@ def fetch_verified(key: str, kind: str, principals_kind: str, workdir: str,
     path = os.path.join(workdir, key)
     write_bytes(path, data)
     principals = contract()["legatto_signature"]["principals"][principals_kind]
-    for principal in principals:
-        sig_key = "%s.%s.sig" % (key, principal.split("@", 1)[0])
-        sig = remote_get(sig_key, public_only)
-        if sig is not None:
-            write_bytes(os.path.join(workdir, sig_key), sig)
     ns = namespace(kind)
+    exts = ("sig", "pqsig") if ns in pq_namespaces() else ("sig",)
+    for principal in principals:
+        for ext in exts:
+            sig_key = "%s.%s.%s" % (key, principal.split("@", 1)[0], ext)
+            sig = remote_get(sig_key, public_only)
+            if sig is not None:
+                write_bytes(os.path.join(workdir, sig_key), sig)
     good = verified_principals(path, ns, allowed_signers_path(), principals)
     required = need if need is not None else int(contract()["legatto_signature"]["signatures_required_default"])
     if len(good) < required:
@@ -833,13 +1011,14 @@ def publish_index_and_log(store: Store, workdir: str, index: Dict[str, Any], ind
     index_path = os.path.join(workdir, "new", index_key)
     index_bytes = write_document(index_path, index)
     signer = Signer(namespace("index"))
-    sig = signer.sign(index_path, namespace("index"))
+    sigs = signer.sign(index_path, namespace("index"))
 
     append_log(store, workdir, events + [("index.published", {"index_sequence": index["sequence"],
                                                                "index_sha256": sha256_bytes(index_bytes),
                                                                "signer": signer.principal})],
                now, must_exist=index_existed)
-    store.put(os.path.basename(sig), sig, content_type(sig), immutable=False)
+    for sig in sigs:
+        store.put(os.path.basename(sig), sig, content_type(sig), immutable=False)
     store.put(index_key, index_path, content_type(index_key), immutable=False,
               if_match=index_etag, if_absent=not index_existed)
     published = http_get(store.public_url(index_key))
