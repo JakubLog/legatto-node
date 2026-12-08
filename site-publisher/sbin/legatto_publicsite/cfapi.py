@@ -26,7 +26,9 @@ class CfError(Exception):
 class CfClient:
     def __init__(self, token: str, ca_file: str, proxy: str | None, base: str = API_BASE) -> None:
         context = ssl.create_default_context(cafile=ca_file)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        # TLS 1.3 only (PQC review 2026-12, step a4). OpenSSL 3.0 of Ubuntu 24.04 offers no
+        # hybrid ML-KEM group yet; that comes with the platform change (step d3).
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPSHandler(context=context)]
         handlers.append(urllib.request.ProxyHandler({"https": proxy} if proxy else {}))
         self._opener = urllib.request.build_opener(*handlers)

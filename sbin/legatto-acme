@@ -5,11 +5,13 @@ Runs only from legatto-acme.service:
   renew    (User=legatto-acme) lego run: obtain or renew app.<domain> + *.app.<domain>;
            the Cloudflare token arrives as systemd credential legatto-cf-dns-token
   install  (root, ExecStartPost=+) copy a new certificate to /etc/caddy/certs (root:caddy 0640)
-           after checking that key and certificate match, then reload Caddy
+           after checking that key and certificate match, then reload Caddy; the files in the
+           lego directory (owned by legatto-acme) are read once, without following links, and
+           exactly the checked bytes are installed
   status   (root, ExecStopPost=+) write /var/lib/legatto/status/tls.json (contract §4.4)
 
 Exit codes: 0 ok, 1 unexpected error, 2 bad arguments, 4 precondition, 20 lego failed,
-21 renewed certificate rejected (key mismatch, wrong names).
+21 renewed certificate rejected (key mismatch, wrong names, link or unsafe file in the lego directory).
 """
 
 import argparse
@@ -17,6 +19,7 @@ import datetime
 import grp
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,6 +47,8 @@ CERT_NAME = "app"
 # Local resolver only (systemd-resolved, DoT upstream): no queries to authoritative servers.
 RESOLVER = "127.0.0.53:53"
 OPENSSL = "/usr/bin/openssl"
+# A key plus a certificate chain is a few KiB; anything larger is not lego output.
+LEGO_FILE_MAX = 64 * 1024
 
 
 class Fail(Exception):
@@ -61,9 +66,35 @@ def utc(ts=None):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def lego_paths():
-    base = os.path.join(STATE_DIR, "certificates")
-    return os.path.join(base, CERT_NAME + ".crt"), os.path.join(base, CERT_NAME + ".key")
+def read_lego_files():
+    """Certificate and key from <STATE_DIR>/certificates as bytes, read once.
+
+    The directory belongs to the unprivileged legatto-acme account: no path component may be
+    a symbolic link, and only small regular files with a single link are accepted.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds = []
+    try:
+        fds.append(os.open(STATE_DIR, flags | os.O_DIRECTORY))
+        fds.append(os.open("certificates", flags | os.O_DIRECTORY, dir_fd=fds[-1]))
+        data = []
+        for name in (CERT_NAME + ".crt", CERT_NAME + ".key"):
+            fds.append(os.open(name, flags | os.O_NONBLOCK, dir_fd=fds[1]))
+            st = os.fstat(fds[-1])
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > LEGO_FILE_MAX:
+                raise Fail(21, "%s in the lego directory is not a small regular file" % name)
+            blob = os.read(fds[-1], LEGO_FILE_MAX + 1)
+            if len(blob) > LEGO_FILE_MAX:
+                raise Fail(21, "%s in the lego directory is too large" % name)
+            data.append(blob)
+        return data[0], data[1]
+    except FileNotFoundError:
+        raise Fail(4, "lego produced no certificate in %s/certificates" % STATE_DIR) from None
+    except OSError as exc:  # ELOOP: a symbolic link; ENOTDIR: not a directory
+        raise Fail(21, "lego directory refused: %s" % exc.strerror) from None
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def cmd_renew(_args):
@@ -78,7 +109,7 @@ def cmd_renew(_args):
         raise Fail(4, "credential %s missing" % CF_DNS_CREDENTIAL)
     argv = [os.path.join(BIN_CURRENT, "lego"), "--log.format", "text", "run",
             "--accept-tos", "--email", email, "--server", server,
-            "--path", STATE_DIR, "--cert.name", CERT_NAME, "--key-type", "EC256",
+            "--path", STATE_DIR, "--cert.name", CERT_NAME, "--key-type", "EC384",
             "--dns", "cloudflare", "--dns.resolvers", RESOLVER, "--dns.propagation.disable-ans",
             "--force-cert-domains", "--no-random-sleep"]
     for domain in domains:
@@ -102,9 +133,9 @@ def openssl(*args, data=None):
     return proc.stdout
 
 
-def cert_info(path):
-    out = openssl("x509", "-in", path, "-noout", "-enddate", "-subject", "-issuer", "-ext", "subjectAltName",
-                  "-nameopt", "RFC2253").decode("utf-8", "replace")
+def cert_info(pem):
+    out = openssl("x509", "-noout", "-enddate", "-subject", "-issuer", "-ext", "subjectAltName",
+                  "-nameopt", "RFC2253", data=pem).decode("utf-8", "replace")
     info = {"names": []}
     for line in out.splitlines():
         line = line.strip()
@@ -120,14 +151,11 @@ def cert_info(path):
     return info
 
 
-def public_key(path, kind):
-    return openssl(kind, "-in", path, "-pubout") if kind == "pkey" else openssl("x509", "-in", path, "-noout",
-                                                                                  "-pubkey")
+def public_key(pem, kind):
+    return openssl("pkey", "-pubout", data=pem) if kind == "pkey" else openssl("x509", "-noout", "-pubkey", data=pem)
 
 
-def atomic_copy(src, dst, gid):
-    with open(src, "rb") as fh:
-        data = fh.read()
+def atomic_write(data, dst, gid):
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(dst))
     try:
         os.fchown(fd, 0, gid)
@@ -144,36 +172,35 @@ def atomic_copy(src, dst, gid):
             os.unlink(tmp)
 
 
-def same_file(a, b):
+def read_installed(path):
     try:
-        with open(a, "rb") as fa, open(b, "rb") as fb:
-            return fa.read() == fb.read()
+        with open(path, "rb") as fh:
+            return fh.read()
     except FileNotFoundError:
-        return False
+        return None
 
 
 def cmd_install(_args):
     if os.geteuid() != 0:
         raise Fail(4, "install must run as root")
-    crt, key = lego_paths()
-    if not os.path.isfile(crt) or not os.path.isfile(key):
-        raise Fail(4, "lego produced no certificate in " + os.path.dirname(crt))
-    if same_file(crt, CADDY_CERT) and same_file(key, CADDY_KEY):
+    crt, key = read_lego_files()
+    if crt == read_installed(CADDY_CERT) and key == read_installed(CADDY_KEY):
         log("certificate unchanged")
         return 0
     if public_key(crt, "x509") != public_key(key, "pkey"):
         raise Fail(21, "renewed certificate does not match its key")
     wanted = [d for d in os.environ.get("LEGATTO_ACME_DOMAINS", "").split(",") if d]
-    names = cert_info(crt)["names"]
+    info = cert_info(crt)
+    names = info["names"]
     if sorted(wanted) != sorted(names):
         raise Fail(21, "renewed certificate names %s differ from %s" % (names, wanted))
     gid = grp.getgrnam(CADDY_GROUP).gr_gid
-    # Key first: a reload between the two copies would otherwise pair a new cert with the old key.
-    atomic_copy(key, CADDY_KEY, gid)
-    atomic_copy(crt, CADDY_CERT, gid)
+    # Key first: a reload between the two writes would otherwise pair a new cert with the old key.
+    atomic_write(key, CADDY_KEY, gid)
+    atomic_write(crt, CADDY_CERT, gid)
     if subprocess.run(["systemctl", "is-active", "--quiet", CADDY_UNIT]).returncode == 0:
         subprocess.run(["systemctl", "reload", CADDY_UNIT], check=True)
-    log("installed certificate valid until %s" % utc(cert_info(CADDY_CERT)["not_after"]))
+    log("installed certificate valid until %s" % utc(info["not_after"]))
     return 0
 
 
@@ -194,7 +221,8 @@ def cmd_status(_args):
     service_ok = os.environ.get("SERVICE_RESULT", "success") == "success"
     doc = {"v": 1, "component": "tls", "ts": utc()}
     try:
-        info = cert_info(CADDY_CERT)
+        with open(CADDY_CERT, "rb") as fh:
+            info = cert_info(fh.read())
         days_left = int((info["not_after"] - datetime.datetime.now(datetime.timezone.utc)).total_seconds() // 86400)
         self_signed = info.get("subject") == info.get("issuer")
         doc["not_after"] = utc(info["not_after"])

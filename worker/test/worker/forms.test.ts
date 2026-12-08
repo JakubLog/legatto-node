@@ -357,6 +357,28 @@ describe('POST /api/selftest', () => {
     expect(res.status).toBe(429);
     expect(sent).toHaveLength(0);
   });
+
+  // NV1: the shared self-test limit must not be spent by unauthenticated callers.
+  it('spends the shared self-test limit only on signed requests, after a per-address limit', async () => {
+    const { env, sent, limits } = fakeEnv({ selftest: false });
+    const post = (body: Record<string, unknown>) =>
+      call(env, '/api/selftest', { method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.7' }, body: JSON.stringify(body) });
+    expect((await post({})).status).toBe(400);
+    expect((await post(selftestBody(undefined, ed25519.utils.randomSecretKey()))).status).toBe(403);
+    expect(limits.filter((l) => l.startsWith('selftest:'))).toEqual([]);
+    expect(limits.filter((l) => l.startsWith('ip:st:'))).toHaveLength(2);
+    expect((await post(selftestBody())).status).toBe(429);
+    expect(limits.filter((l) => l.startsWith('selftest:'))).toEqual(['selftest:selftest']);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('is rate limited per address before the body is read', async () => {
+    const { env, sent, limits } = fakeEnv({ ip: false });
+    const res = await call(env, '/api/selftest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selftestBody()) });
+    expect(res.status).toBe(429);
+    expect(limits.filter((l) => l.startsWith('selftest:'))).toEqual([]);
+    expect(sent).toHaveLength(0);
+  });
 });
 
 describe('integration with real Miniflare bindings (queue producer, rate limiters)', () => {
@@ -371,5 +393,20 @@ describe('integration with real Miniflare bindings (queue producer, rate limiter
     expect(res.status).toBe(202);
     const notFound = await exports.default.fetch('https://posel-test.pl/api/other');
     expect(notFound.status).toBe(404);
+  });
+
+  it('unauthenticated self-test requests do not block a signed one (NV1)', async () => {
+    const post = (body: Record<string, unknown>, ip: string) =>
+      exports.default.fetch('https://posel-test.pl/api/selftest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+        body: JSON.stringify(body),
+      });
+    expect((await post({}, '203.0.113.7')).status).toBe(400);
+    expect((await post({}, '203.0.113.8')).status).toBe(400);
+    expect((await post(selftestBody(), '198.51.100.1')).status).toBe(202);
+    await post(selftestBody(), '198.51.100.2');
+    // RL_SELFTEST allows 2 per 60 s: a third signed request in the same minute is still refused.
+    expect((await post(selftestBody(), '198.51.100.3')).status).toBe(429);
   });
 });

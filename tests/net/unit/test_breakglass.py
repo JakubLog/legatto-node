@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -220,6 +221,49 @@ class BreakglassTest(ToolTestCase):
         self.assertIn("breakglass.enable", events)
         self.assertIn("breakglass.error", events)
         self.assertIn("breakglass.disable", events)
+        self.assertIs(json.loads(proc.stdout)["sets_cut"], True)
+
+    def test_policy_rejected_and_nft_down_does_not_claim_the_cut(self) -> None:
+        # The policy check fails, and nft takes neither the idle sets nor the flush of the window sets.
+        self.set_fake({"policy_check_fail": True, "nft_fail": True})
+        proc = self.enable()
+        self.assertEqual(proc.returncode, 21)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["error"], "policy could not be applied")
+        self.assertIs(out["sets_cut"], False)
+        self.assertFalse(self.read("var/lib/legatto/breakglass/state.json")["active"])
+        self.assertIn("nft flush", self.read("var/lib/legatto/breakglass/state.json")["last_error"])
+
+    def append_chained(self, items: list) -> None:
+        """Appends (actor, params) sudo.command entries the way legatto-audit chains them."""
+        log = self.path("var/log/legatto/audit.log")
+        with open(log, "rb") as fh:
+            last = json.loads(fh.read().splitlines()[-1])
+        with open(log, "ab") as fh:
+            for actor, params in items:
+                body = {"seq": last["seq"] + 1, "ts": last["ts"], "host": last["host"], "cat": "sudo",
+                        "event": "sudo.command", "actor": actor, "node": None, "params": params,
+                        "prev": last["hash"]}
+                data = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+                last = {**body, "hash": hashlib.sha256(data).hexdigest()}
+                fh.write(json.dumps(last, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() + b"\n")
+
+    def test_summary_list_not_flooded_by_one_local_account(self) -> None:
+        # A local account can log sudo lines under its own name (a denied `sudo -n` does): 600 of them
+        # before the vendor's command must not push it off the 500-item list.
+        window_id = json.loads(self.enable().stdout)["window_id"]
+        local = {"kind": "system", "id": "sshd", "user": "app"}
+        spam = [(local, {"user": "app", "runas": "root", "command": f"/usr/bin/true {i}"}) for i in range(600)]
+        vendor = ({"kind": "vendor", "id": "v-jan"}, {"user": "v-jan", "runas": "root", "command": "/usr/bin/id"})
+        self.append_chained(spam + [vendor] + spam[:5])
+        self.assert_ok(self.run_tool("legatto-audit", "verify"))
+        proc = self.run_tool("legatto-breakglass", "summary", "--window", window_id, "--json")
+        self.assert_ok(proc)
+        sudo = json.loads(proc.stdout)["sudo"]
+        self.assertEqual((sudo["count"], len(sudo["commands"]), sudo["truncated"]), (606, 500, True))
+        self.assertIn({"user": "v-jan", "command": "/usr/bin/id"},
+                      [{"user": c["user"], "command": c["command"]} for c in sudo["commands"]])
+        self.assertEqual([c["command"] for c in sudo["commands"]][:2], ["/usr/bin/true 0", "/usr/bin/true 1"])
 
     def test_audit_failure_blocks_enable(self) -> None:
         with open(self.path("var/log/legatto/audit.log"), "w") as fh:

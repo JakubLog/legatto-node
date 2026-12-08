@@ -23,7 +23,7 @@ Nazwy hostów biura:
 | `app.<domena>` | CRM | tylko MagicDNS w tailnecie, adres IPv4 tailnetu serwera |
 | `admin.app.<domena>` | panel biura (`/console/`) i funkcje wrażliwe aplikacji | tylko MagicDNS, adres IPv6 tailnetu serwera |
 
-Certyfikat `app.<domena>` + `*.app.<domena>` wystawia Let's Encrypt przez DNS-01 (lego, klucz ECDSA P-256, token Cloudflare ograniczony do strefy biura). Headscale ma własny certyfikat dla `vpn.<domena>` przez TLS-ALPN-01. Rekordy CAA: `vpn.` tylko `tls-alpn-01`, `app.` tylko `dns-01`. Caddy przyjmuje wyłącznie TLS 1.3 z hybrydową wymianą kluczy `X25519MLKEM768` (`legatto_tls_curves`, bez klasycznego wariantu); certyfikaty uwierzytelniają klasycznie (inwentarz kryptografii: `docs/SECURITY.md` §9).
+Certyfikat `app.<domena>` + `*.app.<domena>` wystawia Let's Encrypt przez DNS-01 (lego, klucz ECDSA P-384, token Cloudflare ograniczony do strefy biura). Headscale ma własny certyfikat dla `vpn.<domena>` przez TLS-ALPN-01. Rekordy CAA: `vpn.` tylko `tls-alpn-01`, `app.` tylko `dns-01`. Caddy przyjmuje wyłącznie TLS 1.3 z hybrydową wymianą kluczy `X25519MLKEM768` (`legatto_tls_curves`, bez klasycznego wariantu); certyfikaty uwierzytelniają klasycznie (inwentarz kryptografii: `docs/SECURITY.md` §9).
 
 ## 2. Schemat całości
 

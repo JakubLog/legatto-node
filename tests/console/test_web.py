@@ -203,6 +203,16 @@ class Login(PanelCase):
         status, _, html = self.login(b)  # even the right password is refused while throttled
         self.assertEqual(status, 429)
 
+    def test_failed_logins_from_one_address_do_not_lock_the_login_elsewhere(self):
+        other = self.browser(STAFF_IP)  # any tailnet client that reaches admin and knows a login name
+        for _ in range(web.LOGIN_FAIL_LIMIT):
+            self.assertEqual(self.login(other, password="wrong password!")[0], 401)
+        status, headers, _ = self.login(self.browser())  # the account owner on the office device
+        self.assertEqual((status, headers["Location"]), (303, "/console/"))
+        status, _, html = self.login(other)
+        self.assertEqual(status, 429)
+        self.assertIn("Zbyt wiele nieudanych prób", html)
+
     def test_wrong_totp_is_rejected_by_the_executor(self):
         b = self.browser()
         status, _, html = b.request("GET", "/console/logowanie")

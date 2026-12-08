@@ -66,6 +66,10 @@ docker run --rm --platform linux/amd64 \
 	-v "$repo:/repo:ro" -v "$work:/work" \
 	"$image" python3 /repo/tests/platform/in_container.py
 
+log "legatto-acme against a hostile lego directory, key type (own container: it leaves links behind)"
+docker run --rm --platform linux/amd64 -e PYTHONDONTWRITEBYTECODE=1 \
+	-v "$repo:/repo:ro" "$image" python3 /repo/tests/platform/in_container_acme.py
+
 log "host checks (upstream copy, compose, contract, updater validators, templates)"
 LEGATTO_TEST_WORK="$work" PYTHONDONTWRITEBYTECODE=1 python3 "$here/host_checks.py"
 

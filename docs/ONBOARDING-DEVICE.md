@@ -9,7 +9,8 @@ Miejsca oznaczone **[do sprawdzenia]** nie zostały jeszcze przećwiczone na pra
 ## 1. Co jest potrzebne
 
 - Urządzenie: telefon z Androidem albo iPhone; laptop z macOS albo Windows.
-- Aktualne oprogramowanie. CRM i panel przyjmują tylko połączenia szyfrowane odpornie na komputery kwantowe (TLS 1.3 z `X25519MLKEM768`), więc potrzebna jest przeglądarka, która to obsługuje: Chrome albo Edge od wersji 131, Firefox na komputerze od 132, Safari na iOS, iPadOS albo macOS 26 **[do sprawdzenia]**. Starsza przeglądarka pokaże błąd połączenia. Aplikacja Tailscale: wersja 1.106 lub nowsza — starsza połączy się, ale tunel do serwera nie będzie wtedy odporny na komputery kwantowe.
+- Aktualne oprogramowanie. CRM i panel przyjmują tylko połączenia szyfrowane odpornie na komputery kwantowe (TLS 1.3 z `X25519MLKEM768`), więc potrzebna jest przeglądarka, która to obsługuje: Chrome albo Edge od wersji 131, Firefox na komputerze od 132, Safari na iOS, iPadOS albo macOS 26 **[do sprawdzenia]**. Starsza przeglądarka pokaże błąd połączenia.
+- Aplikacja **Tailscale w wersji 1.106 lub nowszej** na każdym urządzeniu. Od tej wersji Tailscale umie hybrydową wymianę kluczy (X25519 + ML-KEM-768), która chroni nagrany dziś ruch przed odszyfrowaniem w przyszłości komputerem kwantowym. Ochrona działa tylko wtedy, gdy obie strony mają wersję ≥ 1.106 (serwer biura ma ją od wydania z kontraktem 3). Starsza aplikacja też się połączy, ale **bez tej ochrony i bez ostrzeżenia**. Wersję sprawdzisz w aplikacji Tailscale (ekran „About" / „O aplikacji") albo poleceniem `tailscale version`. Włącz automatyczne aktualizacje aplikacji w sklepie lub w systemie.
 - Ktoś z dostępem do **panelu biura** (admin biura) — wygeneruje jednorazowy klucz.
 - 30 minut od wygenerowania klucza: klucz jest jednorazowy i po 30 minutach wygasa. Jeśli nie zdążysz, admin wygeneruje nowy.
 
@@ -94,6 +95,7 @@ Ekran z kluczem znika z serwera po 10 minutach — nie zamykaj go, dopóki urzą
 | Objaw | Co zrobić |
 |---|---|
 | „Klucz wygasł" / „invalid key" | Klucz był ważny 30 minut albo został już użyty. Poproś admina o nowy. |
+| Aplikacja Tailscale ma wersję starszą niż 1.106 | Zaktualizuj ją ze sklepu albo z `tailscale.com/download` (punkt 1). Połączenie działa i bez tego, ale bez ochrony post-kwantowej. |
 | Tailscale połączony, ale `app.<domena>` się nie otwiera | Sprawdź, czy włączone jest „Use Tailscale DNS". Wyłącz i włącz Tailscale. Na komputerze nie używaj innego VPN w tym samym czasie. |
 | CRM działa, panel admina nie | Urządzenie zostało dodane jako „urządzenie pracownika" — panel otwiera się tylko z „urządzenia biura". Admin musi dodać je ponownie jako urządzenie biura. Panel działa też tylko po IPv6 w sieci biura; jeśli system urządzenia ma IPv6 wyłączone, włącz je. |
 | Urządzenie nagle straciło dostęp | Rejestracja urządzenia wygasa po 180 dniach. Admin widzi datę w kolumnie „Wygasa" i może wygenerować nowy klucz. Możliwe też, że admin usunął urządzenie albo Twój login z listy personelu. |

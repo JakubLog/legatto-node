@@ -155,6 +155,7 @@ class CfBootstrapTest(Harness):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         self.api.socket = context.wrap_socket(self.api.socket, server_side=True)
+        self.api_context = context  # read again for every accepted connection
         threading.Thread(target=self.api.serve_forever, daemon=True).start()
         self.connects: list[str] = []
         self.proxy = socket.socket()
@@ -296,5 +297,13 @@ class CfBootstrapTest(Harness):
         (self.root / "etc/legatto/ca/cloudflare-api.pem").write_bytes(make_pki(other)[0].read_bytes())
         code, out, err = self.bootstrap()
         self.assertEqual(code, 40)
+        self.assertEqual(self.cf.requests, [])
+        self.assertNotIn(BOOTSTRAP_TOKEN, err + json.dumps(out))
+
+    def test_rejects_tls_below_1_3(self) -> None:
+        """PQC review 2026-12, step a4: the Cloudflare API client speaks TLS 1.3 only."""
+        self.api_context.maximum_version = ssl.TLSVersion.TLSv1_2
+        code, out, err = self.bootstrap()
+        self.assertEqual(code, 40, err)
         self.assertEqual(self.cf.requests, [])
         self.assertNotIn(BOOTSTRAP_TOKEN, err + json.dumps(out))

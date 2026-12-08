@@ -658,10 +658,21 @@ class Executor:
                            data={k: out.get(k) for k in ("window_id", "started_at", "expires_at", "policy_asserted")})
         if rc == 20:
             return Outcome("rejected", "already_active", "Dostęp serwisowy jest już otwarty.")
-        if rc == 21:
+        if rc == 21 and out.get("policy_asserted") is False:
+            # The tailnet policy and the nft window sets are applied; only the PacketFilter check failed.
             return Outcome("error", "policy_assert_failed",
-                           "Okno otwarte, ale kontrola polityki tailnetu nie powiodła się — dostawca pozostaje odcięty "
-                           "przez firewall. Zgłoś to dostawcy.")
+                           f"Okno otwarte do {self.local_time(out.get('expires_at'))}, ale kontrola polityki "
+                           "tailnetu nie powiodła się, więc dostęp dostawcy może działać inaczej niż zapisano. "
+                           "Zgłoś to dostawcy; jeśli dostęp nie jest potrzebny, zamknij okno.")
+        if rc == 21 and out.get("sets_cut") is True:
+            return Outcome("error", "policy_apply_failed",
+                           "Nie udało się zastosować polityki tailnetu, więc okno zamknięto od razu — dostawca "
+                           "pozostaje odcięty. Zgłoś to dostawcy.")
+        if rc == 21:
+            # sets_cut false or absent: nft took neither the idle sets nor a flush of the window sets.
+            return Outcome("error", "policy_apply_failed",
+                           "Nie udało się zastosować polityki tailnetu, więc okno zamknięto od razu, ale nie udało "
+                           "się potwierdzić odcięcia dostawcy na zaporze serwera. Zgłoś to dostawcy pilnie.")
         return self.generic_failure(rc, out, "Otwarcie dostępu serwisowego")
 
     def h_breakglass_disable(self, ctx: Context) -> Outcome:

@@ -31,6 +31,7 @@ import grp
 import hashlib
 import json
 import os
+import pwd
 import re
 import struct
 import subprocess
@@ -475,6 +476,8 @@ SUDO_LINE = re.compile(
     r"(?: GROUP=\S+ ;)?(?: TSID=\S+ ;)?(?: ENV=.*? ;)? COMMAND=(?P<cmd>.*)$")
 FAIL_LIMIT_PER_MIN = 60
 COMMAND_MAX_CHARS = 300
+SUDO_EXE = "/usr/bin/sudo"
+SSH_UNIT = "ssh.service"  # Ubuntu 24.04: socket-activated sshd logs from ssh.service, not ssh@.service
 
 
 def whois_node(ip: str) -> str | None:
@@ -498,6 +501,23 @@ def system_actor() -> dict:
     return {"kind": "system", "id": "legatto-audit-ssh"}
 
 
+def sudo_sender_ok(record: dict, user: str, sudo_exes: set) -> bool:
+    """True when journald's own fields show the line came from sudo run by `user`.
+
+    SYSLOG_IDENTIFIER and MESSAGE are chosen by the sender. journald takes _UID from the
+    socket credentials: for sudo that is the real uid of the invoking user (0 only when root
+    runs sudo), so it must belong to the user named in the line. _EXE is read from /proc
+    later and is missing when the sender already exited (a denied sudo does): checked only
+    when present."""
+    exe = record.get("_EXE")
+    if exe is not None and exe not in sudo_exes:
+        return False
+    try:
+        return pwd.getpwuid(int(record["_UID"])).pw_name == user
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def vendor_actor(user: str) -> dict:
     if VENDOR_RE.match(user):
         return {"kind": "vendor", "id": user}
@@ -509,6 +529,8 @@ class SshFollower:
         self.fail_window = 0
         self.fail_count = 0
         self.suppressed = 0
+        # Ubuntu >= 25.10 points /usr/bin/sudo at sudo-rs through alternatives; _EXE is the target.
+        self.sudo_exes = {SUDO_EXE, os.path.realpath(SUDO_EXE)}
 
     def _fail_allowed(self) -> bool:
         minute = int(time.time() // 60)
@@ -525,13 +547,22 @@ class SshFollower:
     def handle(self, record: dict) -> None:
         ident = record.get("SYSLOG_IDENTIFIER")
         message = record.get("MESSAGE")
-        if isinstance(message, list):  # journald encodes non-UTF-8 as a byte array
-            message = bytes(message).decode("utf-8", "replace")
+        if isinstance(ident, list):  # a field sent more than once: chosen by the sender, never by sudo or sshd
+            return
+        if isinstance(message, list):  # journald encodes non-UTF-8 as a byte array, several values as an array
+            try:
+                message = bytes(message).decode("utf-8", "replace")
+            except (TypeError, ValueError):
+                return
         if not isinstance(message, str):
             return
         if ident == "sudo":
             match = SUDO_LINE.match(message)
             if not match:
+                return
+            if not sudo_sender_ok(record, match.group("user"), self.sudo_exes):
+                print(f"legatto-audit ssh-follow: sudo line not sent by sudo of {match.group('user')[:64]!r} "
+                      f"(_UID={record.get('_UID')!r}, _EXE={record.get('_EXE')!r}); ignored", file=sys.stderr)
                 return
             params = {
                 "user": match.group("user")[:64],
@@ -541,6 +572,10 @@ class SshFollower:
             if match.group("reason"):
                 params["denied"] = match.group("reason").strip()[:120]
             append("sudo", "sudo.command", vendor_actor(match.group("user")), None, params)
+            return
+        if record.get("_SYSTEMD_UNIT") != SSH_UNIT:
+            # Any local account can send sshd-shaped text under SYSLOG_IDENTIFIER=sudo (selected
+            # above); journald sets _SYSTEMD_UNIT from the sender's cgroup.
             return
         match = SSH_ACCEPTED.match(message)
         if match:
@@ -569,7 +604,7 @@ def ssh_follow() -> int:
     os.makedirs(AUDIT_STATE, mode=0o700, exist_ok=True)
     cursor_file = os.path.join(AUDIT_STATE, "ssh.cursor")
     cmd = ["journalctl", "--follow", "--output=json", "--no-pager", f"--cursor-file={cursor_file}",
-           "_SYSTEMD_UNIT=ssh.service", "+", "SYSLOG_IDENTIFIER=sudo"]
+           f"_SYSTEMD_UNIT={SSH_UNIT}", "+", "SYSLOG_IDENTIFIER=sudo"]
     if not os.path.exists(cursor_file):
         cmd.insert(1, "--since=now")
     follower = SshFollower()
