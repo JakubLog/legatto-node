@@ -76,6 +76,17 @@ class WorkerDeployTest(Harness):
         self.assertEqual(self.status("worker")["state"], "failed")
         self.assertEqual(self.jsonl("audit.jsonl")[-1]["event"], "publish.worker_failed")
 
+    def test_previous_version_still_answering_is_retried_not_rolled_back(self) -> None:
+        # First deploy with fresh secrets: the self-test meets the previous version twice (400).
+        self.install_release("1.4.0")
+        (self.state / "selftest_stale").write_text("2")
+        code, out, err = self.deploy("1.4.0")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out["changed"])
+        self.assertEqual(self.fake_json("cf.json").get("rollbacks", 0), 0)
+        self.assertEqual(self.status("worker")["state"], "ok")
+        self.assertFalse((self.root / "var/lib/legatto/worker/secrets-pending.json").exists())
+
     def test_selftest_travels_through_the_intake_path(self) -> None:
         self.install_release("1.4.0")
         code, out, err = self.deploy("1.4.0")

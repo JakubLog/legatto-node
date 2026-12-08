@@ -109,6 +109,7 @@ class Harness(unittest.TestCase):
             "LEGATTO_SYSTEMCTL": str(FAKES / "fake_systemctl.py"),
             "LEGATTO_AUDIT_BIN": str(FAKES / "fake_audit.py"),
             "LEGATTO_INTAKE_BIN": str(FAKES / "legatto-intake"),
+            "LEGATTO_WORKER_SELFTEST_RETRY_SECONDS": "0",
             "FAKE_STATE": str(self.state),
             "FAKE_SBIN": str(SBIN),
             "PYTHONPATH": str(LIB_PQ),  # tools find legatto_pq here instead of legatto_paths.lib_pq

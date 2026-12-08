@@ -180,6 +180,10 @@ def intake_selftest(spec: dict, args: list[str]) -> None:
     marker = args[args.index("--marker") + 1]
     if (STATE / "selftest_lost").exists():
         out({"ok": True, "status": 202, "ref": "deadbeef"})
+    stale = load("selftest_stale", 0)  # attempts still answered by the previous Worker version
+    if stale:
+        save("selftest_stale", stale - 1)
+        out({"ok": False, "status": 400, "ref": None}, 1)
     markers = load("pending_markers.json", [])
     markers.append(marker)
     save("pending_markers.json", markers)

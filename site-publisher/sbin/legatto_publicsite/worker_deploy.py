@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,13 @@ RATELIMITS = {
 }
 HEALTH_TIMEOUT_SECONDS = 120
 SELFTEST_WAIT_SECONDS = 300
+# Cloudflare rolls a new Worker version out gradually: for a short time some requests still
+# reach the previous version, which refuses a request made for the new one (another
+# envelope format: 400; another form key: 409). The self-test retries those answers for a
+# while; any other failure is final. The interval keeps within RL_IP (2 per 60 s).
+SELFTEST_STALE_STATUSES = (400, 409)
+SELFTEST_PROPAGATION_SECONDS = 150
+SELFTEST_RETRY_SECONDS = int(os.environ.get("LEGATTO_WORKER_SELFTEST_RETRY_SECONDS", "35"))
 
 
 def _sha256_file(target: Path) -> str:
@@ -184,13 +192,31 @@ def _shred(target: Path) -> None:
     target.unlink()
 
 
+def _sent_status(stdout: str) -> int | None:
+    """HTTP status of the Worker's answer in the JSON line of `legatto-intake selftest`."""
+    for line in reversed(stdout.splitlines()):
+        try:
+            sent = json.loads(line).get("sent")
+        except (ValueError, AttributeError):
+            continue
+        return sent.get("status") if isinstance(sent, dict) else None
+    return None
+
+
 def _selftest(wait_seconds: int) -> int:
     binary = os.environ.get("LEGATTO_INTAKE_BIN", "legatto-intake")  # contract: legatto_cli.intake
-    result = subprocess.run([binary, "selftest", "--mode", "ping", "--wait", str(wait_seconds)],
-                            capture_output=True, text=True, check=False, timeout=wait_seconds + 600)
-    for line in result.stderr.splitlines()[-10:]:
-        common.log(f"[selftest] {line}")
-    return result.returncode
+    deadline = time.monotonic() + SELFTEST_PROPAGATION_SECONDS
+    while True:
+        result = subprocess.run([binary, "selftest", "--mode", "ping", "--wait", str(wait_seconds)],
+                                capture_output=True, text=True, check=False, timeout=wait_seconds + 600)
+        for line in result.stderr.splitlines()[-10:]:
+            common.log(f"[selftest] {line}")
+        status = _sent_status(result.stdout) if result.returncode != 0 else None
+        if status not in SELFTEST_STALE_STATUSES or time.monotonic() + SELFTEST_RETRY_SECONDS > deadline:
+            return result.returncode
+        common.log(f"[selftest] the Worker answered {status} (the previous version may still serve requests); "
+                   f"retry in {SELFTEST_RETRY_SECONDS} s")
+        time.sleep(SELFTEST_RETRY_SECONDS)
 
 
 def _record(state: dict[str, Any], ok: bool) -> None:
