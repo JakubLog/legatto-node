@@ -331,6 +331,10 @@ def normalize_node(raw: dict) -> dict:
     ips = [str(ip) for ip in raw.get("ip_addresses") or []]
     ip4 = next((ip for ip in ips if ":" not in ip), None)
     ip6 = next((ip for ip in ips if ":" in ip), None)
+    # The pre-auth key a node registered with: the office console maps tagged office devices
+    # (owned by the special user tagged-devices) to the person whose key it was.
+    key = raw.get("pre_auth_key")
+    key_id = key.get("id") if isinstance(key, dict) else None
     return {
         "id": str(raw.get("id")),
         "name": raw.get("given_name") or raw.get("name") or "",
@@ -342,6 +346,7 @@ def normalize_node(raw: dict) -> dict:
         "online": bool(raw.get("online")),
         "last_seen": ts_field(raw.get("last_seen")),
         "expiry": ts_field(raw.get("expiry")),
+        "auth_key_id": str(key_id) if key_id not in (None, "", 0, "0") else None,
     }
 
 

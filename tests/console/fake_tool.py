@@ -4,7 +4,8 @@
 Installed under <prefix>/opt/legatto/sbin/<name> and <prefix>/usr/bin/tailscale.
 Every call is appended to <prefix>/fake/calls.jsonl. Behaviour per tool and
 subcommand comes from <prefix>/fake/<name>.json: {"<subcommand>": {"rc": N,
-"stdout": <json>}}. legatto-audit and tailscale have built-in behaviour that
+"stdout": <json>}}; "<subcommand> <second word>" (e.g. "crm-accounts create")
+wins over "<subcommand>". legatto-audit and tailscale have built-in behaviour that
 mirrors the real interfaces (CONTRACT §4.2, `tailscale whois --json`).
 """
 
@@ -79,7 +80,9 @@ config = {}
 if os.path.exists(config_path):
     with open(config_path, encoding="utf-8") as handle:
         config = json.load(handle)
-behaviour = config.get(args[0] if args else "")
+behaviour = config.get(" ".join(args[:2])) if len(args) > 1 else None
+if behaviour is None:
+    behaviour = config.get(args[0] if args else "")
 if behaviour is None:
     behaviour = {"rc": 0} if name == "legatto-recovery-pack" else {"rc": 0, "stdout": {}}
 if name == "legatto-recovery-pack" and args[:1] == ["generate"] and behaviour.get("rc", 0) == 0 \

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 
-CONTRACT_VERSION = 3  # contract: legatto_contract_version
+CONTRACT_VERSION = 4  # contract: legatto_contract_version
 
 # --- Paths -------------------------------------------------------------------
 CONSOLE_APP = "/opt/legatto/console"  # contract: legatto_paths.console_app
@@ -26,6 +26,7 @@ REQUESTS_ARCHIVE = "/var/lib/legatto/requests/archive"  # contract: legatto_path
 CONSOLE_STATE = "/var/lib/legatto/console"  # contract: legatto_paths.console_state
 CONSOLE_USERS = "/var/lib/legatto/console/users.json"  # contract: legatto_paths.console_users
 CONSOLE_SNAPSHOT = "/var/lib/legatto/console/snapshot.json"  # contract: legatto_paths.console_snapshot
+CONSOLE_PEOPLE = "/var/lib/legatto/console/people.json"  # contract: legatto_paths.console_people
 CONSOLE_AUTH = "/var/lib/legatto/console-auth"  # contract: legatto_paths.console_auth
 CONSOLE_TOTP_SEEDS = "/etc/legatto/secrets/console-totp"  # contract: legatto_paths.console_totp_seeds
 RECOVERY_DIR = "/var/lib/legatto/recovery"  # contract: legatto_paths.recovery
@@ -78,13 +79,9 @@ REQUEST_TYPES = (  # contract: legatto_requests.types
     "update.reject",
     "update.rollback",
     "update.autosecurity",
-    "device.enroll",
     "device.revoke",
-    "staff.set",
     "features.set",
     "recovery.generate",
-    "console.user.add",
-    "console.user.remove",
     "console.user.reset_totp",
     "console.user.password",
     "console.login",
@@ -96,10 +93,26 @@ REQUEST_TYPES = (  # contract: legatto_requests.types
     "lockdown.disable",
     "lockdown.blackbox",
     "export.start",
-    "crm.first_account",
+    "person.add",
+    "person.import",
+    "person.crm_create",
+    "person.crm_link",
+    "person.role.set",
+    "person.device.key",
+    "person.device.approve",
+    "person.device.assign",
+    "person.revoke",
+    "person.resume",
 )
 SENSITIVE_RESULT_TTL_SECONDS = 600  # CONTRACT §4.3: sensitive results are deleted after 10 minutes
 ARCHIVE_RETENTION_DAYS = 30  # CONTRACT §4.3: archive retention
+
+# --- People (office console „Osoby”) -------------------------------------------------
+PREAUTH_TTL = "30m"  # contract: legatto_preauth_key_ttl
+PREAUTH_TTL_CARD = "24h"  # contract: legatto_preauth_key_ttl_card
+PERSON_ROLES = ("posel", "administrator", "pracownik", "asystent")  # CRM roles the panel manages (app crm-accounts)
+PANEL_ROLES = ("posel", "administrator")  # roles that may have a panel account and office devices
+DEVICE_KINDS = ("android", "iphone", "computer")
 
 # --- Other limits ---------------------------------------------------------------
 FEATURE_NAMES = ("ai", "mcp", "email", "newsletter", "push", "ics", "hibp")  # contract: legatto_feature_names

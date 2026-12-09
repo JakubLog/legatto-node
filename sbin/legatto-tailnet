@@ -1,9 +1,22 @@
 #!/usr/bin/python3
 """legatto-tailnet — tailnet membership of the office (CONTRACT §4.6).
 
-  enroll --kind staff|office-device [--login L] --actor J --json
-        one-time pre-auth key (TTL 30 min). The key is printed only to stdout
-        for the executor's result file; it is never logged or audited.
+  enroll --kind staff|office-device [--login L] [--ttl 30m|24h] --actor J --json
+        one-time pre-auth key (TTL 30 min; 24 h for a key printed on a handover
+        card). staff: L must be on the staff list (the key belongs to that user);
+        office-device: tagged key, L optional (owner recorded in the audit only;
+        the office console maps the node to its owner by `key_id`). The key is
+        printed only to stdout for the executor's result file; it is never
+        logged or audited.
+  approve --auth-id ID --login L --kind staff|office-device --actor J --json
+        approval code of a device that logged in without a key (iPhone,
+        computer: `tailscale up --login-server=...` shows hskey-authreq-...):
+        `headscale auth register --user L`, then `nodes tag` for an office device
+  tag --node-id N --actor J [--json]
+        make a person's node an office device (tag:office-device)
+  expire-key --key-id K --actor J [--json]
+        expire an unused pre-auth key (access of a person taken away before the
+        key printed on the handover card was used)
   revoke --node-id N --actor J [--json]
         delete a node (never the server's own tag:server node) and drop its flows
   staff-set --file F --actor J [--json]
@@ -21,7 +34,7 @@ Ansible only (break-glass window):
   vendor-key --login v-X --actor J --json   one-time key for a vendor control machine
 
 Exit codes: 0 OK, 1 error, 2 bad arguments, 3 lock busy, 4 precondition,
-24 login or node does not exist.
+24 login or node does not exist, 26 approval code unknown or expired.
 """
 
 from __future__ import annotations
@@ -29,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -38,9 +52,12 @@ sys.path.insert(1, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..
 import legatto_net as ln  # noqa: E402
 
 EXIT_MISSING = 24
+EXIT_NO_REGISTRATION = 26
 STAFF_FILE = os.path.join(ln.TAILNET_DIR, "staff.json")
 LOCK = os.path.join(ln.RUN_DIR, "tailnet.lock")
 PREAUTH_TTL = "30m"  # contract: legatto_preauth_key_ttl
+PREAUTH_TTL_CARD = "24h"  # contract: legatto_preauth_key_ttl_card
+AUTH_ID_RE = re.compile(r"^hskey-authreq-[A-Za-z0-9_-]{24}$")  # Headscale 0.29 types.AuthID
 MAX_INPUT_BYTES = 65536
 SYSTEM_ACTOR = {"kind": "system", "id": "legatto-tailnet"}
 PROBE_STATE = os.path.join(ln.TAILNET_DIR, "probe.json")
@@ -90,12 +107,14 @@ def ensure_user(name: str, users: dict) -> str:
     return users[name]
 
 
-def create_key(args: list) -> dict:
-    doc = ln.headscale_json(["preauthkeys", "create", "--expiration", PREAUTH_TTL, *args])
+def create_key(args: list, ttl: str = PREAUTH_TTL) -> dict:
+    doc = ln.headscale_json(["preauthkeys", "create", "--expiration", ttl, *args])
     if not isinstance(doc, dict) or not doc.get("key"):
         raise ln.ToolError("headscale preauthkeys create: no key in output")
     expires = ln.ts_field(doc.get("expiration"))
-    return {"key": doc["key"], "expires_at": expires}
+    key_id = doc.get("id")
+    return {"key": doc["key"], "expires_at": expires,
+            "key_id": str(key_id) if key_id not in (None, "", 0, "0") else None}
 
 
 def drop_flows(node: dict) -> None:
@@ -139,24 +158,88 @@ def apply_policy(actor: dict) -> dict:
 def cmd_enroll(args: argparse.Namespace) -> dict:
     actor = ln.parse_actor(args.actor)
     server = login_server()
+    if args.login is not None and not ln.STAFF_RE.match(args.login):
+        raise ln.ToolError("--login must be a staff login", ln.EXIT_ARGS)
     with ln.FileLock(LOCK):
         if args.kind == "staff":
-            if not args.login or not ln.STAFF_RE.match(args.login):
+            if not args.login:
                 raise ln.ToolError("--login is required for --kind staff", ln.EXIT_ARGS)
             if args.login not in load_staff():
                 raise ln.ToolError(f"{args.login} is not on the staff list", EXIT_MISSING)
             user_id = ensure_user(args.login, ln.headscale_users())
-            key = create_key(["--user", user_id])
+            key = create_key(["--user", user_id], args.ttl)
             user, tags = args.login, []
         else:
-            if args.login:
-                raise ln.ToolError("--login is only valid for --kind staff", ln.EXIT_ARGS)
-            key = create_key(["--tags", ln.TAG_OFFICE])
+            key = create_key(["--tags", ln.TAG_OFFICE], args.ttl)
             user, tags = None, [ln.TAG_OFFICE]
-        ln.audit("device", "device.enroll", actor, {"kind": args.kind, "user": user, "tags": tags,
-                                                    "expires_at": key["expires_at"]})
-    return {"kind": args.kind, "user": user, "tags": tags, "key": key["key"], "expires_at": key["expires_at"],
-            "login_server": server}
+        ln.audit("device", "device.enroll", actor, {"kind": args.kind, "user": user, "tags": tags, "owner": args.login,
+                                                    "key_id": key["key_id"], "expires_at": key["expires_at"]})
+    return {"kind": args.kind, "user": user, "tags": tags, "key": key["key"], "key_id": key["key_id"],
+            "expires_at": key["expires_at"], "login_server": server, "owner": args.login}
+
+
+def tag_office(node_id: str) -> None:
+    ln.run(["headscale", "nodes", "tag", "--identifier", node_id, "--tags", ln.TAG_OFFICE])
+
+
+def cmd_approve(args: argparse.Namespace) -> dict:
+    """Web-auth registration (`tailscale up --login-server=...` without a key) approved by an office admin."""
+    actor = ln.parse_actor(args.actor)
+    if not AUTH_ID_RE.match(args.auth_id):
+        raise ln.ToolError("--auth-id must be hskey-authreq- followed by 24 characters", ln.EXIT_ARGS)
+    if not ln.STAFF_RE.match(args.login):
+        raise ln.ToolError("--login must be a staff login", ln.EXIT_ARGS)
+    with ln.FileLock(LOCK):
+        if args.login not in load_staff():
+            raise ln.ToolError(f"{args.login} is not on the staff list", EXIT_MISSING)
+        ensure_user(args.login, ln.headscale_users())
+        proc = ln.run(["headscale", "auth", "register", "--user", args.login, "--auth-id", args.auth_id,
+                       "--output", "json"], check=False)
+        if proc.returncode != 0:
+            # Unknown, expired or already used code: the device has to tap "Log in" again.
+            raise ln.ToolError(f"headscale auth register failed: {proc.stderr.strip()[-200:]}", EXIT_NO_REGISTRATION)
+        try:
+            raw = json.loads(proc.stdout or "null")
+        except ValueError as exc:
+            raise ln.ToolError("headscale auth register: unparsable JSON") from exc
+        if not isinstance(raw, dict) or raw.get("id") in (None, ""):
+            raise ln.ToolError("headscale auth register: no node in output")
+        node = ln.normalize_node(raw)
+        if args.kind == "office-device":
+            tag_office(node["id"])
+            node["tags"], node["user"] = [ln.TAG_OFFICE], "tagged-devices"
+        ln.audit("device", "device.enroll", actor, {"kind": args.kind, "method": "approve", "owner": args.login,
+                                                    "node_id": node["id"], "name": node["name"], "tags": node["tags"]})
+    return {"node_id": node["id"], "name": node["name"], "user": node["user"], "tags": node["tags"],
+            "kind": args.kind, "owner": args.login}
+
+
+def cmd_tag(args: argparse.Namespace) -> dict:
+    actor = ln.parse_actor(args.actor)
+    if not args.node_id.isdigit():
+        raise ln.ToolError("--node-id must be numeric", ln.EXIT_ARGS)
+    with ln.FileLock(LOCK):
+        node = next((n for n in ln.headscale_nodes() if n["id"] == args.node_id), None)
+        if node is None:
+            raise ln.ToolError(f"node {args.node_id} does not exist", EXIT_MISSING)
+        if ln.TAG_SERVER in node["tags"] or ln.VENDOR_RE.match(node["user"] or ""):
+            raise ln.ToolError("only staff devices can become office devices", ln.EXIT_ARGS)
+        changed = ln.TAG_OFFICE not in node["tags"]
+        if changed:
+            tag_office(node["id"])
+            ln.audit("device", "device.tag", actor, {"node_id": node["id"], "name": node["name"], "user": node["user"],
+                                                     "tags": [ln.TAG_OFFICE]})
+    return {"node_id": node["id"], "name": node["name"], "tags": [ln.TAG_OFFICE], "changed": changed}
+
+
+def cmd_expire_key(args: argparse.Namespace) -> dict:
+    actor = ln.parse_actor(args.actor)
+    if not args.key_id.isdigit():
+        raise ln.ToolError("--key-id must be numeric", ln.EXIT_ARGS)
+    with ln.FileLock(LOCK):
+        ln.run(["headscale", "preauthkeys", "expire", "--id", args.key_id])
+        ln.audit("device", "device.key_expire", actor, {"key_id": args.key_id})
+    return {"key_id": args.key_id, "expired": True}
 
 
 def cmd_vendor_key(args: argparse.Namespace) -> dict:
@@ -234,7 +317,7 @@ def cmd_nodes(_args: argparse.Namespace) -> dict:
     nodes = []
     for node in ln.headscale_nodes():
         nodes.append({k: node[k] for k in ("id", "name", "user", "tags", "ip4", "ip6", "online", "last_seen",
-                                            "expiry")})
+                                            "expiry", "auth_key_id")})
     nodes.sort(key=lambda n: int(n["id"]) if n["id"].isdigit() else 0)
     return {"nodes": nodes}
 
@@ -297,6 +380,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("enroll")
     p.add_argument("--kind", choices=("staff", "office-device"), required=True)
     p.add_argument("--login", default=None)
+    p.add_argument("--ttl", choices=(PREAUTH_TTL, PREAUTH_TTL_CARD), default=PREAUTH_TTL)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("approve")
+    p.add_argument("--auth-id", required=True)
+    p.add_argument("--login", required=True)
+    p.add_argument("--kind", choices=("staff", "office-device"), required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("expire-key")
+    p.add_argument("--key-id", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("tag")
+    p.add_argument("--node-id", required=True)
     p.add_argument("--actor", required=True)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("revoke")
@@ -327,7 +425,9 @@ def main(argv: list) -> int:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return ln.EXIT_ARGS if exc.code else ln.EXIT_OK
-    handlers = {"enroll": cmd_enroll, "revoke": cmd_revoke, "staff-set": cmd_staff_set, "nodes": cmd_nodes,
+    handlers = {"enroll": cmd_enroll, "approve": cmd_approve, "tag": cmd_tag, "expire-key": cmd_expire_key,
+                "revoke": cmd_revoke,
+                "staff-set": cmd_staff_set, "nodes": cmd_nodes,
                 "vendors-set": cmd_vendors_set, "vendor-key": cmd_vendor_key, "probe": cmd_probe}
     try:
         ln.require_root()

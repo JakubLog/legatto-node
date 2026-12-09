@@ -99,7 +99,7 @@ Z internetu na serwerze widać tylko Headscale: `443/tcp` (HTTPS i DERP), `3478/
 ### 3.1 Sieć i dostęp
 
 - **Firewall:** własna tabela nftables `inet legatto` z polityką drop. Nie korzysta z łańcucha `DOCKER-USER`; Docker zostaje przy backendzie iptables. Każda podmiana reguł idzie przez `legatto-fw-apply` z automatycznym wycofaniem po 120 s, jeśli nowe połączenie jej nie potwierdzi.
-- **Tailnet:** Headscale 0.29.8 na tym samym serwerze, własny DERP, MagicDNS w domenie `tn.<domena>`. Serwer jest węzłem z tagiem `tag:server` (Tailscale 1.106: WireGuard z hybrydą ML-KEM-768, gdy urządzenie też ma ≥ 1.106). Rejestracja urządzeń wyłącznie jednorazowymi kluczami pre-auth (ważność 30 min) z panelu biura. Rejestracja urządzenia wygasa po 180 dniach (`legatto_node_expiry`).
+- **Tailnet:** Headscale 0.29.8 na tym samym serwerze, własny DERP, MagicDNS w domenie `tn.<domena>`. Serwer jest węzłem z tagiem `tag:server` (Tailscale 1.106: WireGuard z hybrydą ML-KEM-768, gdy urządzenie też ma ≥ 1.106). Urządzenia rejestruje panel biura (Osoby): telefon z Androidem jednorazowym kluczem pre-auth (ważność 30 min, 24 h, gdy klucz jest wydrukowany na karcie do przekazania); iPhone i komputer kodem rejestracji `hskey-authreq-…`, który administrator zatwierdza w panelu (`headscale auth register --auth-id`). Klucz pre-auth dla komputera (30 min) powstaje tylko przy instalacji i z konsoli awaryjnej (`legatto-tailnet enroll`). Rejestracja urządzenia wygasa po 180 dniach (`legatto_node_expiry`).
 - **Polityka ACL** (`headscale/acl.hujson.j2`, renderowana na serwerze przez `legatto-policy`):
   - `group:staff` → `app` (IPv4 serwera, `tcp/443`);
   - `tag:office-device` → `app` i `admin` (IPv6 serwera, `tcp/443`);

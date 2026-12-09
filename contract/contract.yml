@@ -15,7 +15,7 @@
 # here; they live in legatto-offices/inventories/<slug>/ and are listed in
 # legatto_office_required_vars below.
 
-legatto_contract_version: 3
+legatto_contract_version: 4
 
 # --- Per-office input variables (defined in the office inventory) -----------
 legatto_office_required_vars:
@@ -91,7 +91,8 @@ legatto_acl_hosts:
   admin: "{{ legatto_ts_ip6 }}/128"
   ssh: "{{ legatto_ts_ip4 }}/32"
 legatto_derp_region_id: 999
-legatto_preauth_key_ttl: 30m
+legatto_preauth_key_ttl: 30m                # key enrolled on the spot (office console, verify)
+legatto_preauth_key_ttl_card: 24h           # key printed on a handover card (office console „Osoby”)
 legatto_node_expiry: 180d
 
 # --- Ports ---------------------------------------------------------------------------
@@ -261,6 +262,7 @@ legatto_paths:
   console_state: /var/lib/legatto/console    # 0750 root:legatto-console; written only by the executor
   console_users: /var/lib/legatto/console/users.json        # registry + scrypt hashes, 0640 root:legatto-console
   console_snapshot: /var/lib/legatto/console/snapshot.json  # tailnet nodes + staff list for the panel, 0640
+  console_people: /var/lib/legatto/console/people.json      # people registry (owner of every device), 0640
   console_auth: /var/lib/legatto/console-auth  # root-only: last accepted TOTP step per user
   console_totp_seeds: /etc/legatto/secrets/console-totp
   recovery_password: /etc/legatto/secrets/recovery-password  # 0400 root; generated on the server (R10)
@@ -431,13 +433,9 @@ legatto_requests:
     - update.reject
     - update.rollback
     - update.autosecurity
-    - device.enroll
     - device.revoke
-    - staff.set
     - features.set
     - recovery.generate
-    - console.user.add
-    - console.user.remove
     - console.user.reset_totp
     - console.user.password
     - console.login
@@ -449,7 +447,16 @@ legatto_requests:
     - lockdown.disable                       # lift the temporary lockdown: legatto-lockdown disable
     - lockdown.blackbox                      # black box (irreversible from the office side): legatto-lockdown blackbox
     - export.start                           # full server export: legatto-export start --id <request id>
-    - crm.first_account                      # first CRM account (posel), one-time link: legatto-stack crm-first-account
+    - person.add                             # people (office console „Osoby”): CRM account + tailnet + panel at once
+    - person.import                          # registry entry for a person from before contract 4
+    - person.crm_create                      # CRM account for a registered person without one
+    - person.crm_link                        # new one-time CRM link (invite or recovery)
+    - person.role.set                        # administrator | pracownik | asystent
+    - person.device.key                      # one-time pre-auth key for a person's device
+    - person.device.approve                  # approval code (auth-id) of a person's iPhone or computer
+    - person.device.assign                   # owner of a device enrolled before contract 4
+    - person.revoke                          # devices | all | pause
+    - person.resume                          # end of a pause
   setup_code_ttl_hours: 24
   console_emergency_login: awaryjny          # reserved; managed only by legatto-recovery-pack (R10)
 

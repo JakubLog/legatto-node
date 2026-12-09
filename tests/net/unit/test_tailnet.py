@@ -39,6 +39,59 @@ class TailnetTest(ToolTestCase):
         self.assertEqual(entry["event"], "device.enroll")
         self.assertNotIn(out["key"], json.dumps(entry))
 
+    def test_enroll_card_ttl_and_owner(self) -> None:
+        proc = self.run_tool("legatto-tailnet", "enroll", "--kind", "office-device", "--login", "anna", "--ttl", "24h",
+                             "--actor", OFFICE, "--json")
+        self.assert_ok(proc)
+        out = json.loads(proc.stdout)
+        self.assertEqual((out["owner"], out["key_id"], out["tags"]), ("anna", "1", ["tag:office-device"]))
+        create = [c for c in self.calls("headscale") if c["argv"][:2] == ["preauthkeys", "create"]][0]["argv"]
+        self.assertEqual(create[create.index("--expiration") + 1], "24h")
+        entry = self.audit_entries()[-1]
+        self.assertEqual((entry["params"]["owner"], entry["params"]["key_id"]), ("anna", "1"))
+        self.assertEqual(self.run_tool("legatto-tailnet", "enroll", "--kind", "staff", "--login", "anna", "--ttl",
+                                       "7d", "--actor", OFFICE).returncode, 2)
+
+    def test_approve_registers_and_tags(self) -> None:
+        self.set_fake({"pending_auth": {"hskey-authreq-" + "a" * 24: "iPhone Anny",
+                                        "hskey-authreq-" + "b" * 24: "MacBook"}})
+        proc = self.run_tool("legatto-tailnet", "approve", "--auth-id", "hskey-authreq-" + "a" * 24, "--login", "anna",
+                             "--kind", "staff", "--actor", OFFICE, "--json")
+        self.assert_ok(proc)
+        out = json.loads(proc.stdout)
+        self.assertEqual((out["node_id"], out["name"], out["user"], out["tags"]), ("5", "iPhone Anny", "anna", []))
+        proc = self.run_tool("legatto-tailnet", "approve", "--auth-id", "hskey-authreq-" + "b" * 24, "--login", "anna",
+                             "--kind", "office-device", "--actor", OFFICE, "--json")
+        self.assert_ok(proc)
+        self.assertEqual(json.loads(proc.stdout)["tags"], ["tag:office-device"])
+        tagged = [n for n in self.fake()["nodes"] if n["id"] == 6][0]
+        self.assertEqual((tagged["tags"], tagged["user"]["name"]), (["tag:office-device"], "tagged-devices"))
+        self.assertEqual(self.audit_entries()[-1]["params"]["method"], "approve")
+        # used, unknown or malformed code; login not on the staff list
+        for auth_id, login, code in (("hskey-authreq-" + "a" * 24, "anna", 26), ("hskey-authreq-" + "c" * 24, "anna", 26),
+                                     ("hskey-authreq-short", "anna", 2), ("hskey-authreq-" + "a" * 24, "ewa", 24)):
+            with self.subTest(auth_id=auth_id, login=login):
+                proc = self.run_tool("legatto-tailnet", "approve", "--auth-id", auth_id, "--login", login,
+                                     "--kind", "staff", "--actor", OFFICE)
+                self.assertEqual(proc.returncode, code)
+
+    def test_tag_makes_an_office_device(self) -> None:
+        proc = self.run_tool("legatto-tailnet", "tag", "--node-id", "2", "--actor", OFFICE, "--json")
+        self.assert_ok(proc)
+        self.assertTrue(json.loads(proc.stdout)["changed"])
+        self.assertEqual(self.events()[-1], "device.tag")
+        for node_id, code in (("1", 2), ("4", 2), ("77", 24)):
+            with self.subTest(node_id=node_id):
+                self.assertEqual(self.run_tool("legatto-tailnet", "tag", "--node-id", node_id, "--actor", OFFICE)
+                                 .returncode, code)
+
+    def test_expire_key(self) -> None:
+        proc = self.run_tool("legatto-tailnet", "expire-key", "--key-id", "7", "--actor", OFFICE, "--json")
+        self.assert_ok(proc)
+        self.assertEqual(self.fake()["keys_expired"], ["7"])
+        self.assertEqual(self.events()[-1], "device.key_expire")
+        self.assertEqual(self.run_tool("legatto-tailnet", "expire-key", "--key-id", "x", "--actor", OFFICE).returncode, 2)
+
     def test_enroll_unknown_staff_exit_24(self) -> None:
         proc = self.run_tool("legatto-tailnet", "enroll", "--kind", "staff", "--login", "ewa", "--actor", OFFICE)
         self.assertEqual(proc.returncode, 24)
@@ -106,7 +159,8 @@ class TailnetTest(ToolTestCase):
         nodes = json.loads(proc.stdout)["nodes"]
         self.assertEqual([n["id"] for n in nodes], ["1", "2", "3", "4"])
         self.assertEqual(set(nodes[0]), {"id", "name", "user", "tags", "ip4", "ip6", "online", "last_seen",
-                                         "expiry"})
+                                         "expiry", "auth_key_id"})
+        self.assertIsNone(nodes[0]["auth_key_id"])
         self.assertEqual((nodes[2]["ip4"], nodes[2]["ip6"]), ("100.64.0.3", "fd7a:115c:a1e0::3"))
         self.assertIsNone(nodes[1]["expiry"])
 

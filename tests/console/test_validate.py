@@ -9,6 +9,10 @@ from legatto_console.validate import Invalid
 SHA = "4b1e" + "0" * 60
 GOOD_HASH = crypto.scrypt_hash("long enough password")
 PERSON = {"name": "Anna Nowak", "email": "anna@example.pl", "phone": "+48 600 100 200"}
+UUID = "6b1f0000-0000-4000-8000-000000000001"
+AUTH_ID = "hskey-authreq-" + "AbCd_-12" * 3
+ADD = {"login": "anna.nowak", "full_name": "Anna Nowak", "email": "anna@example.pl", "role": "pracownik",
+       "panel": False, "device": "android", "device_label": "", "key_ttl": "30m", "send_email": False}
 
 VALID = {
     "breakglass.enable": [{"hours": 1, "reason": "Aktualizacja systemu"}, {"hours": 8, "reason": "x" * 500}],
@@ -22,9 +26,7 @@ VALID = {
                                                                      "reason": "Nie teraz"}],
     "update.rollback": [{}, {"to": "1.4.2"}],
     "update.autosecurity": [{"enabled": True}, {"enabled": False}],
-    "device.enroll": [{"kind": "office-device"}, {"kind": "staff", "login": "anna.nowak"}],
     "device.revoke": [{"node_id": "12"}],
-    "staff.set": [{"staff": []}, {"staff": ["anna.nowak", "jan-kowalski", "ab"]}],
     "features.set": [{"feature": "ai", "enabled": True, "ai_providers": ["anthropic"]},
                      {"feature": "ai", "enabled": False}, {"feature": "hibp", "enabled": False},
                      {"feature": "newsletter", "enabled": True, "newsletter_providers": ["getresponse", "resend"]},
@@ -32,8 +34,6 @@ VALID = {
                      {"feature": "ics", "enabled": True, "ics_hosts": ["kalendarz.example.pl"]},
                      {"feature": "ics", "enabled": False}],
     "recovery.generate": [{}],
-    "console.user.add": [{"login": "anna.nowak", "display_name": "Anna Nowak"}],
-    "console.user.remove": [{"login": "anna.nowak"}],
     "console.user.reset_totp": [{"login": "anna.nowak"}],
     "console.user.password": [{"login": "anna.nowak", "scrypt": GOOD_HASH}],
     "console.login": [{}],
@@ -46,8 +46,22 @@ VALID = {
     "lockdown.disable": [{}, {"reason": ""}, {"reason": "Zagrożenie minęło"}],
     "lockdown.blackbox": [{"office": "kowalski", "reason": "Atak w toku na serwer"}],
     "export.start": [{}],
-    "crm.first_account": [{"email": "posel@example.pl", "full_name": "Jan Kowalski"},
-                          {"email": "-x@sejm.gov.pl", "full_name": "-" + "x" * 199}],
+    "person.add": [ADD, {**ADD, "role": "administrator", "panel": True, "device": "iphone", "key_ttl": "24h"},
+                   {**ADD, "role": "posel", "panel": False, "device": "none", "device_label": "telefon służbowy",
+                    "send_email": True},
+                   {**ADD, "email": "-x@sejm.gov.pl", "full_name": "-" + "x" * 199}],
+    "person.import": [{"login": "anna.nowak", "full_name": "Anna Nowak", "crm_id": ""},
+                      {"login": "anna.nowak", "full_name": "Anna Nowak", "crm_id": UUID}],
+    "person.crm_create": [{"login": "anna.nowak", "email": "anna@example.pl", "send_email": False}],
+    "person.crm_link": [{"login": "anna.nowak", "send_email": True}],
+    "person.role.set": [{"login": "anna.nowak", "role": "asystent"}, {"login": "anna.nowak", "role": "administrator"}],
+    "person.device.key": [{"login": "anna.nowak", "device": "android", "device_label": "", "key_ttl": "30m"},
+                          {"login": "anna.nowak", "device": "computer", "device_label": "Laptop", "key_ttl": "24h"}],
+    "person.device.approve": [{"login": "anna.nowak", "auth_id": AUTH_ID, "device": "iphone", "device_label": ""}],
+    "person.device.assign": [{"login": "anna.nowak", "node_id": "7"}],
+    "person.revoke": [{"login": "anna.nowak", "mode": "all"}, {"login": "anna.nowak", "mode": "pause"},
+                      {"login": "anna.nowak", "mode": "devices", "node_ids": ["3", "12"]}],
+    "person.resume": [{"login": "anna.nowak"}],
 }
 
 INVALID = {
@@ -69,11 +83,7 @@ INVALID = {
                                                                         "reason": "x" * 501}],
     "update.rollback": [{"to": "latest"}, {"to": ""}, {"version": "1.0.0"}],
     "update.autosecurity": [{"enabled": "true"}, {"enabled": 1}, {}],
-    "device.enroll": [{"kind": "vendor"}, {"kind": "staff"}, {"kind": "office-device", "login": "anna"},
-                      {"kind": "staff", "login": "Anna"}, {"kind": "staff", "login": "a"}],
     "device.revoke": [{"node_id": 12}, {"node_id": "0"}, {"node_id": "1; rm"}, {}],
-    "staff.set": [{"staff": "anna"}, {"staff": ["anna", "anna"]}, {"staff": ["Anna"]}, {"staff": ["x" * 42]},
-                  {"staff": ["a" + str(i) for i in range(201)]}],
     "features.set": [{"feature": "tracking", "enabled": True}, {"feature": "ai", "enabled": "yes"},
                      {"feature": "getresponse", "enabled": True},
                      {"feature": "ai", "enabled": True}, {"feature": "ai", "enabled": True, "ai_providers": []},
@@ -91,10 +101,7 @@ INVALID = {
                      {"feature": "ics", "enabled": True, "ics_hosts": ["*.example.pl"]},
                      {"feature": "ics", "enabled": True, "ics_hosts": ["a.example.pl", "a.example.pl"]}],
     "recovery.generate": [{"x": 1}],
-    "console.user.add": [{"login": contract.EMERGENCY_LOGIN, "display_name": "Ktoś"},
-                         {"login": "anna", "display_name": "A"}, {"login": "anna"}],
-    "console.user.remove": [{"login": contract.EMERGENCY_LOGIN}, {"login": "../etc"}],
-    "console.user.reset_totp": [{"login": contract.EMERGENCY_LOGIN}],
+    "console.user.reset_totp": [{"login": contract.EMERGENCY_LOGIN}, {"login": "../etc"}],
     "console.user.password": [{"login": "anna", "scrypt": crypto.scrypt_hash("x", n=2 ** 14)},
                               {"login": "anna", "scrypt": "plaintext"},
                               {"login": contract.EMERGENCY_LOGIN, "scrypt": GOOD_HASH}],
@@ -113,12 +120,31 @@ INVALID = {
                           {"office": "../etc", "reason": "Atak w toku na serwer"},
                           {"office": "kowalski", "reason": "krótko"}],
     "export.start": [{"id": "01JDQ4Z6M3X8Y2K7T5R9W0A1BC"}],
-    "crm.first_account": [{}, {"email": "posel@example.pl"}, {"email": "Posel@example.pl", "full_name": "Jan Kowalski"},
-                          {"email": "posel@localhost", "full_name": "Jan Kowalski"},
-                          {"email": "posel@example.pl", "full_name": "J"},
-                          {"email": "posel@example.pl", "full_name": "x" * 201},
-                          {"email": "posel@example.pl", "full_name": "Jan\nKowalski"},
-                          {"email": "posel@example.pl", "full_name": "Jan Kowalski", "role": "administrator"}],
+    "person.add": [{**ADD, "role": "szef"}, {**ADD, "role": "administrator"}, {**ADD, "role": "pracownik", "panel": True},
+                   {**ADD, "login": contract.EMERGENCY_LOGIN}, {**ADD, "login": "v-jan"}, {**ADD, "login": "Anna"},
+                   {**ADD, "email": "Anna@example.pl"}, {**ADD, "email": "anna@localhost"}, {**ADD, "full_name": "A"},
+                   {**ADD, "full_name": "Anna\nNowak"}, {**ADD, "device": "nokia"}, {**ADD, "key_ttl": "7d"},
+                   {**ADD, "device_label": "x" * 41}, {**ADD, "send_email": "1"}, {**ADD, "extra": 1},
+                   {k: v for k, v in ADD.items() if k != "panel"}],
+    "person.import": [{"login": "anna", "full_name": "Anna Nowak"}, {"login": "anna", "full_name": "Anna", "crm_id": "1"},
+                      {"login": "awaryjny", "full_name": "Anna", "crm_id": ""}],
+    "person.crm_create": [{"login": "anna", "email": "ANNA@example.pl", "send_email": False},
+                          {"login": "anna", "email": "anna@example.pl"}],
+    "person.crm_link": [{"login": "anna"}, {"login": "anna", "send_email": "yes"}],
+    "person.role.set": [{"login": "anna", "role": "posel"}, {"login": "anna", "role": "szef"}, {"login": "anna"}],
+    "person.device.key": [{"login": "anna", "device": "iphone", "device_label": "", "key_ttl": "30m"},
+                          {"login": "anna", "device": "android", "device_label": "", "key_ttl": "1h"}],
+    "person.device.approve": [{"login": "anna", "auth_id": "hskey-authreq-short", "device": "iphone", "device_label": ""},
+                              {"login": "anna", "auth_id": AUTH_ID.upper() + "x", "device": "iphone",
+                               "device_label": ""},
+                              {"login": "anna", "auth_id": "nodekey:" + "a" * 24, "device": "iphone", "device_label": ""},
+                              {"login": "anna", "auth_id": AUTH_ID, "device": "tablet", "device_label": ""}],
+    "person.device.assign": [{"login": "anna", "node_id": "0"}, {"login": "anna"}],
+    "person.revoke": [{"login": "anna", "mode": "delete"}, {"login": "anna", "mode": "devices"},
+                      {"login": "anna", "mode": "devices", "node_ids": []},
+                      {"login": "anna", "mode": "devices", "node_ids": ["x"]},
+                      {"login": "anna", "mode": "all", "node_ids": ["3"]}],
+    "person.resume": [{}, {"login": "v-jan"}],
 }
 
 
@@ -147,7 +173,8 @@ class RequestTypes(unittest.TestCase):
             validate.params_for("recovery.generate", [])
 
     def test_normalisation(self):
-        self.assertEqual(validate.params_for("staff.set", {"staff": ["b.b", "a.a"]}), {"staff": ["a.a", "b.b"]})
+        self.assertEqual(validate.params_for("person.revoke", {"login": "anna", "mode": "devices",
+                                                               "node_ids": ["12", "3", "3"]})["node_ids"], ["3", "12"])
         self.assertEqual(validate.params_for("breakglass.disable", {}), {"reason": ""})
         approve = {"release": "1.5.0", "manifest_sha256": SHA}
         self.assertEqual(validate.params_for("features.set", {"feature": "ai", "enabled": True,
@@ -158,6 +185,23 @@ class RequestTypes(unittest.TestCase):
         self.assertEqual(validate.params_for("update.approve", {**approve, "install_now": True}),
                          {**approve, "install_now": True})
         self.assertEqual(validate.params_for("update.approve", {**approve, "install_now": False}), approve)
+
+
+class PeopleHelpers(unittest.TestCase):
+    def test_login_from_name(self):
+        self.assertEqual(validate.login_from_name("Katarzyna Mazur-Żółć"), "katarzyna.mazur-zolc")
+        self.assertEqual(validate.login_from_name("  Łukasz   Wójcik "), "lukasz.wojcik")
+        self.assertEqual(validate.login_from_name("Ü"), "")
+        self.assertTrue(validate.LOGIN_RE.fullmatch(validate.login_from_name("Jan " + "x" * 80)))
+
+    def test_auth_id_from_text(self):
+        for text in (AUTH_ID, f"  {AUTH_ID}\n", f"https://vpn.example.pl/register/{AUTH_ID}", AUTH_ID[-24:],
+                     f"headscale auth register --auth-id {AUTH_ID} --user USERNAME"):
+            with self.subTest(text=text):
+                self.assertEqual(validate.auth_id_from_text(text), AUTH_ID)
+        for text in ("", "1234", "hskey-authreq-" + "a" * 23, AUTH_ID + "x"):
+            with self.subTest(text=text), self.assertRaises(Invalid):
+                validate.auth_id_from_text(text)
 
 
 class Envelope(unittest.TestCase):

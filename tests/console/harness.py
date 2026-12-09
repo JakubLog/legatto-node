@@ -65,12 +65,14 @@ class ServerTree:
             self.install_fake(contract.tool(name))
         self.install_fake(self.p(contract.TAILSCALE))
         self.write_json("/fake/whois.json", {
-            OFFICE_IP: {"ComputedName": "biuro-laptop", "Name": "biuro-laptop.tn.example.", "Tags": ["tag:office-device"]},
+            OFFICE_IP: {"ID": 5, "ComputedName": "biuro-laptop", "Name": "biuro-laptop.tn.example.",
+                        "Tags": ["tag:office-device"]},
             STAFF_IP: {"ComputedName": "anna-telefon", "Name": "anna-telefon.tn.example.", "Tags": []},
         })
         with open(self._mk(contract.OFFICE_ENV), "w", encoding="utf-8") as handle:
             handle.write(f"LEGATTO_SLUG=example\nLEGATTO_OFFICE_TITLE=Biuro testowe\n"
-                         f"LEGATTO_HOST_ADMIN={ADMIN_HOST}\nLEGATTO_TZ=Europe/Warsaw\n")
+                         f"LEGATTO_HOST_ADMIN={ADMIN_HOST}\nLEGATTO_HOST_VPN=vpn.legatto-example.example\n"
+                         "LEGATTO_TZ=Europe/Warsaw\n")
         self.write_json(contract.FEATURES, {"v": 2, "updated_at": "2026-11-21T00:00:00Z",
                                             "features": {n: n == "hibp" for n in contract.FEATURE_NAMES},
                                             "ics_hosts": [], "ai_providers": [], "newsletter_providers": []},

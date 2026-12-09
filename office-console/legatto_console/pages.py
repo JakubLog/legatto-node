@@ -2,77 +2,27 @@
 
 from __future__ import annotations
 
-import html
 from typing import Any, Iterable
 
-from . import contract, qr, validate
-from .assets import CSS, JS  # noqa: F401 - served by web.py
-
-BASE = "/console"
-
-
-def h(value: Any) -> str:
-    return html.escape("" if value is None else str(value), quote=True)
-
-
-class Markup(str):
-    """Pre-escaped HTML fragment."""
-
-
-# Lucide icon paths (MIT), drawn with stroke="currentColor".
-ICONS = {
-    "home": '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/>',
-    "shield": '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
-    "alert": '<path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4"/>'
-             '<path d="M12 17h.01"/>',
-    "package": '<path d="m7.5 4.3 9 5.2"/><path d="M21 8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 '
-               '1.7l7 4a2 2 0 0 0 2 0l7-4a2 2 0 0 0 1-1.7Z"/><path d="M3.3 7 12 12l8.7-5"/><path d="M12 22V12"/>',
-    "key": '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
-    "toggle": '<rect x="2" y="6" width="20" height="12" rx="6"/><circle cx="16" cy="12" r="2"/>',
-    "devices": '<rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/>',
-    "users": '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>'
-             '<path d="M22 21v-2a4 4 0 0 0-3-3.9"/><path d="M16 3.1a4 4 0 0 1 0 7.8"/>',
-    "phone": '<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 '
-             '0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 '
-             '2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z"/>',
-    "lifebuoy": '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><path d="m4.9 4.9 4.3 4.3"/>'
-                '<path d="m14.8 14.8 4.3 4.3"/><path d="m14.8 9.2 4.3-4.3"/><path d="m4.9 19.1 4.3-4.3"/>',
-    "download": '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
-    "wrench": '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 '
-              '1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9l-3.8 3.8z"/>',
-    "external": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 '
-                '2-2h6"/>',
-    "logout": '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
-    "menu": '<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/>',
-    "check": '<path d="M20 6 9 17l-5-5"/>',
-    "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
-    "lock": '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
-    "sparkles": '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 '
-                '1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>',
-}
-
-
-def icon(name: str) -> str:
-    return f'<svg class="i" viewBox="0 0 24 24" aria-hidden="true">{ICONS[name]}</svg>'
-
+from . import contract, people, qr, validate
+from .htmlkit import BASE, Markup, h, icon, plural
+from .pages_people import PeopleViews
 
 NAV = (
-    ("Biuro", (("", "Pulpit", "home"), ("bezpieczenstwo", "Bezpieczeństwo", "shield"))),
-    ("Serwer", (("wydania", "Wydania", "package"), ("funkcje", "Funkcje", "toggle"),
+    ("Biuro", (("", "Pulpit", "home"), ("osoby", "Osoby", "users"))),
+    ("Ochrona", (("bezpieczenstwo", "Bezpieczeństwo", "shield"), ("odzyskiwanie", "Kopia i odzyskiwanie", "lifebuoy"))),
+    ("Serwer", (("aktualizacje", "Aktualizacje", "package"), ("funkcje", "Funkcje", "toggle"),
                 ("dostep", "Dostęp serwisowy", "wrench"))),
-    ("Ludzie", (("urzadzenia", "Urządzenia", "devices"), ("konta", "Konta panelu", "users"),
-                ("kontakty", "Kontakty incydentów", "phone"))),
-    ("Dane", (("odzyskiwanie", "Pakiet odzyskiwania", "lifebuoy"), ("eksport", "Eksport danych", "download"))),
 )
 
 ONBOARDING_STEPS = (
     ("witaj", "Start"),
     ("kontakty", "Kontakty"),
-    ("crm", "Konto CRM"),
-    ("ustawienia", "Ustawienia domyślne"),
-    ("zespol", "Zespół i urządzenia"),
+    ("posel", "Konto Posła"),
     ("odzyskiwanie", "Pakiet odzyskiwania"),
-    ("koniec", "Podsumowanie"),
+    ("ustawienia", "Ustawienia"),
+    ("zespol", "Zespół"),
+    ("koniec", "Gotowe"),
 )
 
 RECOVERY_STEPS = ("Informacja", "Kod TOTP", "Hasło i pliki", "Potwierdzenie", "Gotowe")
@@ -122,17 +72,19 @@ LOCKDOWN_MODE = {"normal": ("normalna praca", "ok"), "lockdown": ("BLOKADA TYMCZ
                  "blackbox": ("CZARNA SKRZYNKA", "bad")}
 REQUEST_LABELS = {
     "breakglass.enable": "Otwarcie dostępu serwisowego", "breakglass.disable": "Zamknięcie dostępu serwisowego",
-    "update.approve": "Zatwierdzenie wydania", "update.reject": "Odrzucenie wydania",
-    "update.rollback": "Wycofanie wydania", "update.autosecurity": "Automatyczne poprawki bezpieczeństwa",
-    "device.enroll": "Rejestracja urządzenia", "device.revoke": "Usunięcie urządzenia",
-    "staff.set": "Lista personelu", "features.set": "Zmiana funkcji", "recovery.generate": "Pakiet odzyskiwania",
-    "console.user.add": "Nowe konto panelu", "console.user.remove": "Usunięcie konta panelu",
-    "console.user.reset_totp": "Nowy kod TOTP", "console.user.password": "Zmiana hasła",
-    "console.login": "Logowanie", "contacts.set": "Kontakty incydentów", "console.setup": "Pierwsze konto panelu",
-    "console.onboarding": "Pierwsza konfiguracja", "recovery.confirm": "Potwierdzenie pakietu odzyskiwania",
-    "lockdown.enable": "Blokada tymczasowa", "lockdown.disable": "Zdjęcie blokady tymczasowej",
-    "lockdown.blackbox": "Czarna skrzynka", "export.start": "Eksport danych",
-    "crm.first_account": "Pierwsze konto CRM",
+    "update.approve": "Zatwierdzenie aktualizacji", "update.reject": "Odrzucenie aktualizacji",
+    "update.rollback": "Wycofanie aktualizacji", "update.autosecurity": "Automatyczne poprawki bezpieczeństwa",
+    "device.revoke": "Odłączenie urządzenia", "features.set": "Zmiana funkcji",
+    "recovery.generate": "Pakiet odzyskiwania", "console.user.reset_totp": "Nowy kod do aplikacji",
+    "console.user.password": "Hasło do panelu", "console.login": "Logowanie", "contacts.set": "Kogo powiadomić",
+    "console.setup": "Pierwsze konto panelu", "console.onboarding": "Pierwsza konfiguracja",
+    "recovery.confirm": "Potwierdzenie pakietu odzyskiwania", "lockdown.enable": "Blokada tymczasowa",
+    "lockdown.disable": "Zdjęcie blokady tymczasowej", "lockdown.blackbox": "Czarna skrzynka",
+    "export.start": "Eksport danych", "person.add": "Dodaj osobę", "person.import": "Połącz z osobą",
+    "person.crm_create": "Konto w CRM", "person.crm_link": "Nowy link do CRM", "person.role.set": "Zmiana roli",
+    "person.device.key": "Klucz urządzenia", "person.device.approve": "Zatwierdzenie urządzenia",
+    "person.device.assign": "Przypisanie urządzenia", "person.revoke": "Odbieranie dostępu",
+    "person.resume": "Koniec przerwy",
 }
 STATUS_LABELS = {"update": "Aktualizacje", "breakglass": "Dostęp serwisowy", "backup": "Kopia bazy (pg_dump)",
                  "restore-test": "Test odtworzenia", "intake": "Formularz strony", "publish": "Publikacja strony",
@@ -141,13 +93,13 @@ STATUS_LABELS = {"update": "Aktualizacje", "breakglass": "Dostęp serwisowy", "b
                  "export": "Eksport danych", "tailnet": "Urządzenia biura w sieci"}
 
 
-class View:
+class View(PeopleViews):
     """Per-request rendering context."""
 
     def __init__(self, tz: str, title: str, user: str | None = None, display_name: str | None = None,
                  csrf: str | None = None, flash: Iterable[tuple[str, str]] = (), *, crm_url: str | None = None,
                  lockdown: dict | None = None, onboarding_done: bool = True, idle_seconds: int = 0,
-                 crm_needed: bool = False):
+                 alerts: dict | None = None, role_label: str = ""):
         self.tz = tz
         self.title = title
         self.user = user
@@ -158,7 +110,10 @@ class View:
         self.lockdown = lockdown if isinstance(lockdown, dict) else {}
         self.onboarding_done = onboarding_done
         self.idle_seconds = idle_seconds
-        self.crm_needed = crm_needed  # the CRM has no Poseł/Administrator yet: first-account page in the menu
+        # Menu dots and the red banner: recovery_missing (no confirmed recovery pack), people_waiting
+        # (something in „Osoby” waits for the admin), release_waiting (a release waits for a decision).
+        self.alerts = alerts or {}
+        self.role_label = role_label
         self._seq = 0
 
     def uid(self, base: str) -> str:
@@ -200,20 +155,25 @@ class View:
         parts = []
         for group, links in NAV:
             parts.append(f'<div class="group">{h(group)}</div>')
-            if group == "Ludzie" and self.crm_needed:
-                links = (("konto-crm", "Pierwsze konto CRM", "users"),) + links
             for slug, label, ico in links:
                 cls = ["active"] if slug == active else []
                 dot = ""
-                if slug == "bezpieczenstwo":
+                if slug == "bezpieczenstwo" and mode in ("lockdown", "blackbox"):
                     cls.append("alarm")
-                    if mode in ("lockdown", "blackbox"):
-                        dot = '<span class="dot" aria-label="blokada aktywna"></span>'
+                    dot = '<span class="dot bad" title="blokada aktywna"></span>'
+                elif slug == "odzyskiwanie" and self.alerts.get("recovery_missing"):
+                    cls.append("alarm")
+                    dot = '<span class="dot bad" title="brak pakietu odzyskiwania"></span>'
+                elif slug == "osoby" and self.alerts.get("people_waiting"):
+                    dot = f'<span class="dot" title="{h(self.alerts["people_waiting"])} — czeka na Ciebie"></span>'
+                elif slug == "aktualizacje" and self.alerts.get("release_waiting"):
+                    dot = '<span class="dot" title="aktualizacja czeka na decyzję"></span>'
                 current = ' aria-current="page"' if slug == active else ""
                 parts.append(f'<a href="{BASE}/{slug}" class="{" ".join(cls)}"{current}>{icon(ico)}{h(label)}{dot}</a>')
         return '<nav class="nav" aria-label="Menu">' + "".join(parts) + "</nav>"
 
-    def page(self, title: str, body: str, active: str | None = None, intro: str = "", actions: str = "") -> str:
+    def page(self, title: str, body: str, active: str | None = None, intro: str = "", actions: str = "",
+             heading: bool = True) -> str:
         if not self.user:
             return self.single(title, body)
         initials = "".join(part[0] for part in (self.display_name or self.user).split()[:2]).upper() or "?"
@@ -226,10 +186,12 @@ class View:
                      '<input type="hidden" name="powod" value="bezczynnosc"></form>'
                      '<div class="idle-toast" id="idle-toast" role="alert" hidden><span id="idle-toast-text"></span>'
                      '<button type="button" class="small secondary" id="idle-stay">Zostań zalogowany</button></div>')
+        account = (f'<a class="btn ghost small block" href="{BASE}/moje-konto">{icon("key")}Moje konto (hasło, kod)</a>'
+                   if self.onboarding_done else "")
         sidebar = (f'<aside class="sidebar" id="sidebar">{self.brand(BASE + "/")}{self.nav(active)}'
                    f'<div class="sidebar-foot">{crm}<div class="who"><span class="avatar" aria-hidden="true">'
                    f'{h(initials)}</span><span><b>{h(self.display_name or self.user)}</b>'
-                   f'<small>{h(self.user)}</small></span></div>{logout}</div></aside>')
+                   f'<small>{h(self.role_label or self.user)}</small></span></div>{account}{logout}</div></aside>')
         mobilebar = ('<div class="mobilebar"><label for="nav-toggle" class="menu" aria-label="Otwórz menu">'
                      f'{icon("menu")}</label>{self.brand(BASE + "/")}'
                      + (f'<a class="btn secondary small" href="{h(self.crm_url)}" target="_blank" '
@@ -241,9 +203,13 @@ class View:
             banner = (f'<div class="banner" role="alert"><span>{icon("lock")} Blokada tymczasowa od '
                       f'{self.t(self.lockdown.get("since"))}: CRM jest zamknięty dla wszystkich.</span>'
                       f'<a href="{BASE}/bezpieczenstwo">Zarządzaj blokadą</a></div>')
+        if self.alerts.get("recovery_missing") and self.onboarding_done:
+            banner += (f'<div class="banner" role="alert"><span>{icon("alert")} Pakiet odzyskiwania nie jest '
+                       "zapisany. Bez niego biuro straci dostęp po awarii albo zgubieniu telefonów.</span>"
+                       f'<a href="{BASE}/odzyskiwanie/pakiet">Zapisz pakiet teraz →</a></div>')
         head_html = (f'<div class="page-head"><div><h1>{h(title)}</h1>'
                      + (f"<p>{intro}</p>" if intro else "") + "</div>"
-                     + (f'<div class="row-actions">{actions}</div>' if actions else "") + "</div>")
+                     + (f'<div class="row-actions">{actions}</div>' if actions else "") + "</div>") if heading else ""
         idle_attrs = (f' data-idle="{self.idle_seconds}" data-ping="{BASE}/ping"' if self.idle_seconds else "")
         return (self.head(title) + f"<body{idle_attrs}>"
                 '<input type="checkbox" id="nav-toggle" aria-hidden="true" tabindex="-1">'
@@ -386,9 +352,9 @@ class View:
             "</form></div>")
         return self.single("Pierwsze konto panelu", body)
 
-    def password(self, forced: bool) -> str:
-        intro = (f'<div class="flash info">{icon("info")}<div>Hasło ustawił inny administrator. Ustaw własne hasło, '
-                 "aby korzystać z panelu.</div></div>" if forced else "")
+    def my_account(self, forced: bool) -> str:
+        intro = (f'<div class="flash info">{icon("info")}<div>Hasło startowe ustawił inny administrator. Ustaw własne '
+                 "hasło, aby korzystać z panelu. Wymyśl inne niż do CRM.</div></div>" if forced else "")
         inner = ('<div class="field"><label for="current">Obecne hasło</label><input id="current" name="current" '
                  'type="password" required maxlength="256" autocomplete="current-password"></div>'
                  '<div class="field"><label for="new">Nowe hasło</label><input id="new" name="new" '
@@ -396,36 +362,72 @@ class View:
                  '<p class="hint">Co najmniej 12 znaków.</p></div>'
                  '<div class="field"><label for="new2">Powtórz nowe hasło</label><input id="new2" name="new2" '
                  'type="password" required minlength="12" maxlength="256" autocomplete="new-password"></div>')
-        return self.page("Zmiana hasła", intro + '<div class="card">' + self.form("haslo", inner, "Zmień hasło") + "</div>",
-                         active="konta")
+        body = (intro + '<div class="card"><h2>Hasło do panelu</h2>'
+                + self.form("moje-konto/haslo", inner, "Zmień hasło", busy="Zapisywanie…") + "</div>")
+        if not forced:
+            body += ('<div class="card"><h2>Kod z aplikacji uwierzytelniającej</h2>'
+                     "<p>Nowy telefon albo nowa aplikacja? Wygeneruj nowy kod: stary przestanie działać od razu, a "
+                     "nowy zeskanujesz na następnym ekranie. Potwierdzasz go jeszcze starym kodem.</p>"
+                     + self.form("moje-konto/kod", "", "Nowy kod do aplikacji", style="secondary",
+                                 busy="Generowanie…") + "</div>")
+        return self.page("Moje konto", body, active="moje-konto",
+                         intro="Twoje hasło do panelu i kod z aplikacji uwierzytelniającej.")
 
     # --- dashboard ------------------------------------------------------------------------------------
-    def status(self, statuses: dict[str, dict | None], now: float, recovery: dict | None = None) -> str:
-        alerts = []
-        mode = (statuses.get("lockdown") or {}).get("mode")
-        if mode == "lockdown":
-            alerts.append(f'<div class="flash error">{icon("lock")}<div><strong>Blokada tymczasowa jest włączona.</strong> '
-                          f'CRM jest zamknięty. <a href="{BASE}/bezpieczenstwo">Zarządzaj blokadą</a>.</div></div>')
-        if self.crm_needed:
-            alerts.append(f'<div class="flash warn">{icon("users")}<div><strong>CRM nie ma jeszcze konta Posła.</strong> '
-                          f'<a href="{BASE}/konto-crm">Załóż pierwsze konto CRM</a> — kolejne konta zakłada Poseł '
-                          "w CRM.</div></div>")
-        if not isinstance(recovery, dict) or recovery.get("state") != "confirmed":
-            alerts.append(f'<div class="flash warn">{icon("alert")}<div><strong>Pakiet odzyskiwania nie jest zapisany.</strong> '
-                          'Bez niego biuro nie odzyska dostępu po utracie urządzeń i kont. '
-                          f'<a href="{BASE}/odzyskiwanie">Przygotuj pakiet</a>.</div></div>')
+    def dashboard(self, statuses: dict[str, dict | None], now: float, todo: list[dict], counts: dict) -> str:
+        """Pulpit: things to do (at most four, fixed priority), four state tiles, shortcuts, technical cards."""
+        first = (self.display_name or "").split()[0] if (self.display_name or "").split() else ""
+        if todo:
+            items = []
+            for index, item in enumerate(todo[:4]):
+                mark = ("bad", "!") if item.get("level") == "bad" else ("warn", str(index + 1)) \
+                    if item.get("level") == "warn" else ("", str(index + 1))
+                style = "" if item.get("level") == "bad" else "secondary "
+                items.append(f'<li><span class="n {mark[0]}">{h(mark[1])}</span><span class="t"><b>{h(item["title"])}</b>'
+                             f'<span>{h(item["text"])}</span></span>'
+                             f'<a class="btn {style}small" href="{BASE}/{h(item["href"])}">{h(item["button"])}</a></li>')
+            more = (f'<p class="hint" style="margin-top:.6rem">Jeszcze {len(todo) - 4} — zobaczysz je po załatwieniu '
+                    "tych wyżej.</p>" if len(todo) > 4 else "")
+            todo_html = (f'<div class="card"><div class="card-head"><h2>Do zrobienia</h2>'
+                         f'{self.badge(plural(len(todo), "sprawa", "sprawy", "spraw"), "warn")}'
+                         f'</div><ol class="next">{"".join(items)}</ol>{more}</div>')
+        else:
+            todo_html = (f'<div class="flash ok">{icon("check")}<div><strong>Nic nie czeka.</strong> Serwer działa.'
+                         "</div></div>")
         problems = [STATUS_LABELS.get(name, name) for name in contract.STATUS_FILES
                     if isinstance(statuses.get(name), dict) and statuses[name].get("ok") is False
                     and name not in ("lockdown", "export")]
-        summary = (f'<div class="flash ok">{icon("check")}<div>Wszystkie komponenty działają poprawnie.</div></div>'
-                   if not problems else
-                   f'<div class="flash warn">{icon("alert")}<div>Wymaga uwagi: {h(", ".join(problems))}. Szczegóły niżej; '
-                   "w razie wątpliwości skontaktuj się z dostawcą.</div></div>")
+        health = statuses.get("health") or {}
+        server = (("Wymaga uwagi", "warn", "zobacz szczegóły niżej") if problems else
+                  ("Działa", "ok", "sprawdzono " + self.t(health.get("ts")) if health.get("ts") else "stan z ostatnich minut"))
+        pg = (statuses.get("backup") or {}).get("pgdump") or {}
+        restore = statuses.get("restore-test") or {}
+        backup_ok = (statuses.get("backup") or {}).get("ok") is True
+        backup = ((self.t(pg.get("last_ok_at")) if pg.get("last_ok_at") else "brak", "ok" if backup_ok else "warn",
+                   "test odtworzenia: " + (self.t(restore.get("last_run_at")) if restore.get("last_run_at") else "brak")))
+        bg = statuses.get("breakglass") or {}
+        access = (("Otwarty do " + validate.local_display(bg.get("expires_at"), self.tz), "warn",
+                   "dostawca może się zalogować") if bg.get("active") else ("Zamknięty", "ok", "dostawca nie ma dostępu"))
+        waiting = counts.get("waiting", 0)
+        people_tile = (plural(counts.get("people", 0), "osoba", "osoby", "osób") + " · "
+                       + plural(counts.get("devices", 0), "urządzenie", "urządzenia", "urządzeń"), "",
+                       plural(waiting, "urządzenie czeka", "urządzenia czekają", "urządzeń czeka") if waiting
+                       else "nic nie czeka")
+        tiles = "".join(
+            f'<div class="tile"><div class="k">{icon(ico)}{h(label)}</div><div class="v {cls}">{value}</div>'
+            f'<div class="hint{" warn" if label == "Osoby" and waiting else ""}">{h(hint)}</div></div>'
+            for ico, label, (value, cls, hint) in (
+                ("shield", "Serwer", (h(server[0]), server[1], server[2])),
+                ("lifebuoy", "Kopia danych", backup),
+                ("wrench", "Dostęp serwisowy", (h(access[0]), access[1], access[2])),
+                ("users", "Osoby", (h(people_tile[0]), "", people_tile[2]))))
         quick = ('<div class="grid-2">'
-                 f'<a class="card" href="{BASE}/bezpieczenstwo"><h2>{icon("shield")} Bezpieczeństwo</h2>'
-                 '<p class="muted">Podejrzenie ataku? Blokada tymczasowa i czarna skrzynka.</p></a>'
-                 f'<a class="card" href="{BASE}/urzadzenia"><h2>{icon("devices")} Urządzenia</h2>'
-                 '<p class="muted">Dodaj telefon lub komputer pracownika, usuń zgubione urządzenie.</p></a></div>')
+                 f'<a class="card" href="{BASE}/osoby/dodaj"><h2>{icon("user-plus")} Dodaj osobę</h2>'
+                 '<p class="muted">Nowy pracownik albo administrator: konto, telefon, karta do wydruku.</p></a>'
+                 f'<a class="card" href="{BASE}/osoby"><h2>{icon("user-x")} Zgubiony telefon? Ktoś odchodzi?</h2>'
+                 '<p class="muted">Odbierz dostęp od razu: urządzenie albo całą osobę.</p></a>'
+                 f'<a class="card danger-link" href="{BASE}/bezpieczenstwo"><h2>{icon("alert")} Podejrzenie ataku?</h2>'
+                 '<p class="muted">Zamknij CRM dla wszystkich jednym przyciskiem.</p></a></div>')
         cards = []
         for name in contract.STATUS_FILES:
             doc = statuses.get(name)
@@ -448,10 +450,13 @@ class View:
                 label, cls = LOCKDOWN_MODE.get(doc.get("mode"), (str(doc.get("mode")), "muted"))
             cards.append(f'<div class="card stat"><h2>{h(title)} {self.badge(label, cls)}</h2>'
                          f'<dl class="kv">{self.status_details(name, doc)}</dl><p class="hint">{age}</p></div>')
-        body = ("".join(alerts) + summary + quick + '<div class="section-title">Stan serwera</div>'
-                '<div class="grid">' + "".join(cards) + "</div>")
-        return self.page("Status serwera", body, active="",
-                         intro="Najważniejsze informacje o serwerze biura. Dane odświeżają się co kilka minut.")
+        details = (f'<details class="more" id="szczegoly"{" open" if problems else ""}><summary>Szczegóły techniczne '
+                   f'serwera (dla dostawcy){": wymaga uwagi — " + h(", ".join(problems)) if problems else ""}</summary>'
+                   f'<div class="grid">{"".join(cards)}</div></details>')
+        body = (todo_html + '<div class="section-title">Stan biura</div>' + f'<div class="tiles">{tiles}</div>'
+                + '<div class="section-title">Na skróty</div>' + quick + details)
+        return self.page(f"Dzień dobry, {first}" if first else "Dzień dobry", body, active="",
+                         intro="Tu widzisz, co zrobić teraz i czy serwer biura działa.")
 
     def status_details(self, name: str, d: dict) -> str:
         rows: list[tuple[str, str]] = []
@@ -513,8 +518,8 @@ class View:
     # --- releases ----------------------------------------------------------------------------------------
     def releases(self, update: dict | None, pending: list[dict], history: list[dict]) -> str:
         if update is None:
-            return self.page("Wydania", '<div class="card"><p class="muted">Brak danych aktualizatora.</p></div>',
-                             active="wydania")
+            return self.page("Aktualizacje", '<div class="card"><p class="muted">Brak danych aktualizatora.</p></div>',
+                             active="aktualizacje")
         installed = update.get("installed") or {}
         auto = update.get("auto_security") or {}
         last = update.get("last_check") or {}
@@ -536,7 +541,7 @@ class View:
             state = "wyłączone przez biuro" if optout else "włączone"
             auto_html = (f"<p>Poprawki bezpieczeństwa instalują się same w nocnym oknie instalacji. Obecnie: "
                          f"<strong>{h(state)}</strong>. Wyłączenie widzi dostawca w monitoringu.</p>"
-                         + self.form("wydania/autosecurity",
+                         + self.form("aktualizacje/autosecurity",
                                      f'<input type="hidden" name="enabled" value="{"true" if optout else "false"}">',
                                      "Włącz automatyczne poprawki" if optout else "Wyłącz automatyczne poprawki",
                                      style="" if optout else "danger", busy="Zapisywanie…"))
@@ -559,7 +564,7 @@ class View:
         body.append('<div class="section-title">Wycofanie</div><div class="card danger-zone"><p>Przywraca poprzednią '
                     'wersję obrazów, konfiguracji i programów. Baza danych zostaje bez zmian. Wycofanie poniżej poprawki '
                     'bezpieczeństwa oznacza pracę na wersji ze znaną podatnością.</p>'
-                    + self.form("wydania/wycofaj",
+                    + self.form("aktualizacje/wycofaj",
                                 self.field("Wersja docelowa (puste = poprzednia)",
                                            f'<input id="{rollback_to}" name="to" type="text" maxlength="64" '
                                            'placeholder="np. 1.4.2">'),
@@ -568,7 +573,7 @@ class View:
                     + "</div>")
         body.append('<div class="section-title">Historia</div>' + self.audit_table(history, ("version", "from_version",
                                                                                               "type", "code")))
-        return self.page("Wydania", "".join(body), active="wydania",
+        return self.page("Aktualizacje", "".join(body), active="aktualizacje",
                          intro="Aktualizacje oprogramowania serwera: poprawki bezpieczeństwa i nowe funkcje.")
 
     def pending_card(self, item: dict) -> str:
@@ -627,7 +632,7 @@ class View:
             if not isinstance(approval, dict):
                 nb = self.uid("nb")
                 parts.append('<h3>Zatwierdzenie</h3>' + self.form(
-                    "wydania/zatwierdz", hidden + self.field(
+                    "aktualizacje/zatwierdz", hidden + self.field(
                         "Nie wcześniej niż (czas lokalny, opcjonalnie)",
                         f'<input id="{nb}" name="not_before" type="datetime-local">'),
                     "Zatwierdź wydanie (instalacja w oknie nocnym)", busy="Zatwierdzanie…"))
@@ -636,13 +641,13 @@ class View:
                              '(„Najwcześniejsza instalacja” wyżej), weryfikacji podpisów ani zgody na ruch wychodzący — '
                              'jeśli opóźnienie jeszcze trwa, instalacja ruszy zaraz po jego upływie. Na czas '
                              'instalacji (kilka minut) CRM jest niedostępny.</p>'
-                             + self.form("wydania/zatwierdz", hidden + '<input type="hidden" name="install_now" '
+                             + self.form("aktualizacje/zatwierdz", hidden + '<input type="hidden" name="install_now" '
                                          'value="true">', "Zatwierdź i zainstaluj teraz", style="secondary",
                                          busy="Zatwierdzanie…"))
             if not isinstance(rejection, dict):
                 rr = self.uid("rr")
                 parts.append('<h3>Odrzucenie</h3>' + self.form(
-                    "wydania/odrzuc", hidden + self.field(
+                    "aktualizacje/odrzuc", hidden + self.field(
                         "Powód odrzucenia (opcjonalnie)", f'<input id="{rr}" name="reason" type="text" maxlength="500">'),
                     "Odrzuć wydanie", style="danger", busy="Odrzucanie…"))
         parts.append("</div>")
@@ -805,7 +810,7 @@ class View:
         if widening:
             parts.append(f'<div class="flash info">{icon("info")}<div>Oczekujące wydania poszerzają listę dozwolonych '
                          'połączeń: ' + ", ".join(h(w.get("version")) for w in widening)
-                         + f'. Zgodę wyrażasz na stronie <a href="{BASE}/wydania">Wydania</a>.</div></div>')
+                         + f'. Zgodę wyrażasz na stronie <a href="{BASE}/aktualizacje">Aktualizacje</a>.</div></div>')
         if doc is None:
             parts.append('<div class="card"><p class="bad">Brak pliku funkcji na serwerze.</p></div>')
         else:
@@ -813,60 +818,6 @@ class View:
         return self.page("Funkcje i ruch wychodzący", "".join(parts), active="funkcje",
                          intro="Każda funkcja korzystająca z usług zewnętrznych otwiera nowe połączenia wychodzące. "
                                "Włączenie funkcji tutaj jest zgodą biura na ten ruch.")
-
-    # --- devices ------------------------------------------------------------------------------------------------
-    def devices(self, snap: dict) -> str:
-        staff_section = snap.get("staff") if isinstance(snap.get("staff"), dict) else {}
-        staff = [x for x in staff_section.get("items") or [] if isinstance(x, str)]
-        nodes_section = snap.get("nodes") if isinstance(snap.get("nodes"), dict) else {}
-        nodes = [n for n in nodes_section.get("items") or [] if isinstance(n, dict)]
-        parts = []
-        if nodes_section and not nodes_section.get("ok", True):
-            parts.append(f'<div class="flash error">{icon("alert")}<div>Nie udało się odświeżyć listy urządzeń; '
-                         'pokazuję ostatnią znaną.</div></div>')
-        parts.append('<div class="grid-2"><div class="card"><h2>Dodaj urządzenie</h2>'
-                     + self.enroll_form(staff) + "</div>"
-                     + '<div class="card"><h2>Personel</h2>' + self.staff_form(staff) + "</div></div>")
-        rows = []
-        for n in nodes:
-            tags = [t for t in n.get("tags") or [] if isinstance(t, str)]
-            is_server = contract.TAG_SERVER in tags
-            revoke = "" if is_server else self.form(
-                "urzadzenia/usun", f'<input type="hidden" name="node_id" value="{h(n.get("id"))}">',
-                "Usuń", style="danger small", busy="Usuwanie…")
-            online = self.badge("online", "ok") if n.get("online") else self.badge("offline", "muted")
-            rows.append((h(n.get("name")), h(n.get("user")), h(", ".join(tags)),
-                         f"<code>{h(n.get('ip4'))}</code><br><code>{h(n.get('ip6'))}</code>",
-                         f"{online}<br><span class=\"hint\">{self.t(n.get('last_seen'))}</span>",
-                         self.t(n.get("expiry")), revoke))
-        parts.append(f'<div class="section-title">Urządzenia w tailnecie</div>'
-                     f'<p class="hint">Stan z {self.t(nodes_section.get("ts"))}.</p>')
-        parts.append(self.table(("Nazwa", "Użytkownik", "Rola", "Adresy", "Ostatnio", "Wygasa", ""), rows,
-                                empty="Brak danych o urządzeniach.", actions_last=True))
-        return self.page("Urządzenia", "".join(parts), active="urzadzenia",
-                         intro="Telefony i komputery z dostępem do CRM. Zgubione urządzenie usuń od razu.")
-
-    def enroll_form(self, staff: list[str], back: str | None = None) -> str:
-        options = "".join(f'<option value="{h(x)}">{h(x)}</option>' for x in staff)
-        kid, lid = self.uid("kind"), self.uid("enroll-login")
-        return ('<p class="hint">Klucz rejestracji jest jednorazowy i ważny 30 minut. Urządzenie pracownika dostaje '
-                'dostęp do CRM; urządzenie biura dodatkowo do tego panelu.</p>'
-                + self.form("urzadzenia/dodaj",
-                            self.field("Rodzaj", f'<select id="{kid}" name="kind">'
-                                                 '<option value="staff">urządzenie pracownika (dostęp do CRM)</option>'
-                                                 '<option value="office-device">urządzenie biura (CRM i panel admina)'
-                                                 "</option></select>")
-                            + self.field("Pracownik (tylko dla urządzenia pracownika)",
-                                         f'<select id="{lid}" name="login"><option value="">—</option>{options}</select>'),
-                            "Utwórz klucz rejestracji", busy="Tworzenie klucza…", back=back))
-
-    def staff_form(self, staff: list[str], back: str | None = None) -> str:
-        sid = self.uid("staff")
-        return ('<p class="hint">Loginy osób z dostępem do CRM, jeden w wierszu (małe litery, np. <code>anna.nowak</code>). '
-                'Usunięcie osoby z listy odłącza jej urządzenia.</p>'
-                + self.form("urzadzenia/personel", self.field("Loginy", f'<textarea id="{sid}" name="staff">'
-                                                                        f'{h(chr(10).join(staff))}</textarea>'),
-                            "Zapisz listę", busy="Zapisywanie…", back=back))
 
     # --- recovery pack (guided, one-time) ---------------------------------------------------------------------------
     def recovery_steps(self, current: int) -> str:
@@ -899,10 +850,16 @@ class View:
                     + (f'<div class="actions"><a class="btn" href="{BASE}/{h(back)}">Dalej</a></div>' if back else "")
                     + "</div>")
             return self.page("Pakiet odzyskiwania", body, active="start" if onboarding else "odzyskiwanie")
-        body = (self.recovery_steps(0) + '<div class="card"><h2>Zanim zaczniesz</h2>'
-                '<p>Pakiet odzyskiwania pozwala odzyskać dostęp do serwera, gdy biuro straci urządzenia i konta panelu. '
-                'Zawiera zaszyfrowane poświadczenia awaryjne (konto awaryjne panelu, konto <code>recovery</code> konsoli '
-                'VPS) i klucze danych.</p>' + self.recovery_warning()
+        body = (self.recovery_steps(0) + '<div class="card"><div class="card-head"><h2>Zanim zaczniesz</h2>'
+                f'{self.badge("obowiązkowy", "bad")}</div>'
+                '<p>Pakiet to hasło na kartce i plik na pendrivie. Dzięki niemu biuro odzyska dostęp, gdy wszyscy '
+                'administratorzy zgubią telefony albo serwer ulegnie awarii. Zawiera zaszyfrowane poświadczenia awaryjne '
+                '(konto awaryjne panelu, konto <code>recovery</code> konsoli VPS) i klucze danych.</p>'
+                '<h3>Przygotuj</h3><ul class="checklist">'
+                '<li><span class="mark">1</span><span>Kartkę i długopis (albo drukarkę).</span></li>'
+                '<li><span class="mark">2</span><span>Pendrive, który schowasz w sejfie albo u notariusza.</span></li>'
+                '<li><span class="mark">3</span><span>10 minut bez przerw.</span></li></ul>'
+                '<h3>Zasady</h3>' + self.recovery_warning()
                 + f'<form method="get" action="{BASE}/odzyskiwanie/kod">'
                 + (f'<input type="hidden" name="back" value="{h(back)}">' if back else "")
                 + '<label class="check"><input type="checkbox" name="rozumiem" value="1" required> Rozumiem: proces jest '
@@ -922,7 +879,7 @@ class View:
                 + self.form("odzyskiwanie", '<input type="hidden" name="rozumiem" value="1">', "Wygeneruj pakiet",
                             busy="Generowanie pakietu…", back=back,
                             note="Trwa szyfrowanie pakietu na serwerze. Nie zamykaj strony.")
-                + f'<p class="hint"><a href="{BASE}/odzyskiwanie' + (f"?back={h(back)}" if back else "")
+                + f'<p class="hint"><a href="{BASE}/odzyskiwanie/pakiet' + (f"?back={h(back)}" if back else "")
                 + '">Wróć</a></p></div>')
         return self.page("Pakiet odzyskiwania", body, active="start" if onboarding else "odzyskiwanie")
 
@@ -984,114 +941,8 @@ class View:
         updated = f'<p class="hint">Ostatnia zmiana: {self.t(doc.get("updated_at"))}.</p>' if doc.get("updated_at") else ""
         return updated + self.form("kontakty", inner, "Zapisz kontakty", busy="Zapisywanie…", back=back)
 
-    def contacts(self, doc: dict | None) -> str:
-        body = ('<div class="card"><p>Naruszenie ochrony danych osobowych zgłasza do UODO biuro (RODO art. 33, '
-                'w ciągu 72 godzin). Dostawca zgłasza incydenty bezpieczeństwa produktu (CRA art. 14) i powiadomi '
-                'te osoby. Dane trafiają też do pakietu odzyskiwania; nie trafiają do monitoringu dostawcy.</p>'
-                + self.contacts_form(doc) + "</div>")
-        return self.page("Kontakty incydentów", body, active="kontakty",
-                         intro="Kogo dostawca powiadamia o incydencie i kto zgłasza naruszenie do UODO.")
-
-    # --- accounts ----------------------------------------------------------------------------------------------------
-    def add_account_form(self, back: str | None = None) -> str:
-        nl, nd = self.uid("nl"), self.uid("nd")
-        return self.form("konta/dodaj",
-                         self.field("Login", f'<input id="{nl}" name="login" type="text" required maxlength="41" '
-                                             'autocapitalize="none" spellcheck="false">',
-                                    "Małe litery, np. anna.nowak.")
-                         + self.field("Imię i nazwisko", f'<input id="{nd}" name="display_name" type="text" required '
-                                                         'maxlength="80">'),
-                         "Dodaj konto", busy="Tworzenie konta…", back=back)
-
-    def accounts(self, users: dict[str, dict]) -> str:
-        rows = []
-        for login in sorted(users):
-            u = users[login]
-            if u.get("kind") == "emergency" or login == contract.EMERGENCY_LOGIN:
-                actions = '<span class="hint">zarządzane przez pakiet odzyskiwania</span>'
-            else:
-                hidden = f'<input type="hidden" name="login" value="{h(login)}">'
-                actions = ('<div class="row-actions">'
-                           + self.form("konta/reset-totp", hidden, "Nowy kod TOTP", style="secondary small",
-                                       busy="Generowanie…")
-                           + self.form("konta/haslo-tymczasowe", hidden, "Hasło tymczasowe", style="secondary small",
-                                       busy="Generowanie…")
-                           + ("" if login == self.user else self.form("konta/usun", hidden, "Usuń",
-                                                                       style="danger small", busy="Usuwanie…"))
-                           + "</div>")
-            flags = []
-            if u.get("must_change"):
-                flags.append("musi zmienić hasło")
-            if not u.get("enabled"):
-                flags.append("wyłączone")
-            rows.append((f"<code>{h(login)}</code>", h(u.get("display_name")), self.t(u.get("created_at")),
-                         h(", ".join(flags)), actions))
-        body = (self.table(("Login", "Osoba", "Utworzone", "Uwagi", "Działania"), rows, actions_last=True)
-                + '<div class="card"><h2>Nowe konto</h2><p>Nowa osoba dostanie hasło startowe (zmieni je przy '
-                  'pierwszym logowaniu) i kod QR do aplikacji uwierzytelniającej. Przekaż je osobiście.</p>'
-                + self.add_account_form() + "</div>")
-        return self.page("Konta panelu", body, active="konta", intro="Administratorzy tego panelu.",
-                         actions=f'<a class="btn secondary" href="{BASE}/haslo">Zmień własne hasło</a>')
-
-    # --- first CRM account ---------------------------------------------------------------------------------------------
-    def crm_form(self, crm: dict, back: str | None = None) -> str:
-        """Form of request crm.first_account; a pending first account pre-fills its address (new link)."""
-        pending = [p for p in crm.get("pending") or [] if isinstance(p, dict) and isinstance(p.get("email"), str)]
-        waiting = next((p["email"] for p in pending if p.get("role") == "posel"), "")
-        note = ""
-        if waiting:
-            note = (f'<div class="flash info">{icon("info")}<div>Konto Posła <strong>{h(waiting)}</strong> czeka na '
-                    "aktywację: hasło nie zostało jeszcze ustawione. Jeśli link zginął albo wygasł, wygeneruj nowy dla "
-                    "tego samego adresu — poprzedni przestanie działać.</div></div>")
-        elif crm.get("ok") is False and "configured" not in crm:
-            note = (f'<div class="flash warn">{icon("alert")}<div>Nie udało się sprawdzić kont CRM (baza danych '
-                    "niedostępna?). Możesz spróbować — serwer sam odmówi, jeśli konto Posła już istnieje.</div></div>")
-        ne, nn = self.uid("crm-email"), self.uid("crm-name")
-        return note + self.form(
-            "konto-crm",
-            self.field("Imię i nazwisko Posła", f'<input id="{nn}" name="full_name" type="text" required '
-                                                 'maxlength="200" autocomplete="off">')
-            + self.field("Adres e-mail Posła", f'<input id="{ne}" name="email" type="email" required maxlength="254" '
-                                              f'autocapitalize="none" spellcheck="false" autocomplete="off" '
-                                              f'value="{h(waiting)}">',
-                         "Login do CRM. Wiadomość na ten adres nie jest wysyłana."),
-            "Wygeneruj nowy link" if waiting else "Załóż konto Posła", busy="Tworzenie konta…", back=back)
-
-    @staticmethod
-    def crm_explainer() -> str:
-        return ("<p>Pierwsze konto w CRM ma rolę <strong>Poseł</strong> (pełne uprawnienia). Panel nie ustala hasła: "
-                "pokaże jednorazowy link, przez który Poseł sam ustawi hasło, a potem włączy uwierzytelnianie "
-                "dwuskładnikowe (CRM tego wymaga). Ani panel, ani dostawca nie poznają hasła. Kolejne konta — "
-                "pracowników i asystentów — zakłada Poseł w CRM.</p>")
-
-    def crm_first_account(self, crm: dict) -> str:
-        body = '<div class="card">' + self.crm_explainer() + self.crm_form(crm) + "</div>"
-        return self.page("Pierwsze konto CRM", body, active="konto-crm",
-                         intro="Konto Posła w CRM biura — tylko dopóki CRM nie ma konta Posła ani Administratora.")
-
-    def crm_result(self, d: dict) -> str:
-        link = d.get("link") if isinstance(d.get("link"), str) else ""
-        crm_url = d.get("crm_url") if isinstance(d.get("crm_url"), str) else self.crm_url
-        login = (f'<a href="{h(crm_url)}" target="_blank" rel="noopener noreferrer">{h(crm_url)}</a>'
-                 if crm_url else "adres CRM biura")
-        return (f'<div class="card"><h2>Link dla Posła</h2>'
-                f'<p>Konto: <strong>{h(d.get("full_name"))}</strong>, <code>{h(d.get("email"))}</code>. Przekaż link '
-                "Posłowi osobiście — nie wysyłaj go e-mailem ani komunikatorem: kto ma link, ustawi hasło do "
-                "konta.</p>"
-                + self.secret_words(link, "Link jednorazowy do ustawienia hasła")
-                + self.qr_block(link, "Link do ustawienia hasła (telefon Posła)")
-                + "<h2>Co dalej — Poseł</h2><ol>"
-                "<li>Otwiera link na urządzeniu podłączonym do sieci biura (tailnet) — poza nią CRM nie działa.</li>"
-                "<li>Ustawia własne hasło: co najmniej 12 znaków, małe i wielkie litery, cyfra i znak specjalny.</li>"
-                "<li>Włącza uwierzytelnianie dwuskładnikowe: skanuje kod w aplikacji uwierzytelniającej (np. Aegis, "
-                "FreeOTP, Google Authenticator). Bez tego CRM się nie otworzy.</li>"
-                f"<li>Kolejne logowania: {login} — e-mail, hasło i kod z aplikacji.</li></ol>"
-                '<p class="hint">Link jest jednorazowy i ważny 24 godziny. Zgubiony lub wygasły link: wygeneruj nowy '
-                "na stronie „Pierwsze konto CRM” dla tego samego adresu. Link zniknie z serwera po 10 minutach i nie "
-                "da się go odtworzyć.</p></div>")
-
     # --- security: temporary lockdown and black box --------------------------------------------------------------------
-    def security(self, doc: dict | None) -> str:
+    def security(self, doc: dict | None, contacts: dict | None = None, history: list[dict] | None = None) -> str:
         doc = doc if isinstance(doc, dict) else {}
         mode = doc.get("mode") or "normal"
         parts = []
@@ -1138,8 +989,17 @@ class View:
                    f'<div class="flash warn">{icon("alert")}<div>Czarna skrzynka nie jest skonfigurowana na tym serwerze '
                    "(brak klucza dostawcy). Użyj blokady tymczasowej i zadzwoń do dostawcy.</div></div>")
                 + "</div>")
+        parts.append('<div class="section-title" id="kontakty">Kogo powiadomić</div>'
+                     '<div class="card"><p>Naruszenie ochrony danych osobowych zgłasza do UODO biuro (RODO art. 33, '
+                     'w ciągu 72 godzin). Dostawca zgłasza incydenty bezpieczeństwa produktu (CRA art. 14) i powiadomi '
+                     'te osoby. Dane trafiają też do pakietu odzyskiwania; nie trafiają do monitoringu dostawcy.</p>'
+                     + self.contacts_form(contacts, back="bezpieczenstwo") + "</div>")
+        parts.append('<div class="section-title" id="dziennik">Dziennik zmian</div>'
+                     '<p class="hint">Ostatnie działania w panelu i w sieci biura (kto, kiedy, co). Pełny dziennik ma '
+                     "łańcuch skrótów, którego nie da się po cichu zmienić.</p>"
+                     + self.audit_table(history or [], ("type", "status", "login", "role", "mode", "node_id", "name")))
         return self.page("Bezpieczeństwo", "".join(parts), active="bezpieczenstwo",
-                         intro="Tryby awaryjne na wypadek ataku, podejrzenia ataku albo nieuprawnionego dostępu.")
+                         intro="Tryby awaryjne na wypadek ataku, kontakty do zgłaszania incydentów i dziennik zmian.")
 
     def blackbox_confirm(self, doc: dict | None, slug: str) -> str:
         doc = doc if isinstance(doc, dict) else {}
@@ -1188,7 +1048,39 @@ class View:
         return self.single("Czarna skrzynka", body, extra_class="blackbox")
 
     # --- export --------------------------------------------------------------------------------------------------------
-    def export(self, status: dict | None, admin_export_url: str | None) -> str:
+    def backup_overview(self, statuses: dict[str, dict | None], recovery: dict | None, status: dict | None,
+                        admin_export_url: str | None) -> str:
+        """Kopia i odzyskiwanie: nightly backup, restore test, recovery pack, export in one place."""
+        backup = statuses.get("backup") or {}
+        pg = backup.get("pgdump") or {}
+        restore = statuses.get("restore-test") or {}
+        recovery = recovery if isinstance(recovery, dict) else {}
+        confirmed = recovery.get("state") == "confirmed"
+        pack = ('<div class="card"><div class="card-head"><h2>Pakiet odzyskiwania</h2>'
+                + (self.badge("zapisany", "ok") if confirmed else self.badge("BRAK", "bad")) + "</div>"
+                + (f'<p>Zapisany {self.t(recovery.get("confirmed_at"))} (potwierdził {h(recovery.get("confirmed_by"))}). '
+                   "Pliki i hasło są tylko u biura.</p>" if confirmed else
+                   "<p>Hasło na kartce i plik na pendrivie. Bez pakietu biuro nie odzyska dostępu po awarii albo "
+                   "zgubieniu telefonów wszystkich administratorów.</p>")
+                + f'<div class="actions"><a class="btn{" secondary" if confirmed else ""}" href="{BASE}/odzyskiwanie/pakiet">'
+                + ("Szczegóły pakietu" if confirmed else "Zapisz pakiet teraz") + "</a></div></div>")
+        nightly = ('<div class="grid-2"><div class="card"><div class="card-head"><h2>Kopia nocna</h2>'
+                   + self.badge("OK" if backup.get("ok") else "UWAGA" if backup else "brak danych",
+                                "ok" if backup.get("ok") else "bad" if backup else "muted") + "</div>"
+                   f'<dl class="kv"><dt>Ostatnia udana</dt><dd>{self.t(pg.get("last_ok_at"))}</dd>'
+                   f'<dt>Okno kopii Hetzner (UTC)</dt><dd>{h(backup.get("hetzner_window") or "—")}</dd></dl>'
+                   '<p class="hint">Baza danych jest kopiowana co noc na serwerze, a cały serwer — przez Hetzner.</p></div>'
+                   '<div class="card"><div class="card-head"><h2>Test odtworzenia</h2>'
+                   + self.badge({"ok": "OK", "fail": "NIEUDANY"}.get(restore.get("state"), "brak"),
+                                {"ok": "ok", "fail": "bad"}.get(restore.get("state"), "muted")) + "</div>"
+                   f'<dl class="kv"><dt>Ostatni test</dt><dd>{self.t(restore.get("last_run_at"))}</dd></dl>'
+                   '<p class="hint">Raz w miesiącu serwer odtwarza kopię na próbę i sprawdza, czy dane są całe.</p></div></div>')
+        full_export = self.export_cards(status, admin_export_url)
+        return self.page("Kopia i odzyskiwanie", pack + nightly + '<div class="section-title">Eksport danych</div>'
+                         + full_export, active="odzyskiwanie",
+                         intro="Kopia nocna, test odtworzenia, pakiet odzyskiwania i ręczny eksport danych biura.")
+
+    def export_cards(self, status: dict | None, admin_export_url: str | None) -> str:
         running = isinstance(status, dict) and status.get("state") == "running"
         full = ('<div class="card"><div class="card-head"><h2>Pełny eksport serwera</h2>'
                 f'{self.badge("kompletny", "info")}</div>'
@@ -1212,21 +1104,20 @@ class View:
                     + (f'<div class="actions"><a class="btn secondary" href="{h(admin_export_url)}" target="_blank" '
                        f'rel="noopener noreferrer">{icon("external")}Otwórz eksport w CRM</a></div>'
                        if admin_export_url else "") + "</div>")
-        return self.page("Eksport danych", full + readable, active="eksport",
-                         intro="Ręczna kopia wszystkich danych biura.")
+        return full + readable
 
     def export_progress(self, eid: str, result: dict | None) -> str:
         if not isinstance(result, dict) or result.get("state") == "running":
             body = ('<div class="card center"><span class="spinner lg" aria-hidden="true"></span>'
                     "<h2>Trwa przygotowanie eksportu</h2><p class=\"muted\">Baza danych i pliki są pakowane i szyfrowane. "
                     "Strona odświeża się sama — możesz ją zostawić otwartą.</p></div>")
-            return self.page("Eksport danych", body, active="eksport").replace(
+            return self.page("Eksport danych", body, active="odzyskiwanie").replace(
                 "<head>", f'<head><meta http-equiv="refresh" content="4;url={BASE}/eksport/{h(eid)}">', 1)
         if result.get("state") == "failed":
             body = (f'<div class="flash error">{icon("alert")}<div><strong>Eksport nie powiódł się.</strong> '
                     f'{h(result.get("message") or result.get("error"))}</div></div>'
-                    f'<div class="actions"><a class="btn" href="{BASE}/eksport">Wróć</a></div>')
-            return self.page("Eksport danych", body, active="eksport")
+                    f'<div class="actions"><a class="btn" href="{BASE}/odzyskiwanie">Wróć</a></div>')
+            return self.page("Eksport danych", body, active="odzyskiwanie")
         body = ('<div class="card"><h2>1. Hasło archiwum</h2><p>Zapisz je w menedżerze haseł albo na papierze, osobno '
                 "od pliku. Bez hasła archiwum jest bezużyteczne.</p>"
                 + self.secret_words(str(result.get("password") or ""), "Hasło eksportu")
@@ -1236,11 +1127,11 @@ class View:
                 f'{icon("download")}Pobierz archiwum</a></div>'
                 f'<p class="hint">Plik i hasło znikną z serwera po 10 minutach od przygotowania '
                 f'({self.t(result.get("finished_at"))}).</p></div>')
-        return self.page("Eksport danych", body, active="eksport")
+        return self.page("Eksport danych", body, active="odzyskiwanie")
 
     # --- first-run guide ---------------------------------------------------------------------------------------------
     def onboarding(self, step: str, *, contacts: dict | None, features: dict | None, update: dict | None,
-                   users: dict[str, dict], snap: dict, recovery: dict | None) -> str:
+                   users: dict[str, dict], crm: dict, registry: dict, recovery: dict | None) -> str:
         keys = [k for k, _ in ONBOARDING_STEPS]
         index = keys.index(step)
         steps = self.stepper(((label, f"{BASE}/start/{key}") for key, label in ONBOARDING_STEPS), index)
@@ -1250,28 +1141,29 @@ class View:
         contacts_ok = isinstance(contacts, dict) and isinstance(contacts.get("primary"), dict)
         recovery_ok = isinstance(recovery, dict) and recovery.get("state") == "confirmed"
         admins = [u for u, d in users.items() if isinstance(d, dict) and d.get("enabled") and d.get("kind") != "emergency"]
-        crm = snap.get("crm") if isinstance(snap.get("crm"), dict) else {}
-        crm_ok = crm.get("configured") is True
-        crm_waiting = any(isinstance(p, dict) for p in crm.get("pending") or [])
+        posels = [p for p in people.active(registry).values() if p.get("role") == "posel"]
+        crm_known = crm.get("ok") is True or "posel_configured" in crm
+        posel_ok = bool(posels) or crm.get("posel_configured") is True
+        everyone = people.active(registry)
 
         def nav_buttons(next_label: str = "Dalej", enabled: bool = True) -> str:
             left = f'<a class="btn secondary" href="{BASE}/start/{prev}">Wstecz</a>' if prev else ""
             right = (f'<a class="btn" href="{BASE}/start/{nxt}">{h(next_label)}</a>' if nxt and enabled else
-                     f'<span class="hint">Uzupełnij ten krok, aby przejść dalej.</span>' if nxt else "")
+                     '<span class="hint">Uzupełnij ten krok, aby przejść dalej.</span>' if nxt else "")
             return f'<div class="actions">{left}{right}</div>'
 
         if step == "witaj":
             body = ('<div class="card"><h2>Witaj w panelu biura</h2>'
-                    "<p>Ten panel służy do zarządzania serwerem biura: urządzeniami, kontami administratorów, "
-                    "aktualizacjami, dostępem serwisowym dostawcy i trybami awaryjnymi. Danych wyborców tu nie ma — "
-                    "są w CRM.</p><p>Pierwsza konfiguracja prowadzi Cię przez kilka kroków (ok. 15 minut):</p><ol>"
-                    "<li>Kontakty do zgłaszania incydentów.</li><li>Konto Posła w CRM.</li>"
-                    "<li>Przegląd ustawień domyślnych — co jest włączone "
-                    "i co możesz wyłączyć.</li><li>Drugi administrator i urządzenia personelu.</li>"
-                    "<li>Pakiet odzyskiwania (jednorazowy).</li></ol>"
-                    "<h3>Zasady bezpieczeństwa panelu</h3><ul><li>Każda zmiana wymaga nowego kodu TOTP z aplikacji "
+                    "<p>Ten panel służy do zarządzania biurem: osobami i ich urządzeniami, aktualizacjami, dostępem "
+                    "serwisowym dostawcy i trybami awaryjnymi. Danych wyborców tu nie ma — są w CRM.</p>"
+                    "<p>Pierwsza konfiguracja prowadzi Cię przez kilka kroków (ok. 20 minut):</p><ol>"
+                    "<li>Kontakty do zgłaszania incydentów.</li><li>Konto Posła w CRM (robi się to raz).</li>"
+                    "<li>Pakiet odzyskiwania — obowiązkowy: kartka i pendrive.</li>"
+                    "<li>Przegląd ustawień domyślnych — co jest włączone i co możesz wyłączyć.</li>"
+                    "<li>Zespół: drugi administrator i pracownicy.</li></ol>"
+                    "<h3>Zasady bezpieczeństwa panelu</h3><ul><li>Każda zmiana wymaga nowego kodu z aplikacji "
                     "uwierzytelniającej.</li><li>Po 5 minutach bez aktywności nastąpi automatyczne wylogowanie.</li>"
-                    "<li>Panel działa tylko na urządzeniach biura podłączonych do sieci biura (tailnet).</li></ul>"
+                    "<li>Panel działa tylko na urządzeniach biura podłączonych do sieci biura.</li></ul>"
                     + nav_buttons("Zaczynamy") + "</div>")
         elif step == "kontakty":
             body = ('<div class="card"><h2>Kontakty do zgłaszania incydentów</h2>'
@@ -1280,14 +1172,43 @@ class View:
                     + (f'<div class="flash ok">{icon("check")}<div>Kontakty są zapisane. Możesz je poprawić albo przejść '
                        "dalej.</div></div>" if contacts_ok else "")
                     + self.contacts_form(contacts, back=back) + nav_buttons(enabled=contacts_ok) + "</div>")
-        elif step == "crm":
-            if crm_ok:
-                inner = (f'<div class="flash ok">{icon("check")}<div>CRM ma już konto Posła. Kolejne konta zakłada '
-                         "Poseł w CRM.</div></div>")
+        elif step == "posel":
+            if posels:
+                inner = (f'<div class="flash ok">{icon("check")}<div>Konto Posła: <strong>{h(posels[0].get("full_name"))}'
+                         f'</strong>. <a href="{BASE}/osoby/{h(posels[0]["login"])}">Szczegóły</a></div></div>')
+            elif crm.get("posel_configured") is True:
+                inner = (f'<div class="flash ok">{icon("check")}<div>CRM ma już konto Posła (założone wcześniej). '
+                         f'Możesz je połączyć z osobą na liście <a href="{BASE}/osoby">Osoby</a>.</div></div>')
             else:
-                inner = self.crm_explainer() + self.crm_form(crm, back=back)
-            body = ('<div class="card"><h2>Pierwsze konto w CRM</h2>' + inner
-                    + nav_buttons("Dalej" if crm_ok or crm_waiting else "Pomiń na razie") + "</div>")
+                inner = ("<p>Poseł dostaje konto w CRM z pełnymi uprawnieniami i urządzenie w sieci biura. Panel nie "
+                         "ustala hasła: Poseł ustawi je sam przez jednorazowy link z karty, a potem włączy kod z "
+                         "aplikacji (CRM tego wymaga). Ani panel, ani dostawca nie poznają hasła.</p>"
+                         f'<div class="flash warn">{icon("info")}<div><strong>To robi się raz. Kolejnych Posłów nie '
+                         "dodaje się w panelu.</strong> Sprawdź imię, nazwisko i adres e-mail przed utworzeniem.</div></div>"
+                         + ("" if crm_known else
+                            f'<div class="flash warn">{icon("alert")}<div>Nie udało się sprawdzić kont CRM (CRM '
+                            "niedostępny?). Możesz spróbować — serwer sam odmówi, jeśli konto Posła już istnieje."
+                            "</div></div>")
+                         + f'<div class="actions"><a class="btn" href="{BASE}/osoby/dodaj?rola=posel&amp;back={h(back)}">'
+                           f'{icon("user-plus")}Dodaj Posła</a></div>')
+            body = ('<div class="card"><h2>Konto Posła</h2>' + inner
+                    + nav_buttons(enabled=posel_ok or not crm_known) + "</div>")
+        elif step == "odzyskiwanie":
+            body = ('<div class="card"><div class="card-head"><h2>Pakiet odzyskiwania</h2>'
+                    f'{self.badge("obowiązkowy", "bad")}</div>'
+                    + (f'<div class="flash ok">{icon("check")}<div>Pakiet jest zapisany i potwierdzony.</div></div>'
+                       if recovery_ok else
+                       "<p>Pakiet to hasło na kartce i plik na pendrivie. Dzięki niemu biuro odzyska dostęp, gdy "
+                       "wszyscy administratorzy zgubią telefony albo serwer ulegnie awarii. <strong>Bez pakietu nie "
+                       "przejdziesz dalej.</strong></p>"
+                       '<h3>Przygotuj</h3><ul class="checklist">'
+                       '<li><span class="mark">1</span><span>Kartkę i długopis (albo drukarkę).</span></li>'
+                       '<li><span class="mark">2</span><span>Pendrive, który schowasz w sejfie albo u notariusza.'
+                       "</span></li>"
+                       '<li><span class="mark">3</span><span>10 minut bez przerw.</span></li></ul>'
+                       f'<div class="actions"><a class="btn" href="{BASE}/odzyskiwanie/pakiet?back={h(back)}">'
+                       "Przygotuj pakiet</a></div>")
+                    + nav_buttons(enabled=recovery_ok) + "</div>")
         elif step == "ustawienia":
             auto = (update or {}).get("auto_security") or {}
             auto_on = auto.get("policy") is not False and not auto.get("admin_optout")
@@ -1308,9 +1229,9 @@ class View:
                     f'<div class="toggle-row"><div class="t"><strong>Instalacja poprawek w nocnym oknie</strong> '
                     f'{self.badge("włączone domyślnie", "ok") if auto_on else self.badge("wyłączone", "muted")}'
                     "<p>Zalecane. Wyłączenie widzi dostawca w monitoringu.</p></div>"
-                    + (self.form("wydania/autosecurity", '<input type="hidden" name="enabled" value="false">',
+                    + (self.form("aktualizacje/autosecurity", '<input type="hidden" name="enabled" value="false">',
                                  "Wyłącz", style="danger", busy="Wyłączanie…", back=back) if auto_on else
-                       self.form("wydania/autosecurity", '<input type="hidden" name="enabled" value="true">',
+                       self.form("aktualizacje/autosecurity", '<input type="hidden" name="enabled" value="true">',
                                  "Włącz", style="secondary", busy="Włączanie…", back=back)
                        if auto.get("policy") is not False else "")
                     + "</div><h3>Funkcje korzystające z usług zewnętrznych</h3>"
@@ -1319,42 +1240,36 @@ class View:
                        '<p class="bad">Brak pliku funkcji na serwerze.</p>')
                     + nav_buttons() + "</div>")
         elif step == "zespol":
-            staff_section = snap.get("staff") if isinstance(snap.get("staff"), dict) else {}
-            staff = [x for x in staff_section.get("items") or [] if isinstance(x, str)]
-            body = ('<div class="card"><h2>Drugi administrator</h2>'
-                    "<p>Zalecamy co najmniej dwa konta administratora — inaczej utrata telefonu z kodami TOTP zablokuje "
-                    f"panel. Obecnie aktywnych kont: <strong>{len(admins)}</strong>.</p>"
-                    + self.add_account_form(back=back) + "</div>"
-                    '<div class="grid-2"><div class="card"><h2>Personel</h2>' + self.staff_form(staff, back=back)
-                    + '</div><div class="card"><h2>Urządzenia</h2>' + self.enroll_form(staff, back=back) + "</div></div>"
-                    '<div class="card">' + nav_buttons() + "</div>")
-        elif step == "odzyskiwanie":
-            body = ('<div class="card"><h2>Pakiet odzyskiwania</h2>'
-                    + (f'<div class="flash ok">{icon("check")}<div>Pakiet jest zapisany i potwierdzony.</div></div>'
-                       if recovery_ok else
-                       "<p>Jednorazowy pakiet z danymi awaryjnymi biura. Bez niego biuro nie odzyska dostępu po utracie "
-                       "urządzeń i kont.</p>" + self.recovery_warning()
-                       + f'<div class="actions"><a class="btn" href="{BASE}/odzyskiwanie?back={h(back)}">'
-                         "Przygotuj pakiet odzyskiwania</a></div>")
-                    + nav_buttons("Dalej" if recovery_ok else "Pomiń na razie (niezalecane)") + "</div>")
+            body = ('<div class="card"><h2>Zespół</h2>'
+                    "<p>Dodaj osoby, które będą pracować w CRM. Każda dostanie kartę z kodami do przekazania. "
+                    "Zalecamy <strong>dwóch administratorów</strong>: gdy jeden zgubi telefon, drugi przywróci mu dostęp. "
+                    f"Teraz administratorów: <strong>{len(admins)}</strong>, osób na liście: "
+                    f"<strong>{len(everyone)}</strong>.</p>"
+                    f'<div class="actions"><a class="btn" href="{BASE}/osoby/dodaj?rola=administrator&amp;back={h(back)}">'
+                    f'{icon("user-plus")}Dodaj drugiego administratora</a>'
+                    f'<a class="btn secondary" href="{BASE}/osoby/dodaj?back={h(back)}">Dodaj pracownika</a></div>'
+                    + (self.people_mini(everyone) if everyone else "")
+                    + nav_buttons("Dalej" if len(admins) >= 2 else "Dalej (dodam później)") + "</div>")
         else:
             checks = [
                 (contacts_ok, "Kontakty incydentów", "zapisane" if contacts_ok else "brak — wymagane", "kontakty"),
-                (crm_ok, "Konto Posła w CRM", "aktywne" if crm_ok else "czeka na ustawienie hasła przez Posła"
-                 if crm_waiting else "brak — zalecane", "crm"),
+                (posel_ok, "Konto Posła", "jest" if posel_ok else "brak — wymagane" if crm_known else
+                 "nie udało się sprawdzić CRM", "posel"),
+                (recovery_ok, "Pakiet odzyskiwania", "zapisany" if recovery_ok else "niezapisany — wymagany",
+                 "odzyskiwanie"),
                 (len(admins) >= 2, "Administratorzy", f"{len(admins)} aktywne konto/a"
                  + ("" if len(admins) >= 2 else " — zalecane co najmniej 2"), "zespol"),
-                (recovery_ok, "Pakiet odzyskiwania", "zapisany" if recovery_ok else "niezapisany — zalecane przed "
-                                                                                     "zakończeniem", "odzyskiwanie"),
             ]
             items = "".join(
                 f'<li><span class="mark {"ok" if ok else "warn"}">{"✓" if ok else "!"}</span><span><strong>{h(title)}'
                 f'</strong> — {h(text)} <a href="{BASE}/start/{key}">zmień</a></span></li>'
                 for ok, title, text, key in checks)
-            finish = (self.form("start/zakoncz", "", "Zakończ konfigurację", busy="Zapisywanie…") if contacts_ok else
-                      f'<div class="flash warn">{icon("alert")}<div>Najpierw zapisz kontakty incydentów.</div></div>')
-            body = ('<div class="card"><h2>Podsumowanie</h2><ul class="checklist">' + items + "</ul>"
-                    "<p>Po zakończeniu zobaczysz standardowy panel. Wszystkie ustawienia możesz zmienić później w menu.</p>"
+            ready = contacts_ok and recovery_ok and (posel_ok or not crm_known)
+            finish = (self.form("start/zakoncz", "", "Zakończ konfigurację", busy="Zapisywanie…") if ready else
+                      f'<div class="flash warn">{icon("alert")}<div>Najpierw uzupełnij kroki oznaczone jako wymagane.'
+                      "</div></div>")
+            body = ('<div class="card"><h2>Gotowe?</h2><ul class="checklist">' + items + "</ul>"
+                    "<p>Po zakończeniu zobaczysz zwykły panel. Wszystko możesz zmienić później w menu.</p>"
                     + finish + nav_buttons() + "</div>")
         return self.page("Pierwsza konfiguracja", steps + body, active="start")
 
@@ -1381,15 +1296,20 @@ class View:
         parts = [f'<div class="flash {cls}">{icon(ico)}<div><strong>{h(label)}:</strong> {h(res.get("message"))}</div></div>']
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
         if status == "ok":
-            if rtype == "device.enroll":
-                parts.append(self.enroll_result(data))
-            elif rtype in ("console.user.add", "console.user.reset_totp", "console.setup"):
+            if rtype in ("console.user.reset_totp", "console.setup"):
                 parts.append(self.totp_result(data))
-            elif rtype == "crm.first_account":
-                parts.append(self.crm_result(data))
+            elif rtype in ("person.crm_create", "person.crm_link"):
+                parts.append(self.crm_link_card(data))
+            elif rtype == "person.device.key":
+                parts.append(self.device_key_card(data))
+            elif rtype == "person.role.set" and isinstance(data.get("panel"), dict):
+                parts.append(self.panel_card(data["panel"], data.get("panel_url")))
+        if rtype in ("person.revoke", "person.resume") and isinstance(data.get("steps"), list):
+            parts.append(self.revoke_steps(res, data))
         if extra and extra.get("temporary_password"):
-            parts.append(f'<div class="card"><h2>Hasło tymczasowe</h2><p class="secret">{h(extra["temporary_password"])}'
-                         "</p><p>Przekaż je osobiście. Przy pierwszym logowaniu trzeba je zmienić.</p></div>")
+            parts.append(f'<div class="card"><h2>Nowe hasło startowe</h2><p class="secret">{h(extra["temporary_password"])}'
+                         "</p><p>Przekaż je osobiście (nie e-mailem ani komunikatorem). Przy pierwszym logowaniu "
+                         "trzeba je zmienić. Hasło zniknie po opuszczeniu tej strony.</p></div>")
         meta = (f'<p class="hint">Żądanie <code>{h(res.get("id"))}</code>, {self.t(res.get("ts"), True)}'
                 f'{", wpis audytu #" + h(res.get("audit_seq")) if res.get("audit_seq") is not None else ""}.</p>')
         link = (f'<div class="actions"><a class="btn" href="{BASE}/{h(back)}">'
@@ -1398,22 +1318,6 @@ class View:
         if not self.user:
             return self.single(title, "".join(parts) + link + meta, wide=True)
         return self.page(title, "".join(parts) + link + meta)
-
-    def enroll_result(self, d: dict) -> str:
-        server = d.get("login_server") if isinstance(d.get("login_server"), str) else ""
-        key = d.get("key") if isinstance(d.get("key"), str) else ""
-        command = f"tailscale up --login-server={server} --auth-key={key}"
-        office = d.get("kind") == "office-device"
-        return (
-            f'<div class="card"><p>Klucz ważny do <strong>{self.t(d.get("expires_at"))}</strong>, jednorazowy'
-            f'{" — urządzenie biura (CRM i panel admina)" if office else ", dla " + h(d.get("user"))}.</p>'
-            f'{self.qr_block(server, "1. Adres serwera koordynacji")}{self.qr_block(key, "2. Klucz rejestracji")}'
-            '<h2>Telefon (Android, iOS)</h2><ol><li>Zainstaluj aplikację Tailscale.</li>'
-            '<li>W ustawieniach wybierz „Use a custom coordination server” / „Use alternate server” i zeskanuj kod 1.</li>'
-            '<li>Wybierz logowanie kluczem („Use an auth key”) i zeskanuj kod 2.</li></ol>'
-            '<h2>Komputer (Windows, macOS, Linux)</h2><p>Zainstaluj Tailscale i w terminalu administratora wpisz:</p>'
-            f'<p class="secret">{h(command)}</p>'
-            f'<p class="hint">Adres serwera: <code>{h(server)}</code></p></div>')
 
     def totp_result(self, d: dict) -> str:
         uri = d.get("otpauth_uri") if isinstance(d.get("otpauth_uri"), str) else ""

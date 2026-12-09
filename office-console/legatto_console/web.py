@@ -33,7 +33,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Callable
 
-from . import assets, contract, crypto, data, pages, store, validate
+from . import assets, contract, crypto, data, pages, people, store, validate
 from .validate import Invalid
 
 BASE = pages.BASE
@@ -50,7 +50,7 @@ PASSWORD_MIN = 12
 PASSWORD_MAX = 256
 OWNED_REQUEST_TTL = 30 * 60
 ULID = r"[0-9A-Z]{26}"
-BACK_RE = re.compile(r"(start/[a-z]+|[a-z]+(/[a-z-]+)?)")
+BACK_RE = re.compile(r"(start/[a-z]+|[a-z-]+(/[a-z0-9.-]{1,41}){0,3})")
 SECURITY_HEADERS = (
     ("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; "
                                 "img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
@@ -70,9 +70,13 @@ SECURITY_HEADERS = (
 # Successful requests whose result page is replaced by a redirect (route, flash shown there).
 REDIRECT_ON_OK = {"recovery.confirm": "odzyskiwanie", "console.onboarding": "", "lockdown.enable": "bezpieczenstwo",
                   "lockdown.disable": "bezpieczenstwo"}
+# Successful requests that only change a list: back to the page they came from, with a flash.
+REDIRECT_BACK_ON_OK = ("person.import", "person.device.assign", "device.revoke", "contacts.set")
 # Routes available before the first-run guide is finished.
-ONBOARDING_OPEN = re.compile(r"/(start(/[a-z]+)?|haslo|odzyskiwanie(/kod)?|bezpieczenstwo(/czarna-skrzynka)?"
-                             r"|konto-crm|zadania/.*|ping)")
+ONBOARDING_OPEN = re.compile(r"/(start(/[a-z]+)?|moje-konto|odzyskiwanie(/pakiet|/kod)?|bezpieczenstwo(/czarna-skrzynka)?"
+                             r"|osoby(/.*)?|zadania/.*|ping)")
+LOGIN_PATH = r"[a-z][a-z0-9.-]{1,40}"
+PERSON_ACTIONS = ("link", "crm", "haslo", "kod", "rola")
 
 
 def log(message: str) -> None:
@@ -139,6 +143,7 @@ class Session:
     requests: dict[str, tuple[str, float, str | None]] = field(default_factory=dict)  # id -> (type, submitted, back)
     secrets: dict[str, dict] = field(default_factory=dict)  # id -> values shown once (temporary passwords)
     flash: list[tuple[str, str]] = field(default_factory=list)
+    wizard: dict[str, Any] = field(default_factory=dict)  # answers of „Dodaj osobę” until the request is sent
 
 
 class Sessions:
@@ -255,47 +260,54 @@ class App:
         self.sessions = Sessions(clock)
         self.throttle = Throttle(clock)
         self.get_routes: dict[str, Callable[[Request, Session], Response]] = {
-            "/": self.page_status,
-            "/wydania": self.page_releases,
+            "/": self.page_dashboard,
+            "/osoby": self.page_people,
+            "/osoby/urzadzenia": self.page_people_devices,
+            "/osoby/byle": self.page_people_former,
+            "/osoby/dodaj": self.page_wizard,
+            "/osoby/polacz": self.page_import,
+            "/aktualizacje": self.page_releases,
             "/dostep": self.page_access,
             "/funkcje": self.page_features,
-            "/urzadzenia": self.page_devices,
-            "/odzyskiwanie": self.page_recovery,
+            "/odzyskiwanie": self.page_backup,
+            "/odzyskiwanie/pakiet": self.page_recovery,
             "/odzyskiwanie/kod": self.page_recovery_code,
-            "/kontakty": self.page_contacts,
-            "/konta": self.page_accounts,
-            "/haslo": self.page_password,
+            "/moje-konto": self.page_my_account,
             "/bezpieczenstwo": self.page_security,
             "/bezpieczenstwo/czarna-skrzynka": self.page_blackbox_confirm,
-            "/eksport": self.page_export,
             "/start": self.page_onboarding_start,
-            "/konto-crm": self.page_crm,
         }
         self.actions: dict[str, tuple[Callable[[dict, Session], tuple[str, dict, dict]], str]] = {
-            "/wydania/autosecurity": (self.act_autosecurity, "wydania"),
-            "/wydania/zatwierdz": (self.act_approve, "wydania"),
-            "/wydania/odrzuc": (self.act_reject, "wydania"),
-            "/wydania/wycofaj": (self.act_rollback, "wydania"),
+            "/aktualizacje/autosecurity": (self.act_autosecurity, "aktualizacje"),
+            "/aktualizacje/zatwierdz": (self.act_approve, "aktualizacje"),
+            "/aktualizacje/odrzuc": (self.act_reject, "aktualizacje"),
+            "/aktualizacje/wycofaj": (self.act_rollback, "aktualizacje"),
             "/dostep/otworz": (self.act_bg_enable, "dostep"),
             "/dostep/zamknij": (self.act_bg_disable, "dostep"),
             "/funkcje": (self.act_feature, "funkcje"),
-            "/urzadzenia/dodaj": (self.act_enroll, "urzadzenia"),
-            "/urzadzenia/usun": (self.act_revoke, "urzadzenia"),
-            "/urzadzenia/personel": (self.act_staff, "urzadzenia"),
-            "/odzyskiwanie": (self.act_recovery, "odzyskiwanie"),
-            "/odzyskiwanie/potwierdz": (self.act_recovery_confirm, "odzyskiwanie"),
-            "/kontakty": (self.act_contacts, "kontakty"),
-            "/konta/dodaj": (self.act_user_add, "konta"),
-            "/konta/usun": (self.act_user_remove, "konta"),
-            "/konta/reset-totp": (self.act_user_reset_totp, "konta"),
-            "/konta/haslo-tymczasowe": (self.act_user_temp_password, "konta"),
-            "/haslo": (self.act_password, "haslo"),
+            "/osoby/dodaj/utworz": (self.act_person_add, "osoby/dodaj"),
+            "/osoby/polacz": (self.act_person_import, "osoby"),
+            "/osoby/crm": (self.act_person_crm_create, "osoby"),
+            "/osoby/link": (self.act_person_crm_link, "osoby"),
+            "/osoby/rola": (self.act_person_role, "osoby"),
+            "/osoby/klucz": (self.act_person_key, "osoby"),
+            "/osoby/zatwierdz": (self.act_person_approve, "osoby"),
+            "/osoby/przypisz": (self.act_person_assign, "osoby/urzadzenia"),
+            "/osoby/odbierz": (self.act_person_revoke, "osoby"),
+            "/osoby/wznow": (self.act_person_resume, "osoby"),
+            "/osoby/odlacz": (self.act_revoke, "osoby/urzadzenia"),
+            "/osoby/haslo-startowe": (self.act_user_temp_password, "osoby"),
+            "/osoby/kod": (self.act_user_reset_totp, "osoby"),
+            "/moje-konto/haslo": (self.act_password, "moje-konto"),
+            "/moje-konto/kod": (self.act_own_totp, "moje-konto"),
+            "/odzyskiwanie": (self.act_recovery, "odzyskiwanie/pakiet"),
+            "/odzyskiwanie/potwierdz": (self.act_recovery_confirm, "odzyskiwanie/pakiet"),
+            "/bezpieczenstwo/kontakty": (self.act_contacts, "bezpieczenstwo"),
             "/bezpieczenstwo/blokada": (self.act_lockdown_enable, "bezpieczenstwo"),
             "/bezpieczenstwo/odblokuj": (self.act_lockdown_disable, "bezpieczenstwo"),
             "/bezpieczenstwo/czarna-skrzynka": (self.act_blackbox, "bezpieczenstwo/czarna-skrzynka"),
-            "/eksport": (self.act_export, "eksport"),
+            "/eksport": (self.act_export, "odzyskiwanie"),
             "/start/zakoncz": (self.act_onboarding, "start/koniec"),
-            "/konto-crm": (self.act_crm_first_account, "konto-crm"),
         }
 
     # --- entry point ---------------------------------------------------------------------------------
@@ -355,10 +367,19 @@ class App:
         if session is None:
             return pages.View(self.config.tz, self.config.title)
         flash, session.flash = session.flash, []
+        doc = data.people_doc()
+        me = doc["people"].get(session.login) or {}
+        update = data.status("update") or {}
+        waiting = sum(len(p.get("waiting") or []) for p in people.active(doc).values())
+        alerts = {"recovery_missing": self.recovery_state().get("state") != "confirmed",
+                  "people_waiting": f"{waiting} urządzenie" if waiting == 1 else f"{waiting} urządzenia" if waiting else "",
+                  "release_waiting": any(isinstance(p, dict) and p.get("state") == "waiting-approval"
+                                         for p in update.get("pending") or [])}
         return pages.View(self.config.tz, self.config.title, session.login, session.display_name, session.csrf, flash,
                           crm_url=f"https://{self.config.crm_host}/" if self.config.crm_host else None,
                           lockdown=data.status("lockdown"), onboarding_done=self.onboarding_done(),
-                          idle_seconds=IDLE_LOGOUT_SECONDS, crm_needed=not data.crm_configured())
+                          idle_seconds=IDLE_LOGOUT_SECONDS, alerts=alerts,
+                          role_label=people.ROLE_LABELS.get(me.get("role"), "") if me.get("state") != "removed" else "")
 
     @staticmethod
     def onboarding_done() -> bool:
@@ -403,13 +424,19 @@ class App:
         match = re.fullmatch(rf"/zadania/({ULID})/plik/(file|card|zip)", route)
         if match:
             return self.download(session, match.group(1), match.group(2))
-        if session.must_change and route != "/haslo":
-            return Response.redirect(BASE + "/haslo")
+        if session.must_change and route != "/moje-konto":
+            return Response.redirect(BASE + "/moje-konto")
         if not self.onboarding_done() and not ONBOARDING_OPEN.fullmatch(route):
             return Response.redirect(BASE + "/start/witaj")
         match = re.fullmatch(r"/start/([a-z]+)", route)
         if match:
             return self.page_onboarding(req, session, match.group(1))
+        match = re.fullmatch(r"/osoby/urzadzenia/([1-9][0-9]{0,9})/(odlacz|przypisz)", route)
+        if match:
+            return self.page_node_action(session, match.group(1), match.group(2))
+        match = re.fullmatch(rf"/osoby/({LOGIN_PATH})(?:/([a-z]+))?", route)
+        if match and match.group(1) not in ("urzadzenia", "byle", "dodaj", "polacz"):
+            return self.page_person(req, session, match.group(1), match.group(2))
         match = re.fullmatch(rf"/eksport/({ULID})", route)
         if match:
             return self.page_export_progress(session, match.group(1))
@@ -456,8 +483,80 @@ class App:
             view.flash.append(("error", error))
         return self.html(view.setup(pre), status, headers)
 
-    def page_status(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).status(data.all_status(), self.clock(), self.recovery_state()))
+    def todo_items(self, snap: dict, doc: dict, now: float) -> list[dict]:
+        """„Do zrobienia” on the dashboard in a fixed order of priority (see the 0.3.0 mockup)."""
+        items: list[dict] = []
+        lockdown = data.status("lockdown") or {}
+        if lockdown.get("mode") == "lockdown":
+            items.append({"level": "bad", "title": "Blokada tymczasowa jest włączona",
+                          "text": "CRM jest zamknięty dla wszystkich. Zdejmij ją, gdy zagrożenie minie.",
+                          "href": "bezpieczenstwo", "button": "Zarządzaj blokadą"})
+        if self.recovery_state().get("state") != "confirmed":
+            items.append({"level": "bad", "title": "Zapisz pakiet odzyskiwania",
+                          "text": "Zajmie ok. 10 minut. Przygotuj kartkę i pendrive. Bez pakietu nie odzyskasz dostępu "
+                                  "po awarii.", "href": "odzyskiwanie/pakiet", "button": "Zapisz pakiet"})
+        contacts = data.contacts()
+        if not (isinstance(contacts, dict) and isinstance(contacts.get("primary"), dict)):
+            items.append({"level": "warn", "title": "Uzupełnij kontakty incydentów",
+                          "text": "Kogo dostawca powiadamia o incydencie i kto zgłasza naruszenie do UODO.",
+                          "href": "bezpieczenstwo#kontakty", "button": "Uzupełnij"})
+        crm = data.crm(snap)
+        built = people.build(doc, data.nodes(snap), crm.get("accounts") or [], store.load_users(), data.staff(snap), now)
+        for row in built["rows"]:
+            for waiting in row["person"].get("waiting") or []:
+                kind = waiting.get("kind")
+                items.append({"level": "warn", "title": f"Zatwierdź {'komputer' if kind == 'computer' else 'telefon'}: "
+                                                        f"{row['person'].get('full_name')}",
+                              "text": f"Urządzenie czeka od {validate.local_display(waiting.get('since'), self.config.tz)}. "
+                                      "Zrób to, gdy ta osoba jest obok Ciebie.",
+                              "href": f"osoby/{row['login']}/zatwierdz?urzadzenie={kind}", "button": "Zatwierdź"})
+        for row in built["rows"]:
+            account = row["account"]
+            if row["person"].get("state") == "active" and account and account.get("is_active") is not False \
+                    and not account.get("password_set"):
+                expires = people.link_expires(row["person"])
+                text = ("Link do CRM wygasł. " if expires is not None and expires < now else
+                        f"Link do CRM ważny do {validate.local_display(validate.format_utc(expires), self.config.tz)}. "
+                        if expires else "")
+                items.append({"level": "", "title": f"{row['person'].get('full_name')}: jeszcze bez hasła do CRM",
+                              "text": text + "Karta zginęła? Daj nowy link.", "href": f"osoby/{row['login']}/link",
+                              "button": "Nowy link"})
+        admins = store.regular_active_users(store.load_users())
+        if len(admins) == 1:
+            items.append({"level": "", "title": "Dodaj drugiego administratora",
+                          "text": "Gdy jedyny administrator zgubi telefon, nikt nie przywróci mu dostępu do panelu.",
+                          "href": "osoby/dodaj?rola=administrator", "button": "Dodaj"})
+        if crm.get("ok") and crm.get("resend") is False:
+            items.append({"level": "", "title": "Skonfiguruj wysyłkę e-maili (Resend)",
+                          "text": "Bez niej linków do CRM nie da się wysłać e-mailem — przekazujesz je tylko osobiście. "
+                                  "Ustawisz ją w CRM: Integracje → Powiadomienia.",
+                          "href": "osoby", "button": "Osoby"})
+        update = data.status("update") or {}
+        for pending in update.get("pending") or []:
+            if isinstance(pending, dict) and pending.get("state") == "waiting-approval":
+                items.append({"level": "", "title": "Nowa wersja systemu czeka na Twoją decyzję",
+                              "text": f"Wersja {pending.get('version')}. Po zatwierdzeniu zainstaluje się w nocy.",
+                              "href": "aktualizacje", "button": "Zobacz"})
+                break
+        breakglass = data.status("breakglass") or {}
+        if breakglass.get("active"):
+            items.append({"level": "", "title": "Dostęp serwisowy jest otwarty",
+                          "text": "Dostawca może się zalogować do "
+                                  f"{validate.local_display(breakglass.get('expires_at'), self.config.tz)}. Zamknij go, "
+                                  "gdy praca jest skończona.", "href": "dostep", "button": "Zobacz"})
+        return items
+
+    def people_data(self, snap: dict | None = None) -> tuple[dict, dict, dict]:
+        snap = data.snapshot() if snap is None else snap
+        doc = data.people_doc()
+        built = people.build(doc, data.nodes(snap), data.crm(snap).get("accounts") or [], store.load_users(),
+                             data.staff(snap), self.clock())
+        return snap, doc, built
+
+    def page_dashboard(self, req: Request, session: Session) -> Response:
+        snap, doc, built = self.people_data()
+        return self.html(self.view(session).dashboard(data.all_status(), self.clock(),
+                                                      self.todo_items(snap, doc, self.clock()), built["counts"]))
 
     def pending_items(self) -> tuple[dict | None, list[dict]]:
         update = data.status("update")
@@ -482,8 +581,178 @@ class App:
         widening = [i for i in items if i.get("egress_widening") or (i["_detail"].get("egress") or {}).get("widening")]
         return self.html(self.view(session).features(data.features(), data.status("egress"), widening))
 
-    def page_devices(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).devices(data.snapshot()))
+    def page_people(self, req: Request, session: Session) -> Response:
+        return self.html(self.view(session).people_list(self.people_data()[2]))
+
+    def page_people_devices(self, req: Request, session: Session) -> Response:
+        snap, doc, built = self.people_data()
+        section = snap.get("nodes") if isinstance(snap.get("nodes"), dict) else {}
+        view = self.view(session)
+        if section and not section.get("ok", True):
+            view.flash.append(("error", "Nie udało się odświeżyć listy urządzeń; pokazuję ostatnią znaną."))
+        return self.html(view.people_devices(built, data.nodes(snap), doc, section.get("ts")))
+
+    def page_people_former(self, req: Request, session: Session) -> Response:
+        return self.html(self.view(session).people_former(self.people_data()[2]))
+
+    def page_person(self, req: Request, session: Session, login: str, action: str | None) -> Response:
+        snap, doc, built = self.people_data()
+        row = next((r for r in built["rows"] + built["former"] if r["login"] == login), None)
+        if row is None:
+            return self.html(self.view(session).error("Nie znaleziono", "Nie ma takiej osoby na liście."), 404)
+        resend = data.crm(snap).get("resend") is True
+        removed = row["person"].get("state") == "removed"
+        if action is None:
+            history = [e for e in data.audit_tail(("console", "device"), 400)
+                       if isinstance(e.get("params"), dict) and (e["params"].get("login") == login
+                                                                 or e["params"].get("owner") == login)
+                       and e.get("event") != "console.request"]
+            return self.html(self.view(session).person_details(row, history, resend))
+        if action == "odbierz":
+            others = [u for u in store.regular_active_users(store.load_users()) if u != login]
+            return self.html(self.view(session).revoke_page(row, req.query.get("tryb", ""), not others))
+        if removed:
+            return Response.redirect(f"{BASE}/osoby/{login}")
+        if action in PERSON_ACTIONS:
+            if (action in ("haslo", "kod") and (login == session.login or row["user"] is None)) \
+                    or (action == "rola" and (login == session.login or row["person"].get("role") == "posel")) \
+                    or (action == "link" and not row["person"].get("crm_id")) \
+                    or (action == "crm" and row["person"].get("crm_id")):
+                return Response.redirect(f"{BASE}/osoby/{login}")
+            return self.html(self.view(session).person_action(row, action, resend))
+        if action == "urzadzenie":
+            return self.html(self.view(session).device_add(row))
+        if action == "zatwierdz":
+            device = req.query.get("urzadzenie")
+            device = device if device in contract.DEVICE_KINDS else "iphone"
+            vpn = store.office_env().get("LEGATTO_HOST_VPN", "")
+            return self.html(self.view(session).approve_page(row, device, f"https://{vpn}" if vpn else ""))
+        return self.html(self.view(session).error("Nie znaleziono", "Nie ma takiej strony."), 404)
+
+    def page_node_action(self, session: Session, node_id: str, action: str) -> Response:
+        snap, doc, built = self.people_data()
+        node = next((n for n in data.nodes(snap) if str(n.get("id")) == node_id), None)
+        if node is None or people.is_server(node) or people.is_vendor(node):
+            return self.html(self.view(session).error("Nie znaleziono", "Nie ma takiego urządzenia."), 404)
+        owner = people.owner_of(node, doc)
+        if action == "przypisz":
+            if owner is not None:
+                return Response.redirect(f"{BASE}/osoby/{owner}")
+            return self.html(self.view(session).assign_page(node, built["rows"]))
+        return self.html(self.view(session).detach_page(node, (doc["people"].get(owner or "") or None)))
+
+    def page_wizard(self, req: Request, session: Session) -> Response:
+        query = req.query
+        if "krok" not in query:  # a new wizard: presets from the link (first-run guide, „Dodaj ponownie”)
+            back = self.back_param(query.get("back"))
+            session.wizard = {"back": back}
+            role = query.get("rola")
+            if role == "posel":
+                session.wizard.update({"role": "posel", "panel": False})
+            elif role == "administrator":
+                session.wizard["role"] = "administrator"
+            again = data.people_doc()["people"].get(query.get("ponownie", ""))
+            if isinstance(again, dict) and again.get("state") == "removed":
+                session.wizard.update({k: again.get(k) for k in ("full_name", "email", "login")})
+                if again.get("role") in ("administrator", "pracownik", "asystent"):
+                    session.wizard["role"] = again["role"]
+        try:
+            step = min(max(int(query.get("krok", "1")), 1), 4)
+        except ValueError:
+            step = 1
+        w = session.wizard
+        needed = {2: ("full_name", "email", "login"), 3: ("role",), 4: ("device",)}
+        for earlier in range(2, step + 1):
+            if any(not w.get(key) for key in needed[earlier]):
+                return Response.redirect(f"{BASE}/osoby/dodaj?krok={earlier - 1}")
+        if w.get("role") == "posel" and self.onboarding_done():
+            session.wizard = {}
+            session.flash.append(("error", "Konto Posła zakłada się tylko w pierwszej konfiguracji."))
+            return Response.redirect(f"{BASE}/osoby")
+        admins = len(store.regular_active_users(store.load_users()))
+        info = {"admins": admins, "resend": data.crm().get("resend") is True}
+        return self.html(self.view(session).wizard(step, w, info))
+
+    def wizard_step(self, req: Request, session: Session, form: dict) -> Response:
+        """POST /osoby/dodaj: one answer of the wizard, kept in the session (no request, no TOTP)."""
+        w = session.wizard
+        try:
+            step = int(form.get("krok", ""))
+        except ValueError:
+            step = 0
+        try:
+            if step == 1:
+                full_name = validate.plain_text(self._text(form.get("full_name", "")), "full_name", 2,
+                                                validate.CRM_NAME_MAX)
+                email = validate.crm_email(form.get("email", "").strip().lower())
+                login = form.get("login", "").strip().lower() or self.free_login(full_name)
+                if not login:
+                    raise Invalid("bad_login", "Nie udało się utworzyć loginu z imienia i nazwiska. Wpisz go w "
+                                               "„Szczegóły: login”.")
+                validate.person_login(login)
+                self.check_free_login(login)
+                w.update({"full_name": full_name, "email": email, "login": login})
+            elif step == 2:
+                if w.get("role") == "posel":
+                    w["panel"] = form.get("panel") == "1"
+                else:
+                    role = form.get("role", "")
+                    if role not in ("pracownik", "administrator"):
+                        raise Invalid("bad_params", "Wybierz rolę.")
+                    w["role"] = "asystent" if role == "pracownik" and form.get("scope") == "view" else role
+            elif step == 3:
+                device = form.get("device", "")
+                if device not in contract.DEVICE_KINDS + ("none",):
+                    raise Invalid("bad_params", "Wybierz urządzenie.")
+                ttl = form.get("key_ttl", contract.PREAUTH_TTL)
+                w.update({"device": device, "device_label": validate.plain_text(
+                    self._text(form.get("device_label", "")), "device_label", 0, validate.DEVICE_LABEL_MAX),
+                          "key_ttl": ttl if ttl in (contract.PREAUTH_TTL, contract.PREAUTH_TTL_CARD)
+                          else contract.PREAUTH_TTL})
+            else:
+                raise Invalid("bad_params", "Nieznany krok kreatora.")
+        except Invalid as exc:
+            session.flash.append(("error", str(exc)))
+            return Response.redirect(f"{BASE}/osoby/dodaj?krok={max(step, 1)}")
+        return Response.redirect(f"{BASE}/osoby/dodaj?krok={step + 1}")
+
+    @staticmethod
+    def taken_logins() -> set[str]:
+        doc = data.people_doc()
+        return (set(people.active(doc)) | set(store.load_users()) | set(data.staff())
+                | {contract.EMERGENCY_LOGIN})
+
+    def free_login(self, full_name: str) -> str:
+        base = validate.login_from_name(full_name)
+        if not base:
+            return ""
+        taken = self.taken_logins()
+        for suffix in [""] + [f"-{n}" for n in range(2, 50)]:
+            candidate = base[:41 - len(suffix)] + suffix
+            if candidate not in taken and validate.LOGIN_RE.fullmatch(candidate):
+                return candidate
+        return ""
+
+    def check_free_login(self, login: str) -> None:
+        if login in self.taken_logins():
+            raise Invalid("exists", f"Login {login} jest już zajęty. Wpisz inny w „Szczegóły: login”.")
+
+    def page_import(self, req: Request, session: Session) -> Response:
+        snap, doc, built = self.people_data()
+        login, crm_id = req.query.get("login", ""), req.query.get("crm", "")
+        entry = next((e for e in built["legacy"] if (login and e["login"] == login)
+                      or (crm_id and (e.get("crm") or {}).get("id") == crm_id)), None)
+        if entry is None:
+            return Response.redirect(f"{BASE}/osoby")
+        linked = {p.get("crm_id") for p in people.active(doc).values()}
+        accounts = [a for a in data.crm(snap).get("accounts") or [] if a.get("id") not in linked]
+        suggestion = self.free_login(entry.get("full_name") or "") if not entry.get("login") else entry["login"]
+        return self.html(self.view(session).import_page(entry, accounts, suggestion))
+
+    def page_backup(self, req: Request, session: Session) -> Response:
+        admin_url = f"https://{self.config.host}/admin/eksport-danych"
+        return self.html(self.view(session).backup_overview(data.all_status(), self.recovery_state(),
+                                                            data.status("export"), admin_url))
 
     def page_recovery(self, req: Request, session: Session) -> Response:
         back = self.back_param(req.query.get("back"))
@@ -492,38 +761,23 @@ class App:
     def page_recovery_code(self, req: Request, session: Session) -> Response:
         back = self.back_param(req.query.get("back"))
         if self.recovery_state().get("state") == "confirmed" or req.query.get("rozumiem") != "1":
-            return Response.redirect(f"{BASE}/odzyskiwanie" + (f"?back={back}" if back else ""))
+            return Response.redirect(f"{BASE}/odzyskiwanie/pakiet" + (f"?back={back}" if back else ""))
         return self.html(self.view(session).recovery_code(back, onboarding=back is not None))
 
-    def page_contacts(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).contacts(data.contacts()))
-
-    def page_accounts(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).accounts(store.load_users()))
-
-    def page_password(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).password(session.must_change))
+    def page_my_account(self, req: Request, session: Session) -> Response:
+        return self.html(self.view(session).my_account(session.must_change))
 
     def page_security(self, req: Request, session: Session) -> Response:
-        return self.html(self.view(session).security(data.status("lockdown")))
+        return self.html(self.view(session).security(data.status("lockdown"), data.contacts(),
+                                                     data.audit_tail(("console", "device", "lockdown"), 40)))
 
     def page_blackbox_confirm(self, req: Request, session: Session) -> Response:
         return self.html(self.view(session).blackbox_confirm(data.status("lockdown"), self.config.slug))
-
-    def page_export(self, req: Request, session: Session) -> Response:
-        admin_url = f"https://{self.config.host}/admin/eksport-danych"
-        return self.html(self.view(session).export(data.status("export"), admin_url))
 
     def page_export_progress(self, session: Session, eid: str) -> Response:
         if eid not in session.requests:
             return self.html(self.view(session).expired_result(eid), 404)
         return self.html(self.view(session).export_progress(eid, data.export_result(eid)))
-
-    def page_crm(self, req: Request, session: Session) -> Response:
-        if data.crm_configured():  # bootstrap only: later accounts are made by the Poseł in the CRM
-            session.flash.append(("info", "CRM ma już konto Posła. Kolejne konta zakłada Poseł w CRM."))
-            return Response.redirect(BASE + "/")
-        return self.html(self.view(session).crm_first_account(data.crm()))
 
     def page_onboarding_start(self, req: Request, session: Session) -> Response:
         return Response.redirect(BASE + "/start/witaj")
@@ -533,7 +787,7 @@ class App:
             return self.html(self.view(session).error("Nie znaleziono", "Nie ma takiego kroku."), 404)
         return self.html(self.view(session).onboarding(
             step, contacts=data.contacts(), features=data.features(), update=data.status("update"),
-            users=store.load_users(), snap=data.snapshot(), recovery=self.recovery_state()))
+            users=store.load_users(), crm=data.crm(), registry=data.people_doc(), recovery=self.recovery_state()))
 
     def page_result(self, session: Session, rid: str) -> Response:
         owned = session.requests.get(rid)
@@ -556,20 +810,49 @@ class App:
             session.flash.append(("ok", str(result.get("message") or "Wykonano.")))
             target = back if rtype == "recovery.confirm" and back else REDIRECT_ON_OK[rtype]
             return Response.redirect(f"{BASE}/{target}")
-        if ok and back and back.startswith("start/") and rtype not in ("device.enroll", "console.user.add",
-                                                                       "crm.first_account"):
+        data_ = result.get("data") if isinstance(result.get("data"), dict) else {}
+        login = (data_.get("person") or {}).get("login") if isinstance(data_.get("person"), dict) else None
+        if ok and rtype == "person.add":
+            done = session.wizard.get("back") or (f"osoby/{login}" if login else "osoby")
+            session.wizard = {}
+            return self.html(self.view(session).person_card(data_, done))
+        if ok and rtype == "person.device.approve":
+            row = next((r for r in self.people_data()[2]["rows"] if r["login"] == login), None)
+            return self.html(self.view(session).approve_done(result, row))
+        if ok and rtype in REDIRECT_BACK_ON_OK:
+            session.flash.append(("ok", str(result.get("message") or "Wykonano.")))
+            if rtype == "person.import":
+                target = f"osoby/{self.result_login(result, session, rid)}"
+            elif rtype == "device.revoke":
+                target = "osoby/urzadzenia"
+            else:
+                target = back or self.back_for(rtype)
+            return Response.redirect(f"{BASE}/{target}")
+        if ok and back and back.startswith("start/") and not rtype.startswith(("person.", "console.user.")):
             session.flash.append(("ok", str(result.get("message") or "Wykonano.")))
             return Response.redirect(f"{BASE}/{back}")
         extra = session.secrets.get(rid) if ok else None
-        target = "haslo" if session.must_change else (back or self.back_for(rtype))
+        if rtype.startswith("person.") and rtype != "person.add" and (login or data_.get("login")):
+            target = f"osoby/{login or data_.get('login')}"
+        else:
+            target = back or self.back_for(rtype)
+        if session.must_change:
+            target = "moje-konto"
+        if rtype == "person.add":
+            target = "osoby/dodaj?krok=4"
         return self.html(self.view(session).result(result, extra, target))
 
     @staticmethod
+    def result_login(result: dict, session: Session, rid: str) -> str:
+        login = (session.secrets.get(rid) or {}).get("login")
+        return login if isinstance(login, str) and validate.LOGIN_RE.fullmatch(login) else ""
+
+    @staticmethod
     def back_for(rtype: str) -> str:
-        return {"breakglass": "dostep", "update": "wydania", "device": "urzadzenia",
-                "staff": "urzadzenia", "features": "funkcje", "recovery": "odzyskiwanie", "contacts": "kontakty",
-                "console": "konta", "lockdown": "bezpieczenstwo", "export": "eksport",
-                "crm": "konto-crm"}.get(rtype.split(".")[0], "")
+        return {"breakglass": "dostep", "update": "aktualizacje", "device": "osoby/urzadzenia", "person": "osoby",
+                "features": "funkcje", "recovery": "odzyskiwanie", "contacts": "bezpieczenstwo",
+                "console": "moje-konto", "lockdown": "bezpieczenstwo", "export": "odzyskiwanie"}.get(
+                    rtype.split(".")[0], "")
 
     def apply_result(self, session: Session, result: dict) -> None:
         """Session side effects of finished requests (password change clears the must-change flag)."""
@@ -683,11 +966,13 @@ class App:
             return Response(303, b"", "text/plain; charset=utf-8",
                             [("Location", BASE + "/logowanie" + ("?powod=bezczynnosc" if idle else "")),
                              ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")])
+        if session.must_change and route != "/moje-konto/haslo":
+            return Response.redirect(BASE + "/moje-konto")
+        if route == "/osoby/dodaj":
+            return self.wizard_step(req, session, form)
         action = self.actions.get(route)
         if action is None:
             return self.html(self.view(session).error("Nie znaleziono", "Nie ma takiej operacji."), 404)
-        if session.must_change and route != "/haslo":
-            return Response.redirect(BASE + "/haslo")
         builder, back = action
         requested_back = self.back_param(form.get("back"))
         error_back = requested_back or back
@@ -706,6 +991,8 @@ class App:
             pack = form.get("rid", "")
             if route == "/odzyskiwanie/potwierdz" and re.fullmatch(ULID, pack) and pack in session.requests:
                 return Response.redirect(f"{BASE}/zadania/{pack}")  # stay on the page with the passphrase
+            if route == "/osoby/dodaj/utworz":
+                return Response.redirect(f"{BASE}/osoby/dodaj?krok=4")
             return Response.redirect(f"{BASE}/{error_back}")
         session.requests[rid] = (rtype, self.clock(), requested_back)
         if extra:
@@ -787,7 +1074,7 @@ class App:
                                         req.ip, must_change)
         log(f"login {login} from {req.ip}")
         return Response(303, b"", "text/plain; charset=utf-8",
-                        [("Location", BASE + ("/haslo" if must_change else "/")),
+                        [("Location", BASE + ("/moje-konto" if must_change else "/")),
                          ("Set-Cookie", f"{SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict"),
                          ("Set-Cookie", f"{PRE_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")])
 
@@ -897,21 +1184,8 @@ class App:
                                 if form.get(f"{feature}_provider_{name}") == "1"]
         return "features.set", params, {}
 
-    def act_enroll(self, form: dict, session: Session) -> tuple[str, dict, dict]:
-        kind = form.get("kind", "")
-        params: dict[str, Any] = {"kind": kind}
-        if kind == "staff":
-            if not form.get("login"):
-                raise Invalid("bad_params", "Wybierz pracownika z listy personelu.")
-            params["login"] = form["login"]
-        return "device.enroll", params, {}
-
     def act_revoke(self, form: dict, session: Session) -> tuple[str, dict, dict]:
         return "device.revoke", {"node_id": form.get("node_id", "")}, {}
-
-    def act_staff(self, form: dict, session: Session) -> tuple[str, dict, dict]:
-        staff = self._lines(form.get("staff", ""))
-        return "staff.set", {"staff": sorted(set(staff))}, {}
 
     def act_recovery(self, form: dict, session: Session) -> tuple[str, dict, dict]:
         if form.get("rozumiem") != "1":
@@ -931,20 +1205,19 @@ class App:
                 params[key] = person
         return "contacts.set", params, {}
 
-    def act_user_add(self, form: dict, session: Session) -> tuple[str, dict, dict]:
-        return "console.user.add", {"login": form.get("login", "").strip().lower(),
-                                    "display_name": self._text(form.get("display_name", ""))}, {}
-
-    def act_user_remove(self, form: dict, session: Session) -> tuple[str, dict, dict]:
-        return "console.user.remove", {"login": form.get("login", "")}, {}
-
     def act_user_reset_totp(self, form: dict, session: Session) -> tuple[str, dict, dict]:
-        return "console.user.reset_totp", {"login": form.get("login", "")}, {}
+        login = validate.console_login(form.get("login", ""))
+        if login == session.login:
+            raise Invalid("bad_params", "Własny kod zmieniasz w „Moje konto”.")
+        return "console.user.reset_totp", {"login": login}, {}
+
+    def act_own_totp(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "console.user.reset_totp", {"login": session.login}, {}
 
     def act_user_temp_password(self, form: dict, session: Session) -> tuple[str, dict, dict]:
         login = validate.console_login(form.get("login", ""))
         if login == session.login:
-            raise Invalid("bad_params", "Własne hasło zmieniasz na stronie „Zmień własne hasło”.")
+            raise Invalid("bad_params", "Własne hasło zmieniasz w „Moje konto”.")
         temporary = crypto.new_password()
         return "console.user.password", {"login": login, "scrypt": crypto.scrypt_hash(temporary)}, \
             {"temporary_password": temporary}
@@ -980,13 +1253,65 @@ class App:
         contacts = data.contacts()
         if not (isinstance(contacts, dict) and isinstance(contacts.get("primary"), dict)):
             raise Invalid("onboarding_incomplete", "Najpierw zapisz kontakty incydentów.")
+        if self.recovery_state().get("state") != "confirmed":
+            raise Invalid("onboarding_incomplete", "Najpierw zapisz i potwierdź pakiet odzyskiwania.")
         return "console.onboarding", {}, {}
 
-    def act_crm_first_account(self, form: dict, session: Session) -> tuple[str, dict, dict]:
-        if data.crm_configured():
-            raise Invalid("crm_configured", "CRM ma już konto Posła. Kolejne konta zakłada Poseł w CRM.")
-        return "crm.first_account", {"email": form.get("email", "").strip().lower(),
-                                     "full_name": self._text(form.get("full_name", ""))}, {}
+    # --- people ---------------------------------------------------------------------------------------------
+    def act_person_add(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        w = session.wizard
+        if not all(w.get(k) for k in ("full_name", "email", "login", "role", "device")):
+            raise Invalid("wizard_incomplete", "Kreator nie jest kompletny. Zacznij od pierwszego kroku.")
+        role = w["role"]
+        panel = bool(w.get("panel")) if role == "posel" else role == "administrator"
+        send = form.get("send_email") == "1"
+        if send and data.crm().get("resend") is not True:
+            raise Invalid("resend_missing", "Wysyłka e-maili nie jest skonfigurowana. Przekaż link osobiście.")
+        return "person.add", {"login": w["login"], "full_name": w["full_name"], "email": w["email"], "role": role,
+                              "panel": panel, "device": w["device"], "device_label": w.get("device_label") or "",
+                              "key_ttl": w.get("key_ttl") or contract.PREAUTH_TTL, "send_email": send}, {}
+
+    def act_person_import(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        login = form.get("login", "").strip().lower()
+        return "person.import", {"login": login, "full_name": self._text(form.get("full_name", "")),
+                                 "crm_id": form.get("crm_id", "")}, {"login": login}
+
+    def act_person_crm_create(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.crm_create", {"login": form.get("login", ""), "email": form.get("email", "").strip().lower(),
+                                     "send_email": form.get("send_email") == "1"}, {}
+
+    def act_person_crm_link(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.crm_link", {"login": form.get("login", ""), "send_email": form.get("send_email") == "1"}, {}
+
+    def act_person_role(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.role.set", {"login": form.get("login", ""), "role": form.get("role", "")}, {}
+
+    def act_person_key(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.device.key", {"login": form.get("login", ""), "device": form.get("device", ""),
+                                     "device_label": self._text(form.get("device_label", "")),
+                                     "key_ttl": form.get("key_ttl", contract.PREAUTH_TTL)}, {}
+
+    def act_person_approve(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.device.approve", {"login": form.get("login", ""),
+                                         "auth_id": validate.auth_id_from_text(form.get("auth_code", "")),
+                                         "device": form.get("device", ""),
+                                         "device_label": self._text(form.get("device_label", ""))}, {}
+
+    def act_person_assign(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.device.assign", {"login": form.get("login", ""), "node_id": form.get("node_id", "")}, {}
+
+    def act_person_revoke(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        mode = form.get("mode", "")
+        params: dict[str, Any] = {"login": form.get("login", ""), "mode": mode}
+        if mode == "devices":
+            params["node_ids"] = [key[5:] for key, value in form.items()
+                                  if key.startswith("node_") and value == "1" and validate.NODE_ID_RE.fullmatch(key[5:])]
+            if not params["node_ids"]:
+                raise Invalid("bad_params", "Zaznacz urządzenie do odłączenia.")
+        return "person.revoke", params, {}
+
+    def act_person_resume(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.resume", {"login": form.get("login", "")}, {}
 
 
 # --- server -------------------------------------------------------------------------------------------------

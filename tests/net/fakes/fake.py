@@ -83,8 +83,35 @@ def headscale(argv):
             return 0
         if args[:2] == ["preauthkeys", "create"]:
             st["keys_issued"] = st.get("keys_issued", 0) + 1
-            print(json.dumps({"key": f"fakekey{st['keys_issued']:04d}", "expiration": {"seconds": 4102444800}}))
+            print(json.dumps({"id": st["keys_issued"], "key": f"fakekey{st['keys_issued']:04d}",
+                              "expiration": {"seconds": 4102444800}}))
             return 0
+        if args[:2] == ["preauthkeys", "expire"]:
+            st.setdefault("keys_expired", []).append(args[args.index("--id") + 1])
+            return 0
+        if args[:2] == ["auth", "register"]:
+            # Pending web-auth registrations: {"<auth id>": "<hostname>"} put there by the test.
+            auth_id, user = args[args.index("--auth-id") + 1], args[args.index("--user") + 1]
+            pending = st.setdefault("pending_auth", {})
+            if auth_id not in pending or user not in [u["name"] for u in st["users"]]:
+                print("Error: registering node: auth ID not found", file=sys.stderr)
+                return 1
+            ident = 1 + max([int(n["id"]) for n in st["nodes"]] or [0])
+            hostname = pending.pop(auth_id)
+            new = {"id": ident, "name": hostname, "given_name": hostname,
+                   "user": {"id": "9", "name": user}, "ip_addresses": [f"100.64.0.{ident}", f"fd7a:115c:a1e0::{ident}"],
+                   "tags": [], "online": True, "last_seen": "2026-11-21T10:00:00Z", "expiry": "0001-01-01T00:00:00Z"}
+            st["nodes"].append(new)
+            print(json.dumps(new))
+            return 0
+        if args[:2] == ["nodes", "tag"]:
+            ident, tags = args[args.index("--identifier") + 1], args[args.index("--tags") + 1].split(",")
+            for n in st["nodes"]:
+                if str(n["id"]) == ident:
+                    n["tags"], n["user"] = tags, {"id": "0", "name": "tagged-devices"}
+                    return 0
+            print("Error: node not found", file=sys.stderr)
+            return 1
         if args[:2] == ["policy", "check"]:
             path = args[args.index("--file") + 1]
             try:

@@ -329,35 +329,24 @@ class Handlers(TreeCase):
         self.assertEqual((res["status"], res["code"]), ("rejected", "bad_params"))
         self.assertEqual(len(self.tree.calls(contract.CLI_UPDATE)), calls)
 
-    def test_devices_and_staff(self):
+    def test_device_revoke_forgets_the_owner(self):
         self.tree.fake(contract.CLI_TAILNET, {
-            "enroll": {"rc": 0, "stdout": {"kind": "staff", "user": "anna.nowak", "tags": [], "key": "hskey-abc",
-                                           "expires_at": "2026-11-21T10:30:00Z",
-                                           "login_server": "https://vpn.example.pl"}},
             "revoke": {"rc": 0, "stdout": {"node_id": "7", "name": "anna-telefon"}},
-            "staff-set": {"rc": 0, "stdout": {}},
             "nodes": {"rc": 0, "stdout": {"nodes": [
-                {"id": "1", "name": "srv", "user": "server", "tags": ["tag:server"], "ip4": "100.64.0.1",
+                {"id": "1", "name": "srv", "user": "tagged-devices", "tags": ["tag:server"], "ip4": "100.64.0.1",
                  "ip6": "fd7a:115c:a1e0::1", "online": True, "last_seen": None, "expiry": None},
-                {"id": "7", "name": "anna-telefon", "user": "anna.nowak", "tags": [], "ip4": "100.64.0.7",
-                 "ip6": "fd7a:115c:a1e0::7", "online": False, "last_seen": "2026-11-21T09:00:00Z", "expiry": None}]}}})
-        res = self.call("device.enroll", {"kind": "staff", "login": "anna.nowak"})
-        self.assertEqual((res["status"], res["sensitive"], res["data"]["key"]), ("ok", True, "hskey-abc"))
-        self.assertEqual(self.last_argv(contract.CLI_TAILNET)[:5], ["enroll", "--kind", "staff", "--login", "anna.nowak"])
-        self.assertNotIn("hskey-abc", json.dumps(self.tree.audit_entries()))
-        archived = store.read_json(os.path.join(self.tree.p(contract.REQUESTS_ARCHIVE), res["id"] + ".json"))
-        self.assertNotIn("hskey-abc", json.dumps(archived))
-        res = self.call("staff.set", {"staff": ["anna.nowak", "jan.kowalski"]})
-        self.assertEqual(res["status"], "ok")
-        argv = [c["argv"] for c in self.tree.calls(contract.CLI_TAILNET) if c["argv"][0] == "staff-set"][-1]
-        self.assertEqual(argv[0], "staff-set")
-        self.assertFalse(os.path.exists(argv[2]))  # temporary file removed
+                {"id": "7", "name": "anna-telefon", "user": "tagged-devices", "tags": ["tag:office-device"],
+                 "ip4": "100.64.0.7", "ip6": "fd7a:115c:a1e0::7", "online": False,
+                 "last_seen": "2026-11-21T09:00:00Z", "expiry": None, "auth_key_id": "3"}]}}})
+        doc = self.tree.ex.people_doc()
+        doc["people"]["anna"] = self.tree.ex.new_person("anna", "Anna Nowak", None, "administrator", True, None, "szef")
+        doc["people"]["anna"]["devices"]["7"] = {"kind": "android", "label": "", "added_at": "x", "method": "key"}
+        self.tree.ex.save_people(doc)
         self.tree.ex.refresh_snapshot()
         self.assertEqual(self.call("device.revoke", {"node_id": "1"})["code"], "server_node")
         res = self.call("device.revoke", {"node_id": "7"})
         self.assertEqual((res["status"], res["data"]["name"]), ("ok", "anna-telefon"))
-        self.tree.fake(contract.CLI_TAILNET, {"enroll": {"rc": 24, "stdout": None}})
-        self.assertEqual(self.call("device.enroll", {"kind": "staff", "login": "obcy"})["code"], "unknown_login")
+        self.assertEqual(self.tree.ex.people_doc()["people"]["anna"]["devices"], {})
 
     def test_features(self):
         res = self.call("features.set", {"feature": "ics", "enabled": True, "ics_hosts": ["kalendarz.example.pl"]})
@@ -490,73 +479,19 @@ class Handlers(TreeCase):
         self.assertEqual((res["status"], res["data"]["export_id"]), ("ok", res["id"]))
         self.assertEqual(self.last_argv(contract.CLI_EXPORT)[:3], ["start", "--id", res["id"]])
 
-    CRM_LINK = ("https://app.example.pl/auth/v1/verify?token=0f1e2d3c4b5a69788796a5b4c3d2e1f0&type=invite"
-                "&redirect_to=https%3A%2F%2Fapp.example.pl%2Flogin")
-
-    def test_first_crm_account_link_is_shown_once_and_never_kept(self):
-        pending = {"configured": False, "accounts": 0,
-                   "pending": [{"id": "6b1f", "email": "posel@example.pl", "role": "posel"}]}
-        self.tree.fake(contract.CLI_STACK, {
-            "crm-first-account": {"rc": 0, "stdout": {"link": self.CRM_LINK, "mode": "created",
-                                                      "email": "posel@example.pl", "user_id": "6b1f"}},
-            "crm-accounts": {"rc": 0, "stdout": pending}})
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            res = self.call("crm.first_account", {"email": "posel@example.pl", "full_name": "Jan Kowalski"})
-        self.assertEqual((res["status"], res["sensitive"], res["data"]["link"]), ("ok", True, self.CRM_LINK))
-        # --opt=value keeps a name starting with "-" from reading as an option.
-        self.assertEqual([c["argv"] for c in self.tree.calls(contract.CLI_STACK) if c["argv"][0] == "crm-first-account"],
-                         [["crm-first-account", "--email=posel@example.pl", "--name=Jan Kowalski", "--json"]])
-        audit = self.tree.audit_entries()
-        entry = [e for e in audit if e["event"] == "console.crm.first_account"][-1]
-        self.assertEqual((entry["actor"]["id"], entry["params"]["mode"]), ("szef", "created"))
-        for where in (json.dumps(audit), stderr.getvalue(),
-                      Path(self.tree.p(contract.REQUESTS_ARCHIVE), res["id"] + ".json").read_text()):
-            self.assertNotIn("token=", where)
-        self.assertNotIn("posel@example.pl", json.dumps(audit))  # no personal contact data in the audit log
-        snap = store.read_json(self.tree.p(contract.CONSOLE_SNAPSHOT))
-        self.assertEqual((snap["crm"]["configured"], snap["crm"]["pending"][0]["email"]), (False, "posel@example.pl"))
-        self.tree.clock_offset = contract.SENSITIVE_RESULT_TTL_SECONDS + 1
-        self.tree.ex.prune()
-        self.assertIsNone(self.tree.result(res["id"]))
-
-    def test_first_crm_account_refusals(self):
-        params = {"email": "posel@example.pl", "full_name": "Jan Kowalski"}
-        messages = {}
-        for rc, stdout, code in ((20, {"code": "crm_configured"}, "crm_configured"),
-                                 (21, {"code": "pending_other", "pending": ["inny@example.pl"]}, "crm_pending_other"),
-                                 (22, {"code": "email_taken"}, "email_taken"),
-                                 (23, {"code": "reissue_unsupported"}, "reissue_unsupported"),
-                                 (0, {"link": "http://evil.example/x"}, "tool_output"),
-                                 (4, None, "precondition")):
-            with self.subTest(rc=rc):
-                self.tree.fake(contract.CLI_STACK, {"crm-first-account": {"rc": rc, "stdout": stdout}})
-                res = self.call("crm.first_account", params)
-                self.assertEqual(res["code"], code)
-                self.assertNotEqual(res["status"], "ok")
-                self.assertNotIn("link", res["data"])
-                messages[code] = res["message"]
-        self.assertIn("inny@example.pl", messages["crm_pending_other"])  # which address to use for a new link
-        calls = len(self.tree.calls(contract.CLI_STACK))
-        self.assertEqual(self.call("crm.first_account", {"email": "Posel@example.pl", "full_name": "Jan"})["code"],
-                         "bad_params")
-        self.assertEqual(len(self.tree.calls(contract.CLI_STACK)), calls)
-
-    def test_crm_snapshot_stops_asking_once_configured(self):
-        self.tree.fake(contract.CLI_STACK, {"crm-accounts": {"rc": 0, "stdout": {"configured": False, "pending": []}}})
-        self.assertIs(self.tree.ex.refresh_snapshot()["crm"]["configured"], False)
-        self.tree.fake(contract.CLI_STACK, {"crm-accounts": {"rc": 0, "stdout": {"configured": True, "pending": []}}})
-        self.assertIs(self.tree.ex.refresh_snapshot()["crm"]["configured"], True)
-        asked = len(self.tree.calls(contract.CLI_STACK))
-        self.tree.fake(contract.CLI_STACK, {"crm-accounts": {"rc": 4, "stdout": None}})
-        snap = self.tree.ex.refresh_snapshot()
-        self.assertEqual((snap["crm"]["ok"], snap["crm"]["configured"]), (True, True))
-        self.assertEqual(len(self.tree.calls(contract.CLI_STACK)), asked)
-        self.tree.ex.refresh_crm_snapshot()  # explicit refresh (after a request) asks again; failure keeps the state
-        snap = store.read_json(self.tree.p(contract.CONSOLE_SNAPSHOT))
-        self.assertEqual((snap["crm"]["ok"], snap["crm"]["configured"]), (False, True))
-
-    def test_onboarding_marks_the_guide_done(self):
+    def test_onboarding_needs_contacts_recovery_pack_and_posel(self):
+        self.tree.fake(contract.CLI_STACK, {"crm-accounts list": {"rc": 0, "stdout": {
+            "ok": True, "accounts": [], "resend": False, "posel_configured": False}}})
+        self.assertEqual(self.call("console.onboarding", {})["code"], "onboarding_incomplete")
+        person = {"name": "Anna Nowak", "email": "anna@example.pl", "phone": ""}
+        self.call("contacts.set", {"primary": person})
+        res = self.call("console.onboarding", {})
+        self.assertIn("pakiet", res["message"])
+        self.tree.ex.write_console_file(self.tree.p(contract.RECOVERY_STATE_FILE), {"v": 1, "state": "confirmed"})
+        res = self.call("console.onboarding", {})
+        self.assertIn("Posła", res["message"])
+        self.tree.fake(contract.CLI_STACK, {"crm-accounts list": {"rc": 0, "stdout": {
+            "ok": True, "accounts": [], "resend": False, "posel_configured": True}}})
         self.assertFalse(os.path.exists(self.tree.p(contract.ONBOARDING_FILE)))
         self.assertEqual(self.call("console.onboarding", {})["status"], "ok")
         st = os.stat(self.tree.p(contract.ONBOARDING_FILE))
@@ -584,17 +519,9 @@ class Handlers(TreeCase):
         self.assertIn("console.contacts.set", audit)
 
     def test_console_accounts(self):
-        res = self.call("console.user.add", {"login": "jan.kowalski", "display_name": "Jan Kowalski"})
-        self.assertEqual((res["status"], res["sensitive"]), ("ok", True))
-        initial = res["data"]["initial_password"]
-        user = self.tree.ex.users_doc()["users"]["jan.kowalski"]
-        self.assertTrue(user["must_change"])
-        self.assertTrue(crypto.scrypt_verify(initial, user["password"]))
+        self.tree.add_user("jan.kowalski", must_change=True)
         seed = os.path.join(self.tree.p(contract.CONSOLE_TOTP_SEEDS), "jan.kowalski")
         self.assertEqual(os.stat(seed).st_mode & 0o777, 0o400)
-        self.assertIn("secret=" + res["data"]["totp_secret"], res["data"]["otpauth_uri"])
-        self.assertEqual(self.call("console.user.add", {"login": "jan.kowalski", "display_name": "Jan"})["code"],
-                         "exists")
         # the new user changes the password himself: must_change cleared
         new_hash = crypto.scrypt_hash("nowe-dlugie-haslo")
         res = self.call("console.user.password", {"login": "jan.kowalski", "scrypt": new_hash}, user="jan.kowalski")
@@ -609,24 +536,294 @@ class Handlers(TreeCase):
         res = self.call("console.user.reset_totp", {"login": "jan.kowalski"})
         self.assertEqual(res["status"], "ok")
         self.assertNotEqual(Path(seed).read_text(), old_seed)
-        self.assertEqual(self.call("console.user.remove", {"login": "szef"})["code"], "self_remove")
-        self.assertEqual(self.call("console.user.remove", {"login": "jan.kowalski"})["status"], "ok")
-        self.assertFalse(os.path.exists(seed))
-        self.assertEqual(self.call("console.user.remove", {"login": "anna"})["status"], "ok")
-        # szef is the last active regular account now
-        self.tree.add_user("drugi")
+        self.tree.ex.emergency_credentials({"kind": "system", "id": "legatto-recovery-pack"})
+        self.assertEqual(self.call("console.user.reset_totp", {"login": contract.EMERGENCY_LOGIN})["code"],
+                         "reserved_login")
+        events = [e["event"] for e in self.tree.audit_entries()]
+        for event in ("console.user.password", "console.user.reset_totp", "console.user.emergency_rotate"):
+            self.assertIn(event, events)
+
+
+LINK = ("https://app.example.pl/auth/v1/verify?token=0f1e2d3c4b5a69788796a5b4c3d2e1f0&type=invite"
+        "&redirect_to=https%3A%2F%2Fapp.example.pl%2Flogin")
+CRM_ID = "6b1f0000-0000-4000-8000-000000000001"
+OTHER_ID = "6b1f0000-0000-4000-8000-000000000002"
+
+
+def node(ident, user, tags=(), key_id=None, online=True):
+    return {"id": str(ident), "name": f"n{ident}", "user": user, "tags": list(tags), "ip4": f"100.64.0.{ident}",
+            "ip6": f"fd7a:115c:a1e0::{ident}", "online": online, "last_seen": "2026-12-09T10:00:00Z", "expiry": None,
+            "auth_key_id": key_id}
+
+
+class People(TreeCase):
+    """„Osoby”: one request per person change, results per system, secrets only in the sensitive result."""
+
+    ADD = {"login": "kasia.mazur", "full_name": "Katarzyna Mazur", "email": "kasia@example.pl",
+           "role": "administrator", "panel": True, "device": "android", "device_label": "telefon",
+           "key_ttl": "24h", "send_email": False}
+
+    def setUp(self):
+        super().setUp()
+        self.tree.write_json(contract.STAFF_FILE, {"v": 1, "staff": []}, mode=0o640, gid=self.tree.gid)
+        self.stack({})
+        self.tailnet({})
+
+    def call(self, rtype, params, **kw):
+        self.tree.forget_step(kw.get("user", "szef"))
+        return self.tree.run(self.tree.request(rtype, params, **kw))
+
+    def stack(self, extra):
+        behaviour = {"crm-accounts list": {"rc": 0, "stdout": {"ok": True, "accounts": [], "resend": False,
+                                                                "posel_configured": True}},
+                     "crm-accounts create": {"rc": 0, "stdout": {"ok": True, "id": CRM_ID, "link": LINK,
+                                                                  "emailed": False}},
+                     "crm-accounts link": {"rc": 0, "stdout": {"ok": True, "id": CRM_ID, "link": LINK,
+                                                                "kind": "recovery", "emailed": False}}}
+        for cmd in ("disable", "enable", "remove", "set-role"):
+            behaviour[f"crm-accounts {cmd}"] = {"rc": 0, "stdout": {"ok": True, "id": CRM_ID}}
+        behaviour.update(extra)
+        self.tree.fake(contract.CLI_STACK, behaviour)
+
+    def tailnet(self, extra, nodes=()):
+        behaviour = {"staff-set": {"rc": 0, "stdout": {}},
+                     "enroll": {"rc": 0, "stdout": {"kind": "office-device", "user": None, "tags": ["tag:office-device"],
+                                                    "key": "hskey-auth-secretkey", "key_id": "41",
+                                                    "expires_at": "2026-12-10T10:00:00Z",
+                                                    "login_server": "https://vpn.example.pl"}},
+                     "nodes": {"rc": 0, "stdout": {"nodes": [node(1, "tagged-devices", ["tag:server"])] + list(nodes)}},
+                     "revoke": {"rc": 0, "stdout": {}}, "tag": {"rc": 0, "stdout": {}},
+                     "expire-key": {"rc": 0, "stdout": {}}}
+        behaviour.update(extra)
+        self.tree.fake(contract.CLI_TAILNET, behaviour)
+
+    def argvs(self, tool, first, second=None):
+        return [c["argv"] for c in self.tree.calls(tool)
+                if c["argv"][0] == first and (second is None or c["argv"][1] == second)]
+
+    def person(self, login, role="pracownik", panel=False, crm_id=CRM_ID, devices=None):
+        doc = self.tree.ex.people_doc()
+        doc["people"][login] = self.tree.ex.new_person(login, login.title(), f"{login}@example.pl", role, panel,
+                                                       crm_id, "szef")
+        doc["people"][login]["devices"] = devices or {}
+        self.tree.ex.save_people(doc)
+
+    def test_add_creates_everything_with_one_code_and_keeps_secrets_out(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            res = self.call("person.add", self.ADD)
+        self.assertEqual((res["status"], res["sensitive"]), ("ok", True), res)
+        data = res["data"]
+        self.assertEqual((data["crm"]["link"], data["key"]["key"]), (LINK, "hskey-auth-secretkey"))
+        self.assertTrue(crypto.scrypt_verify(data["panel"]["initial_password"],
+                                             self.tree.ex.users_doc()["users"]["kasia.mazur"]["password"]))
+        self.assertTrue(self.tree.ex.users_doc()["users"]["kasia.mazur"]["must_change"])
+        self.assertEqual(self.argvs(contract.CLI_STACK, "crm-accounts", "create"),
+                         [["crm-accounts", "create", "--email=kasia@example.pl", "--full-name=Katarzyna Mazur",
+                           "--role=administrator", "--actor=szef", "--json"]])
+        enroll = self.argvs(contract.CLI_TAILNET, "enroll")[0]
+        self.assertEqual(enroll[:7], ["enroll", "--kind", "office-device", "--login", "kasia.mazur", "--ttl", "24h"])
+        person = self.tree.ex.people_doc()["people"]["kasia.mazur"]
+        self.assertEqual((person["crm_id"], person["role"], person["panel"], person["keys"][0]["key_id"]),
+                         (CRM_ID, "administrator", True, "41"))
+        st = os.stat(self.tree.p(contract.CONSOLE_PEOPLE))
+        self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o777), (0, self.tree.gid, 0o640))
+        audit = json.dumps(self.tree.audit_entries())
+        archived = Path(self.tree.p(contract.REQUESTS_ARCHIVE), res["id"] + ".json").read_text()
+        for where in (audit, archived, stderr.getvalue(), Path(self.tree.p(contract.CONSOLE_PEOPLE)).read_text()):
+            for secret in ("token=", "hskey-auth-secretkey", data["panel"]["initial_password"],
+                           data["panel"]["totp_secret"]):
+                self.assertNotIn(secret, where)
+        self.assertNotIn("kasia@example.pl", audit)
+        self.assertNotIn("Katarzyna", audit)
+        entry = [e for e in self.tree.audit_entries() if e["event"] == "console.person.add"][-1]
+        self.assertEqual((entry["params"]["login"], entry["params"]["role"], entry["params"]["crm_id"]),
+                         ("kasia.mazur", "administrator", CRM_ID))
+        # the key is recorded; the node that used it belongs to the person after the next snapshot
+        self.tailnet({}, nodes=[node(9, "tagged-devices", ["tag:office-device"], key_id="41")])
+        self.tree.ex.refresh_snapshot()
+        person = self.tree.ex.people_doc()["people"]["kasia.mazur"]
+        self.assertEqual((list(person["devices"]), person["keys"]), (["9"], []))
+        self.tree.clock_offset = contract.SENSITIVE_RESULT_TTL_SECONDS + 1
+        self.tree.ex.prune()
+        self.assertIsNone(self.tree.result(res["id"]))
+        self.assertEqual(self.call("person.add", self.ADD)["code"], "exists")
+
+    def test_add_staff_with_iphone_waits_for_approval(self):
+        params = dict(self.ADD, role="asystent", panel=False, device="iphone", send_email=True)
+        res = self.call("person.add", params)
+        self.assertEqual((res["status"], res["data"]["key"], res["data"]["panel"]), ("ok", None, None))
+        self.assertEqual(self.argvs(contract.CLI_TAILNET, "enroll"), [])
+        self.assertIn("--send-email", self.argvs(contract.CLI_STACK, "crm-accounts", "create")[0])
+        person = self.tree.ex.people_doc()["people"]["kasia.mazur"]
+        self.assertEqual([w["kind"] for w in person["waiting"]], ["iphone"])
+        self.assertNotIn("kasia.mazur", self.tree.ex.users_doc()["users"])
+        auth_id = "hskey-authreq-" + "a" * 24
+        self.tailnet({"approve": {"rc": 0, "stdout": {"node_id": "12", "name": "iPhone Kasi", "user": "kasia.mazur",
+                                                      "tags": []}}}, nodes=[node(12, "kasia.mazur")])
+        res = self.call("person.device.approve", {"login": "kasia.mazur", "auth_id": auth_id, "device": "iphone",
+                                                  "device_label": ""})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(self.argvs(contract.CLI_TAILNET, "approve")[-1][:7],
+                         ["approve", "--auth-id", auth_id, "--login", "kasia.mazur", "--kind", "staff"])
+        person = self.tree.ex.people_doc()["people"]["kasia.mazur"]
+        self.assertEqual((list(person["devices"]), person["waiting"]), (["12"], []))
+        self.assertNotIn(auth_id, json.dumps(self.tree.audit_entries()))
+        self.tailnet({"approve": {"rc": 26, "stdout": None}})
+        res = self.call("person.device.approve", {"login": "kasia.mazur", "auth_id": auth_id, "device": "iphone",
+                                                  "device_label": ""})
+        self.assertEqual((res["status"], res["code"]), ("rejected", "unknown_code"))
+
+    def test_add_rolls_back_what_was_done(self):
+        self.stack({"crm-accounts create": {"rc": 20, "stdout": {"ok": False, "error": "email_taken",
+                                                                 "message": "x", "id": OTHER_ID, "is_active": True}}})
+        res = self.call("person.add", self.ADD)
+        self.assertEqual((res["status"], res["code"]), ("rejected", "crm_email_taken"))
+        staff_sets = self.argvs(contract.CLI_TAILNET, "staff-set")
+        self.assertEqual(len(staff_sets), 2)  # added, then taken back
+        self.assertNotIn("kasia.mazur", self.tree.ex.people_doc()["people"])
+        self.assertNotIn("kasia.mazur", self.tree.ex.users_doc()["users"])
+        self.stack({})
+        self.tailnet({"enroll": {"rc": 1, "stdout": None}})
+        res = self.call("person.add", self.ADD)
+        self.assertEqual(res["status"], "error")
+        self.assertIn("wycofano", res["message"])
+        self.assertEqual(self.argvs(contract.CLI_STACK, "crm-accounts", "remove")[-1][:3],
+                         ["crm-accounts", "remove", f"--id={CRM_ID}"])
+        self.assertNotIn("kasia.mazur", self.tree.ex.people_doc()["people"])
+
+    def test_add_brings_back_the_account_of_a_former_person(self):
+        self.stack({"crm-accounts create": {"rc": 20, "stdout": {"ok": False, "error": "email_taken", "message": "x",
+                                                                 "id": OTHER_ID, "is_active": False}},
+                    "crm-accounts link": {"rc": 0, "stdout": {"ok": True, "id": OTHER_ID, "link": LINK,
+                                                               "kind": "recovery"}}})
+        res = self.call("person.add", dict(self.ADD, role="pracownik", panel=False, device="none"))
+        self.assertEqual(res["status"], "ok", res)
+        cmds = [c["argv"][1] for c in self.tree.calls(contract.CLI_STACK) if c["argv"][1] in ("enable", "set-role", "link")]
+        self.assertEqual(cmds, ["enable", "set-role", "link"])
+        self.assertEqual(self.tree.ex.people_doc()["people"]["kasia.mazur"]["crm_id"], OTHER_ID)
+
+    def test_posel_only_in_the_first_setup(self):
+        posel = dict(self.ADD, login="jan.kowalski", role="posel", panel=False, device="none")
+        self.tree.ex.write_console_file(self.tree.p(contract.ONBOARDING_FILE), {"v": 1})
+        self.assertEqual(self.call("person.add", posel)["code"], "posel_after_setup")
+        os.unlink(self.tree.p(contract.ONBOARDING_FILE))
+        self.assertEqual(self.call("person.add", posel)["status"], "ok")
+        self.assertEqual(self.call("person.add", dict(posel, login="drugi.posel"))["code"], "posel_exists")
+
+    def test_revoke_everything_reports_each_system_and_can_be_finished(self):
+        self.tree.add_user("ewa")
+        self.person("ewa", role="administrator", panel=True, devices={"5": {"kind": "android"}})
+        self.tree.write_json(contract.STAFF_FILE, {"v": 1, "staff": ["ewa"]}, mode=0o640, gid=self.tree.gid)
+        doc = self.tree.ex.people_doc()
+        doc["people"]["ewa"]["keys"] = [{"key_id": "77", "kind": "android", "expires_at": "2099-01-01T00:00:00Z"}]
+        self.tree.ex.save_people(doc)
+        self.tailnet({}, nodes=[node(5, "tagged-devices", ["tag:office-device"]), node(6, "ewa")])
+        self.stack({"crm-accounts remove": {"rc": 20, "stdout": {"ok": False, "error": "error", "message": "x"}}})
+        res = self.call("person.revoke", {"login": "ewa", "mode": "all"})
+        self.assertEqual((res["status"], res["code"]), ("error", "partial"))
+        steps = {s["system"]: s["ok"] for s in res["data"]["steps"]}
+        self.assertEqual(steps, {"devices": True, "crm": False, "panel": True})
+        self.assertEqual(self.argvs(contract.CLI_TAILNET, "revoke")[-1][:3], ["revoke", "--node-id", "5"])
+        self.assertEqual(self.argvs(contract.CLI_TAILNET, "expire-key")[-1][:3], ["expire-key", "--key-id", "77"])
+        self.assertNotIn("ewa", self.tree.ex.users_doc()["users"])
+        self.assertTrue(self.argvs(contract.CLI_TAILNET, "staff-set"))  # ewa leaves the staff list
+        person = self.tree.ex.people_doc()["people"]["ewa"]
+        self.assertEqual((person["state"], person["unfinished"]), ("removed", ["crm"]))
+        self.stack({})
+        res = self.call("person.revoke", {"login": "ewa", "mode": "all"})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(self.tree.ex.people_doc()["people"]["ewa"]["unfinished"], [])
+        self.assertEqual(self.call("person.revoke", {"login": "ewa", "mode": "all"})["code"], "removed")
+
+    def test_revoke_limits_and_lost_device(self):
+        self.person("szef", role="administrator", panel=True)
+        self.person("jan.kowalski", role="posel", crm_id=OTHER_ID)
+        self.person("anna", role="administrator", panel=True)
+        self.tailnet({}, nodes=[node(8, "jan.kowalski"), node(9, "tagged-devices", ["tag:office-device"])])
+        self.assertEqual(self.call("person.revoke", {"login": "szef", "mode": "all"})["code"], "self")
+        self.assertEqual(self.call("person.revoke", {"login": "jan.kowalski", "mode": "pause"})["code"], "posel_locked")
+        res = self.call("person.revoke", {"login": "jan.kowalski", "mode": "devices", "node_ids": ["8"]})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(self.call("person.revoke", {"login": "jan.kowalski", "mode": "devices",
+                                                     "node_ids": ["9"]})["code"], "not_owned")
         doc = self.tree.ex.users_doc()
-        doc["users"]["drugi"]["enabled"] = False
+        doc["users"]["szef"]["enabled"] = False  # anna would be the last administrator
         self.tree.ex.save_users(doc)
         self.tree.ex.emergency_credentials({"kind": "system", "id": "legatto-recovery-pack"})
-        res = self.call("console.user.remove", {"login": "szef"}, user=contract.EMERGENCY_LOGIN)
-        self.assertEqual(res["code"], "last_active")
-        for rtype in ("console.user.remove", "console.user.reset_totp"):
-            self.assertEqual(self.call(rtype, {"login": contract.EMERGENCY_LOGIN})["code"], "reserved_login")
-        events = [e["event"] for e in self.tree.audit_entries()]
-        for event in ("console.user.add", "console.user.password", "console.user.reset_totp", "console.user.remove",
-                      "console.user.emergency_rotate"):
-            self.assertIn(event, events)
+        res = self.call("person.revoke", {"login": "anna", "mode": "all"}, user=contract.EMERGENCY_LOGIN)
+        self.assertEqual(res["code"], "last_admin")
+
+    def test_pause_and_resume(self):
+        self.person("anna", role="administrator", panel=True)
+        self.tailnet({})
+        res = self.call("person.revoke", {"login": "anna", "mode": "pause"})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(self.argvs(contract.CLI_STACK, "crm-accounts", "disable")[-1][:3],
+                         ["crm-accounts", "disable", f"--id={CRM_ID}"])
+        self.assertFalse(self.tree.ex.users_doc()["users"]["anna"]["enabled"])
+        self.assertEqual(self.tree.ex.people_doc()["people"]["anna"]["state"], "paused")
+        self.assertEqual(self.call("person.crm_link", {"login": "anna", "send_email": False})["code"], "paused")
+        res = self.call("person.resume", {"login": "anna"})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertTrue(self.tree.ex.users_doc()["users"]["anna"]["enabled"])
+        self.assertEqual(self.tree.ex.people_doc()["people"]["anna"]["state"], "active")
+
+    def test_role_change_moves_panel_and_devices(self):
+        self.person("piotr", role="pracownik")
+        self.tailnet({}, nodes=[node(4, "piotr")])
+        res = self.call("person.role.set", {"login": "piotr", "role": "administrator"})
+        self.assertEqual((res["status"], res["sensitive"]), ("ok", True), res)
+        self.assertTrue(res["data"]["panel"]["initial_password"])
+        self.assertEqual(self.argvs(contract.CLI_TAILNET, "tag")[-1][:3], ["tag", "--node-id", "4"])
+        self.assertEqual(self.argvs(contract.CLI_STACK, "crm-accounts", "set-role")[-1][2:4],
+                         [f"--id={CRM_ID}", "--role=administrator"])
+        self.assertIn("piotr", self.tree.ex.users_doc()["users"])
+        self.tailnet({}, nodes=[node(4, "tagged-devices", ["tag:office-device"])])
+        res = self.call("person.role.set", {"login": "piotr", "role": "asystent"})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(res["data"]["revoked"], ["4"])
+        self.assertNotIn("piotr", self.tree.ex.users_doc()["users"])
+        self.assertEqual(self.call("person.role.set", {"login": "piotr", "role": "asystent"})["code"], "same_role")
+        self.person("szef", role="administrator", panel=True)
+        self.assertEqual(self.call("person.role.set", {"login": "szef", "role": "pracownik"})["code"], "self")
+
+    def test_new_link_import_and_assign(self):
+        self.person("anna", role="pracownik")
+        res = self.call("person.crm_link", {"login": "anna", "send_email": True})
+        self.assertEqual((res["status"], res["sensitive"], res["data"]["kind"]), ("ok", True, "recovery"))
+        self.assertEqual(self.argvs(contract.CLI_STACK, "crm-accounts", "link")[-1],
+                         ["crm-accounts", "link", f"--id={CRM_ID}", "--send-email", "--actor=szef", "--json"])
+        self.assertTrue(self.tree.ex.people_doc()["people"]["anna"]["link_issued_at"])
+        # an account from before 0.3.0 joins the list; a device without an owner gets one
+        self.stack({"crm-accounts list": {"rc": 0, "stdout": {"ok": True, "resend": True, "posel_configured": True,
+                                                               "accounts": [{"id": OTHER_ID, "email": "jan@example.pl",
+                                                                             "full_name": "Jan", "role": "posel",
+                                                                             "is_active": True, "password_set": True}]}}})
+        res = self.call("person.import", {"login": "jan.kowalski", "full_name": "Jan Kowalski", "crm_id": OTHER_ID})
+        self.assertEqual(res["status"], "ok", res)
+        jan = self.tree.ex.people_doc()["people"]["jan.kowalski"]
+        self.assertEqual((jan["role"], jan["email"], jan["crm_id"]), ("posel", "jan@example.pl", OTHER_ID))
+        self.assertEqual(self.call("person.import", {"login": "inny", "full_name": "Inny", "crm_id": OTHER_ID})["code"],
+                         "crm_linked")
+        self.tailnet({}, nodes=[node(3, "tagged-devices", ["tag:office-device"]), node(2, "anna")])
+        res = self.call("person.device.assign", {"login": "jan.kowalski", "node_id": "3"})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertIn("3", self.tree.ex.people_doc()["people"]["jan.kowalski"]["devices"])
+        self.assertEqual(self.call("person.device.assign", {"login": "jan.kowalski", "node_id": "2"})["code"], "owned")
+        self.assertEqual(self.call("person.device.assign", {"login": "jan.kowalski", "node_id": "1"})["code"],
+                         "not_assignable")
+
+    def test_crm_snapshot_every_few_minutes(self):
+        snap = self.tree.ex.refresh_snapshot()
+        self.assertEqual((snap["crm"]["ok"], snap["crm"]["posel_configured"]), (True, True))
+        asked = len(self.argvs(contract.CLI_STACK, "crm-accounts", "list"))
+        self.tree.ex.refresh_snapshot()
+        self.assertEqual(len(self.argvs(contract.CLI_STACK, "crm-accounts", "list")), asked)
+        self.tree.clock_offset = executor.CRM_SNAPSHOT_SECONDS + 1
+        self.stack({"crm-accounts list": {"rc": 4, "stdout": {"ok": False, "error": "unavailable"}}})
+        snap = self.tree.ex.refresh_snapshot()
+        self.assertEqual((snap["crm"]["ok"], snap["crm"]["posel_configured"]), (False, True))  # last known kept
 
 
 class SetupAndEmergency(unittest.TestCase):
@@ -659,6 +856,9 @@ class SetupAndEmergency(unittest.TestCase):
         self.assertTrue(res["data"]["otpauth_uri"].startswith("otpauth://totp/"))
         self.assertFalse(os.path.exists(self.tree.p(executor.contract.SETUP_CODE_FILE)))
         self.assertEqual(self.tree.audit_entries()[-1]["event"], "console.user.setup")
+        person = self.tree.ex.people_doc()["people"]["szef"]  # the first administrator is a person too
+        self.assertEqual((person["role"], person["panel"], person["crm_id"]), ("administrator", True, None))
+        self.assertEqual(person["devices"]["5"]["label"], "biuro-laptop")  # the office device used for the setup
         # the code is single use and a configured panel refuses new codes
         res = self.tree.run(self.setup_request(issued["code"], login="drugi"))
         self.assertEqual(res["code"], "already_configured")

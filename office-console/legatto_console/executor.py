@@ -32,7 +32,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import contract, crypto, store, validate
+from . import contract, crypto, people, store, validate
 from .validate import Invalid
 
 EXIT_OK, EXIT_ERR, EXIT_ARGS, EXIT_LOCK, EXIT_PRECOND, EXIT_REJECTED = 0, 1, 2, 3, 4, 50
@@ -48,6 +48,7 @@ TOOL_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
             "LC_ALL": "C.UTF-8"}
 ARCHIVE_REDACT = ("scrypt",)  # params never kept in the archive
 FEATURES_FILE_VERSION = 2  # features.json format (CONTRACT §4.6, legatto-egress migrate-features)
+CRM_SNAPSHOT_SECONDS = 300  # the maintenance timer asks the CRM for its accounts at most this often
 
 
 class Rejected(Exception):
@@ -87,6 +88,7 @@ class Context:
     node: str | None
     tags: list
     auth: dict
+    node_id: str | None = None  # Headscale id of the requesting device (tailscale whois Node.ID)
 
     @property
     def actor(self) -> dict:
@@ -226,13 +228,9 @@ class Executor:
             "update.reject": self.h_update_reject,
             "update.rollback": self.h_update_rollback,
             "update.autosecurity": self.h_update_autosecurity,
-            "device.enroll": self.h_device_enroll,
             "device.revoke": self.h_device_revoke,
-            "staff.set": self.h_staff_set,
             "features.set": self.h_features_set,
             "recovery.generate": self.h_recovery_generate,
-            "console.user.add": self.h_user_add,
-            "console.user.remove": self.h_user_remove,
             "console.user.reset_totp": self.h_user_reset_totp,
             "console.user.password": self.h_user_password,
             "console.login": self.h_login,
@@ -244,7 +242,16 @@ class Executor:
             "lockdown.disable": self.h_lockdown_disable,
             "lockdown.blackbox": self.h_lockdown_blackbox,
             "export.start": self.h_export_start,
-            "crm.first_account": self.h_crm_first_account,
+            "person.add": self.h_person_add,
+            "person.import": self.h_person_import,
+            "person.crm_create": self.h_person_crm_create,
+            "person.crm_link": self.h_person_crm_link,
+            "person.role.set": self.h_person_role_set,
+            "person.device.key": self.h_person_device_key,
+            "person.device.approve": self.h_person_device_approve,
+            "person.device.assign": self.h_person_device_assign,
+            "person.revoke": self.h_person_revoke,
+            "person.resume": self.h_person_resume,
         }
         missing = set(contract.REQUEST_TYPES) ^ set(self.handlers)
         if missing:
@@ -332,7 +339,7 @@ class Executor:
         log(f"audit {event} failed: lock busy")
         return None
 
-    def whois(self, ip: str) -> tuple[str | None, list]:
+    def whois(self, ip: str) -> tuple[str | None, list, str | None]:
         tailscale = self.p(contract.TAILSCALE)
         try:
             proc = subprocess.run([tailscale, "whois", "--json", ip], capture_output=True, timeout=10, env=TOOL_ENV,
@@ -342,11 +349,13 @@ class Executor:
             doc = None
         node = doc.get("Node") if isinstance(doc, dict) else None
         if not isinstance(node, dict):
-            return None, []
+            return None, [], None
         name = node.get("ComputedName") or (node.get("Name") or "").rstrip(".")
         name = name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,255}", name or "") else None
         tags = [t for t in node.get("Tags") or [] if isinstance(t, str)]
-        return name, tags
+        node_id = node.get("ID")
+        node_id = str(node_id) if isinstance(node_id, int) and not isinstance(node_id, bool) and node_id > 0 else None
+        return name, tags, node_id
 
     # --- users and TOTP ----------------------------------------------------------------
     def users_doc(self) -> dict:
@@ -586,8 +595,8 @@ class Executor:
         params = validate.params_for(rtype, request["params"])
         actor = validate.actor(request["actor"])
         auth = validate.auth(request["auth"], rtype)
-        node, tags = self.whois(actor["ip"])
-        return Context(rid, rtype, params, actor["user"], actor["ip"], node, tags, auth)
+        node, tags, node_id = self.whois(actor["ip"])
+        return Context(rid, rtype, params, actor["user"], actor["ip"], node, tags, auth, node_id)
 
     def authorize(self, ctx: Context) -> None:
         """The account exists and is enabled, and the TOTP code is fresh (anti-replay)."""
@@ -610,8 +619,6 @@ class Executor:
         """Technical parameters only (CONTRACT §4.2): no keys, codes, hashes or personal contact data."""
         if not rtype or not params:
             return {}
-        if rtype == "staff.set":
-            return {"staff_count": len(params["staff"])}
         if rtype == "contacts.set":
             return {"sections": sorted(k for k in ("primary", "secondary", "iod") if params.get(k))}
         if rtype == "features.set":
@@ -622,8 +629,9 @@ class Executor:
                 if key in params:
                     out[key] = params[key]  # provider names only: the egress consent being given
             return out
+        # person.*: login, role, device kind, mode and node ids; never names, e-mails, codes or links.
         allowed = ("hours", "release", "manifest_sha256", "not_before", "install_now", "to", "enabled", "kind",
-                   "node_id", "login", "office")
+                   "node_id", "login", "office", "role", "panel", "device", "key_ttl", "send_email", "mode", "node_ids")
         out = {k: params[k] for k in allowed if k in params}
         if rtype.startswith(("breakglass.", "lockdown.")) and params.get("reason"):
             out["reason"] = params["reason"]  # allowed by CONTRACT §4.2 (text typed by the office admin)
@@ -701,7 +709,7 @@ class Executor:
         if rc == 10:
             return Outcome("rejected", code or "not_pending",
                            self.tool_message(out, "To wydanie nie czeka na decyzję albo jego skrót się zmienił. "
-                                                  "Odśwież stronę wydań."))
+                                                  "Odśwież stronę aktualizacji."))
         if rc == 13:
             return Outcome("error", code or "rollback_reverted",
                            self.tool_message(out, "Wycofanie nie przeszło kontroli zdrowia; przywrócono poprzednią "
@@ -747,21 +755,6 @@ class Executor:
                             "Automatyczne poprawki bezpieczeństwa " + ("włączone." if enabled else "wyłączone."))
 
     # --- handlers: tailnet devices -------------------------------------------------------------------
-    def h_device_enroll(self, ctx: Context) -> Outcome:
-        args = ["enroll", "--kind", ctx.params["kind"]]
-        if ctx.params["kind"] == "staff":
-            args += ["--login", ctx.params["login"]]
-        rc, out, _ = self.run_tool(contract.CLI_TAILNET, [*args, "--actor", ctx.actor_json, "--json"])
-        if rc == 0 and isinstance(out, dict) and isinstance(out.get("key"), str):
-            data = {k: out.get(k) for k in ("kind", "user", "tags", "key", "expires_at", "login_server")}
-            return Outcome("ok", "enrolled", "Klucz rejestracji urządzenia gotowy (jednorazowy, ważny 30 minut).",
-                           data=data, sensitive=True)
-        if rc == 24:
-            return Outcome("rejected", "unknown_login", "Tego loginu nie ma na liście personelu. Dodaj go najpierw.")
-        if rc == 0:
-            return Outcome("error", "tool_output", "Narzędzie nie zwróciło klucza rejestracji. Zgłoś to dostawcy.")
-        return self.generic_failure(rc, out, "Rejestracja urządzenia")
-
     def h_device_revoke(self, ctx: Context) -> Outcome:
         nodes = (store.read_json(self.p(contract.CONSOLE_SNAPSHOT)) or {}).get("nodes", {}).get("items") or []
         for node in nodes:
@@ -771,28 +764,16 @@ class Executor:
         rc, out, _ = self.run_tool(contract.CLI_TAILNET, ["revoke", "--node-id", ctx.params["node_id"],
                                                           "--actor", ctx.actor_json, "--json"])
         if rc == 0:
+            self.forget_nodes([ctx.params["node_id"]])
             self.refresh_snapshot()
             name = out.get("name") if isinstance(out, dict) else None
-            return Outcome("ok", "revoked", f"Urządzenie {name or ctx.params['node_id']} usunięte z tailnetu.",
+            return Outcome("ok", "revoked", f"Urządzenie {name or ctx.params['node_id']} odłączone od sieci biura.",
                            data={"node_id": ctx.params["node_id"], "name": name})
         if rc == 24:
             return Outcome("rejected", "unknown_node", "Nie ma takiego urządzenia.")
         if rc == 2:
             return Outcome("rejected", "server_node", "Tego węzła nie można usunąć.")
         return self.generic_failure(rc, out, "Usunięcie urządzenia")
-
-    def h_staff_set(self, ctx: Context) -> Outcome:
-        with tempfile.TemporaryDirectory(prefix="legatto-staff-") as tmp:
-            source = os.path.join(tmp, "staff.json")
-            with open(source, "w", encoding="utf-8") as handle:
-                json.dump({"v": 1, "staff": ctx.params["staff"]}, handle)
-            rc, out, _ = self.run_tool(contract.CLI_TAILNET, ["staff-set", "--file", source,
-                                                              "--actor", ctx.actor_json, "--json"])
-        if rc == 0:
-            self.refresh_snapshot()
-            return Outcome("ok", "staff_set", f"Lista personelu zapisana ({len(ctx.params['staff'])} osób). "
-                                              "Urządzenia osób usuniętych z listy zostały odłączone.")
-        return self.generic_failure(rc, out, "Zapis listy personelu")
 
     # --- handlers: features and egress ----------------------------------------------------------------
     def h_features_set(self, ctx: Context) -> Outcome:
@@ -896,6 +877,16 @@ class Executor:
 
     # --- handlers: first-run guide ---------------------------------------------------------------------
     def h_onboarding(self, ctx: Context) -> Outcome:
+        """End of the first-run guide: contacts, the Poseł's CRM account and the recovery pack are mandatory."""
+        contacts = store.read_json(self.p(contract.INCIDENT_CONTACTS))
+        if not (isinstance(contacts, dict) and isinstance(contacts.get("primary"), dict)):
+            return Outcome("rejected", "onboarding_incomplete", "Najpierw zapisz kontakty incydentów.")
+        if self.recovery_state().get("state") != "confirmed":
+            return Outcome("rejected", "onboarding_incomplete", "Najpierw zapisz i potwierdź pakiet odzyskiwania.")
+        crm = self.crm_section(refresh=True)
+        if crm.get("ok") and not crm.get("posel_configured") and not self.posel_person():
+            return Outcome("rejected", "onboarding_incomplete", "Najpierw dodaj konto Posła. To robi się raz, w "
+                                                                "pierwszej konfiguracji.")
         self.write_console_file(self.p(contract.ONBOARDING_FILE),
                                 {"v": 1, "completed_at": self.now_utc(), "completed_by": ctx.user})
         return Outcome("ok", "onboarding_done", "Pierwsza konfiguracja zakończona.")
@@ -962,50 +953,602 @@ class Executor:
             return Outcome("rejected", "blackbox", "Eksport jest niedostępny w trybie czarnej skrzynki.")
         return self.generic_failure(rc, out, "Eksport danych")
 
-    # --- handlers: first CRM account ----------------------------------------------------------------
-    def h_crm_first_account(self, ctx: Context) -> Outcome:
-        """First CRM account (role posel) with a one-time link to set the password (CONTRACT §4.3).
+    # --- people registry (office console „Osoby”) --------------------------------------------------
+    def people_doc(self) -> dict:
+        return people.load(self.p(contract.CONSOLE_PEOPLE))
 
-        A link, not a password: the console and the vendor never know the Poseł's password, the
-        app forces 2FA enrolment after it is set, and GoTrue generates the link without sending
-        mail (a new office has no e-mail provider). The result is sensitive (10 minutes)."""
-        email = ctx.params["email"]
-        # --opt=value: a name starting with "-" must not read as an option.
-        rc, out, _ = self.run_tool(contract.CLI_STACK, ["crm-first-account", "--email=" + email,
-                                                        "--name=" + ctx.params["full_name"], "--json"])
-        out = out if isinstance(out, dict) else {}
+    def save_people(self, doc: dict) -> None:
+        doc["v"] = 1
+        doc["updated_at"] = self.now_utc()
+        self.write_console_file(self.p(contract.CONSOLE_PEOPLE), doc)
+
+    def new_person(self, login: str, full_name: str, email: str | None, role: str, panel: bool, crm_id: str | None,
+                   created_by: str) -> dict:
+        return {"login": login, "full_name": full_name, "email": email, "role": role, "panel": panel,
+                "crm_id": crm_id, "state": "active", "created_at": self.now_utc(), "created_by": created_by,
+                "link_issued_at": None, "devices": {}, "keys": [], "waiting": [], "unfinished": []}
+
+    def posel_person(self) -> bool:
+        return any(p.get("role") == "posel" for p in people.active(self.people_doc()).values())
+
+    def person(self, login: str, allow_removed: bool = False) -> tuple[dict, dict]:
+        doc = self.people_doc()
+        record = doc["people"].get(login)
+        if record is None or (record.get("state") == "removed" and not allow_removed):
+            raise Rejected("unknown_person", "Nie ma takiej osoby na liście.")
+        return doc, record
+
+    def staff_list(self) -> list[str]:
+        doc = store.read_json(self.p(contract.STAFF_FILE))
+        items = doc.get("staff") if isinstance(doc, dict) else doc if isinstance(doc, list) else None
+        if doc is None:
+            if os.path.exists(self.p(contract.STAFF_FILE)):
+                raise Rejected("staff_unreadable", "Lista personelu na serwerze jest nieczytelna. Zgłoś to dostawcy.",
+                               status="error")
+            items = []
+        if not isinstance(items, list):
+            raise Rejected("staff_unreadable", "Lista personelu na serwerze jest nieczytelna. Zgłoś to dostawcy.",
+                           status="error")
+        return sorted(x for x in items if isinstance(x, str))
+
+    def set_staff(self, ctx: Context, staff: list[str]) -> None:
+        """legatto-tailnet staff-set: Headscale users, group:staff in the policy; removed logins lose their nodes."""
+        with tempfile.TemporaryDirectory(prefix="legatto-staff-") as tmp:
+            source = os.path.join(tmp, "staff.json")
+            with open(source, "w", encoding="utf-8") as handle:
+                json.dump({"v": 1, "staff": sorted(set(staff))}, handle)
+            rc, out, _ = self.run_tool(contract.CLI_TAILNET, ["staff-set", "--file", source,
+                                                              "--actor", ctx.actor_json, "--json"])
+        if rc != 0:
+            failure = self.generic_failure(rc, out, "Sieć biura (lista personelu)")
+            raise Rejected(failure.code, failure.message, failure.status)
+
+    def ensure_staff(self, ctx: Context, login: str) -> list[str] | None:
+        """Put `login` on the staff list; the previous list when it was added now (for a rollback), else None."""
+        staff = self.staff_list()
+        if login in staff:
+            return None
+        self.set_staff(ctx, staff + [login])
+        return staff
+
+    def drop_staff(self, ctx: Context, login: str) -> None:
+        staff = self.staff_list()
+        if login in staff:
+            self.set_staff(ctx, [x for x in staff if x != login])
+
+    def tailnet(self, ctx: Context, args: list[str]) -> tuple[int, dict]:
+        rc, out, _ = self.run_tool(contract.CLI_TAILNET, [*args, "--actor", ctx.actor_json, "--json"])
+        return rc, out if isinstance(out, dict) else {}
+
+    def forget_nodes(self, node_ids: list[str]) -> None:
+        doc = self.people_doc()
+        changed = False
+        for person in doc["people"].values():
+            for node_id in node_ids:
+                if person["devices"].pop(str(node_id), None) is not None:
+                    changed = True
+        if changed:
+            self.save_people(doc)
+
+    # CRM accounts: legatto-stack crm-accounts -> the app's crm-accounts.mjs (CONTRACT §4.6).
+    CRM_ERRORS = {
+        "email_taken": "Ten adres e-mail ma już konto w CRM.",
+        "posel_exists": "CRM ma już konto Posła. Kolejnych Posłów nie dodaje się w panelu.",
+        "pending_other": "Inne konto Posła czeka już na ustawienie hasła. Dokończ je albo zgłoś to dostawcy.",
+        "resend_missing": "Wysyłka e-maili nie jest skonfigurowana (CRM → Integracje → Powiadomienia). Przekaż link "
+                          "osobiście.",
+        "posel_locked": "Konto Posła zmienia tylko dostawca, na wniosek biura.",
+        "not_found": "Nie ma takiego konta w CRM.",
+        "inactive": "Konto w CRM jest zablokowane.",
+        "office_invalid": "Biuro w CRM nie istnieje albo jest nieaktywne. Zgłoś to dostawcy.",
+        "config": "CRM nie jest skonfigurowany do zakładania kont (adres przekierowania). Zgłoś to dostawcy.",
+        "unavailable": "CRM teraz nie działa (np. trwa aktualizacja). Spróbuj ponownie za kilka minut.",
+    }
+
+    def crm(self, ctx: Context | None, cmd: str, *options: str) -> tuple[int, dict]:
+        """(exit code, JSON) of `legatto-stack crm-accounts CMD`; options are --name=value, the panel login
+        goes to the app audit as --actor (every command but list)."""
+        actor = ["--actor=" + ctx.user] if ctx is not None else []
+        rc, out, _ = self.run_tool(contract.CLI_STACK, ["crm-accounts", cmd, *options, *actor, "--json"])
+        return rc, out if isinstance(out, dict) else {}
+
+    def crm_failure(self, rc: int, out: dict, what: str) -> Rejected:
+        error = out.get("error") if isinstance(out.get("error"), str) else ""
+        if error in self.CRM_ERRORS:
+            status = "error" if error in ("config", "unavailable", "office_invalid") else "rejected"
+            return Rejected("crm_" + error, f"{what}: {self.CRM_ERRORS[error]}", status)
+        failure = self.generic_failure(rc, out, what)
+        return Rejected(failure.code, failure.message, failure.status)
+
+    def crm_list(self) -> dict:
+        rc, out = self.crm(None, "list")
+        if rc != 0 or out.get("ok") is not True or not isinstance(out.get("accounts"), list):
+            raise Rejected("crm_failed", "crm")
+        keep = ("id", "email", "full_name", "role", "is_active", "password_set", "banned")
+        accounts = [{k: a.get(k) for k in keep} for a in out["accounts"]
+                    if isinstance(a, dict) and isinstance(a.get("id"), str) and validate.UUID_RE.fullmatch(a["id"])]
+        return {"accounts": accounts, "resend": out.get("resend") is True,
+                "posel_configured": out.get("posel_configured") is True}
+
+    def crm_link_of(self, out: dict) -> str:
+        link = out.get("link")
+        if not isinstance(link, str) or not re.fullmatch(r"https://[^\s\"'<>]{10,2000}", link):
+            raise Rejected("tool_output", "CRM nie zwrócił linku. Zgłoś to dostawcy.", status="error")
+        return link
+
+    def crm_open(self, ctx: Context, email: str, full_name: str, role: str, send_email: bool, what: str) -> dict:
+        """New CRM account, or the inactive account of a former person with that e-mail back in use.
+
+        Returns {"id", "link", "emailed", "reused"}; raises Rejected."""
+        options = ["--email=" + email, "--full-name=" + full_name, "--role=" + role]
+        if send_email:
+            options.append("--send-email")
+        rc, out = self.crm(ctx, "create", *options)
+        if rc == 0 and out.get("ok") is True and isinstance(out.get("id"), str):
+            return {"id": out["id"], "link": self.crm_link_of(out), "emailed": out.get("emailed") is True,
+                    "reused": False}
+        # A former person's account (inactive, same e-mail) comes back: enable, role, new link.
+        if out.get("error") != "email_taken" or not isinstance(out.get("id"), str) or out.get("is_active") is not False \
+                or role == "posel" or self.person_by_crm(out["id"]):
+            raise self.crm_failure(rc, out, what)
+        account_id = out["id"]
+        link_options = ("--send-email",) if send_email else ()
+        for cmd, extra in (("enable", ()), ("set-role", ("--role=" + role,)), ("link", link_options)):
+            rc, out = self.crm(ctx, cmd, "--id=" + account_id, *extra)
+            if rc != 0 or out.get("ok") is not True:
+                raise self.crm_failure(rc, out, what)
+        return {"id": account_id, "link": self.crm_link_of(out), "emailed": out.get("emailed") is True,
+                "reused": True}
+
+    def person_by_crm(self, crm_id: str) -> str | None:
+        return next((login for login, p in people.active(self.people_doc()).items() if p.get("crm_id") == crm_id), None)
+
+    def panel_account(self, login: str, display_name: str) -> dict:
+        """Console account with a start password (changed at first login) and a TOTP seed, shown once."""
+        initial = crypto.new_password()
+        secret = self._new_account(login, display_name, crypto.scrypt_hash(initial), True)
+        return {"login": login, "initial_password": initial, "totp_secret": secret,
+                "otpauth_uri": crypto.otpauth_uri(secret, login, self.issuer)}
+
+    def remove_panel_account(self, login: str) -> bool:
+        doc = self.users_doc()
+        if login not in doc["users"]:
+            return False
+        del doc["users"][login]
+        self.save_users(doc)
+        self.remove_user_files(login)
+        return True
+
+    def set_panel_enabled(self, login: str, enabled: bool) -> bool:
+        doc = self.users_doc()
+        user = doc["users"].get(login)
+        if not isinstance(user, dict):
+            return False
+        user["enabled"] = enabled
+        self.save_users(doc)
+        return True
+
+    def other_admins(self, login: str) -> list[str]:
+        return [u for u in store.regular_active_users(self.users_doc()["users"]) if u != login]
+
+    def device_key(self, ctx: Context, login: str, panel: bool, ttl: str) -> dict:
+        kind = "office-device" if panel else "staff"
+        rc, out = self.tailnet(ctx, ["enroll", "--kind", kind, "--login", login, "--ttl", ttl])
+        if rc == 0 and isinstance(out.get("key"), str):
+            return out
         if rc == 0:
-            link = out.get("link")
-            if not isinstance(link, str) or not re.fullmatch(r"https://[^\s\"'<>]{10,2000}", link):
-                return Outcome("error", "tool_output", "Narzędzie nie zwróciło linku. Zgłoś to dostawcy.")
-            mode = "reissued" if out.get("mode") == "reissued" else "created"
-            self.refresh_crm_snapshot()
-            crm_host = self.env.get("LEGATTO_HOST_CRM") or ""
-            message = ("Nowy link do konta Posła gotowy; poprzedni przestał działać." if mode == "reissued" else
-                       "Konto Posła w CRM utworzone. Przekaż link osobiście — zniknie z panelu po 10 minutach.")
-            user_id = out.get("user_id") if isinstance(out.get("user_id"), str) else None
-            return Outcome("ok", "crm_account_" + mode, message,
-                           data={"link": link, "email": email, "full_name": ctx.params["full_name"], "mode": mode,
-                                 "crm_url": f"https://{crm_host}/" if crm_host else None},
-                           sensitive=True, audit_event="console.crm.first_account",
-                           audit_params={"mode": mode, "role": "posel", "crm_user_id": user_id or "-"})
-        if rc == 20:
-            self.refresh_crm_snapshot()
-            return Outcome("rejected", "crm_configured",
-                           "CRM ma już konto Posła lub Administratora. Kolejne konta zakłada Poseł w CRM "
-                           "(Administracja → Użytkownicy).")
-        if rc == 21:
-            pending = [x for x in out.get("pending") or [] if isinstance(x, str)]
-            return Outcome("rejected", "crm_pending_other",
-                           "Pierwsze konto CRM czeka już na aktywację" + (f" ({', '.join(pending)})" if pending else "")
-                           + ". Wpisz ten sam adres, aby wygenerować nowy link.")
-        if rc == 22:
-            return Outcome("rejected", "email_taken", "Ten adres e-mail ma już inne konto w CRM.")
-        if rc == 23:
-            return Outcome("rejected", "reissue_unsupported",
-                           "Zainstalowana wersja CRM nie umie wygenerować nowego linku. Zainstaluj aktualizację CRM "
-                           "albo zgłoś to dostawcy.")
-        return self.generic_failure(rc, out, "Założenie konta CRM")
+            raise Rejected("tool_output", "Narzędzie nie zwróciło klucza urządzenia. Zgłoś to dostawcy.", status="error")
+        if rc == 24:
+            raise Rejected("unknown_login", "Osoby nie ma na liście personelu sieci biura. Zgłoś to dostawcy.",
+                           status="error")
+        failure = self.generic_failure(rc, out, "Klucz urządzenia")
+        raise Rejected(failure.code, failure.message, failure.status)
+
+    def key_data(self, out: dict) -> dict:
+        return {"key": out["key"], "expires_at": out.get("expires_at"), "login_server": out.get("login_server")}
+
+    def record_key(self, person: dict, out: dict, device: str, label: str) -> None:
+        if out.get("key_id"):
+            person["keys"].append({"key_id": str(out["key_id"]), "kind": device, "label": label,
+                                   "expires_at": out.get("expires_at"), "created_at": self.now_utc()})
+
+    def urls(self) -> dict:
+        crm_host = self.env.get("LEGATTO_HOST_CRM") or ""
+        admin_host = self.env.get("LEGATTO_HOST_ADMIN") or ""
+        vpn_host = self.env.get("LEGATTO_HOST_VPN") or ""
+        return {"crm_url": f"https://{crm_host}/" if crm_host else None,
+                "panel_url": f"https://{admin_host}/console/" if admin_host else None,
+                "login_server": f"https://{vpn_host}" if vpn_host else None}
+
+    def check_new_login(self, login: str) -> None:
+        doc = self.people_doc()
+        if login in people.active(doc):
+            raise Rejected("exists", f"Osoba z loginem {login} już jest na liście. Wybierz inny login.")
+        if login in self.users_doc()["users"] or login in self.staff_list():
+            raise Rejected("exists", f"Login {login} jest już używany (panel albo sieć biura) przez osobę spoza listy. "
+                                     "Połącz go z osobą: Osoby → „Połącz z osobą”.")
+
+    # --- handlers: people ------------------------------------------------------------------------------
+    def h_person_add(self, ctx: Context) -> Outcome:
+        """CRM account + tailnet access + panel account in one request; earlier steps are undone on failure."""
+        p = ctx.params
+        login, role = p["login"], p["role"]
+        self.check_new_login(login)
+        if role == "posel":
+            if os.path.exists(self.p(contract.ONBOARDING_FILE)):
+                return Outcome("rejected", "posel_after_setup", "Konto Posła zakłada się tylko w pierwszej "
+                                                                "konfiguracji. Kolejnych Posłów nie dodaje się w panelu.")
+            if self.posel_person():
+                return Outcome("rejected", "posel_exists", "Konto Posła już jest na liście osób.")
+        previous_staff = self.ensure_staff(ctx, login)
+        try:
+            account = self.crm_open(ctx, p["email"], p["full_name"], role, p["send_email"], "Konto w CRM")
+        except Rejected:
+            if previous_staff is not None:
+                self.set_staff(ctx, previous_staff)
+            raise
+        record = self.new_person(login, p["full_name"], p["email"], role, p["panel"], account["id"], ctx.user)
+        record["link_issued_at"] = self.now_utc()
+        key = None
+        if p["device"] == "android":
+            try:
+                out = self.device_key(ctx, login, p["panel"], p["key_ttl"])
+            except Rejected as exc:
+                self.crm(ctx, "remove" if not account["reused"] else "disable", "--id=" + account["id"])
+                if previous_staff is not None:
+                    self.set_staff(ctx, previous_staff)
+                raise Rejected(exc.code, exc.args[0] + " Konto w CRM wycofano.", exc.status) from None
+            self.record_key(record, out, "android", p["device_label"])
+            key = self.key_data(out)
+        elif p["device"] in ("iphone", "computer"):
+            record["waiting"].append({"kind": p["device"], "label": p["device_label"], "since": self.now_utc()})
+        panel = self.panel_account(login, p["full_name"]) if p["panel"] else None
+        doc = self.people_doc()
+        doc["people"][login] = record
+        self.save_people(doc)
+        self.refresh_snapshot(only=("crm", "staff"))
+        creator = (self.users_doc()["users"].get(ctx.user) or {}).get("display_name") or ctx.user
+        data = {"person": {k: record[k] for k in ("login", "full_name", "email", "role", "panel")},
+                "device": p["device"], "device_label": p["device_label"], "key": key,
+                "crm": {"link": account["link"], "emailed": account["emailed"]}, "panel": panel,
+                "prepared_by": creator, "prepared_at": self.now_utc(), **self.urls()}
+        return Outcome("ok", "person_added", f"Dostęp dla {p['full_name']} gotowy. Przekaż kartę osobiście — zniknie "
+                                             "z panelu po 10 minutach.", data=data, sensitive=True,
+                       audit_event="console.person.add",
+                       audit_params={"login": login, "role": role, "panel": p["panel"], "device": p["device"],
+                                     "crm_id": account["id"], "emailed": account["emailed"],
+                                     "reused": account["reused"]})
+
+    def h_person_import(self, ctx: Context) -> Outcome:
+        """Registry entry for a person from before contract 4 (staff login, panel account, CRM account)."""
+        p = ctx.params
+        login = p["login"]
+        doc = self.people_doc()
+        if login in people.active(doc):
+            return Outcome("rejected", "exists", f"Osoba z loginem {login} już jest na liście.")
+        users = self.users_doc()["users"]
+        panel = isinstance(users.get(login), dict) and users[login].get("kind") != "emergency"
+        role, email, crm_id = ("administrator" if panel else "pracownik"), None, None
+        if p["crm_id"]:
+            account = people.crm_index(self.crm_section(refresh=True).get("accounts") or []).get(p["crm_id"])
+            if account is None:
+                return Outcome("rejected", "crm_not_found", "Nie ma takiego konta w CRM.")
+            if self.person_by_crm(p["crm_id"]):
+                return Outcome("rejected", "crm_linked", "To konto CRM jest już połączone z inną osobą.")
+            crm_id, email = p["crm_id"], account.get("email")
+            role = account.get("role") if account.get("role") in contract.PERSON_ROLES else role
+        record = self.new_person(login, p["full_name"], email, role, panel, crm_id, ctx.user)
+        record["imported"] = True
+        doc["people"][login] = record
+        self.save_people(doc)
+        self.refresh_snapshot(only=("nodes",))
+        return Outcome("ok", "person_imported", f"{p['full_name']} jest na liście osób.",
+                       audit_event="console.person.import",
+                       audit_params={"login": login, "role": role, "panel": panel, "crm_id": crm_id or "-"})
+
+    def h_person_crm_create(self, ctx: Context) -> Outcome:
+        doc, record = self.person(ctx.params["login"])
+        if record.get("crm_id"):
+            return Outcome("rejected", "crm_exists", "Ta osoba ma już konto w CRM. Użyj „Nowy link do CRM”.")
+        account = self.crm_open(ctx, ctx.params["email"], record["full_name"], record["role"],
+                                ctx.params["send_email"], "Konto w CRM")
+        doc, record = self.person(ctx.params["login"])
+        record.update({"crm_id": account["id"], "email": ctx.params["email"], "link_issued_at": self.now_utc()})
+        self.save_people(doc)
+        self.refresh_snapshot(only=("crm",))
+        return Outcome("ok", "crm_created", "Konto w CRM utworzone. Przekaż link osobiście — zniknie z panelu po 10 "
+                                            "minutach.",
+                       data={"person": {k: record[k] for k in ("login", "full_name", "email", "role")},
+                             "link": account["link"], "emailed": account["emailed"], **self.urls()},
+                       sensitive=True, audit_event="console.person.crm",
+                       audit_params={"login": record["login"], "action": "create", "crm_id": account["id"]})
+
+    def h_person_crm_link(self, ctx: Context) -> Outcome:
+        doc, record = self.person(ctx.params["login"])
+        if not record.get("crm_id"):
+            return Outcome("rejected", "crm_missing", "Ta osoba nie ma jeszcze konta w CRM.")
+        if record.get("state") == "paused":
+            return Outcome("rejected", "paused", "Osoba ma przerwę. Najpierw zakończ przerwę.")
+        options = ["--send-email"] if ctx.params["send_email"] else []
+        rc, out = self.crm(ctx, "link", "--id=" + record["crm_id"], *options)
+        if rc != 0 or out.get("ok") is not True:
+            raise self.crm_failure(rc, out, "Nowy link do CRM")
+        link = self.crm_link_of(out)
+        kind = "recovery" if out.get("kind") == "recovery" else "invite"
+        emailed = out.get("emailed") is True
+        record["link_issued_at"] = self.now_utc()
+        self.save_people(doc)
+        message = "Nowy link do CRM gotowy; poprzedni przestał działać."
+        message += " Wysłano go też e-mailem." if emailed else " Przekaż go osobiście."
+        if ctx.params["send_email"] and not emailed:
+            message += " Wysyłka e-mailem nie powiodła się."
+        return Outcome("ok", "crm_link", message,
+                       data={"person": {k: record[k] for k in ("login", "full_name", "email", "role")}, "link": link,
+                             "kind": kind, "emailed": emailed, **self.urls()},
+                       sensitive=True, audit_event="console.person.crm",
+                       audit_params={"login": record["login"], "action": "link", "kind": kind,
+                                     "crm_id": record["crm_id"], "emailed": emailed})
+
+    def h_person_role_set(self, ctx: Context) -> Outcome:
+        login, role = ctx.params["login"], ctx.params["role"]
+        doc, record = self.person(login)
+        previous = record.get("role")
+        if previous == "posel":
+            return Outcome("rejected", "posel_locked", self.CRM_ERRORS["posel_locked"])
+        if login == ctx.user:
+            return Outcome("rejected", "self", "Nie możesz zmienić własnej roli. Poproś innego administratora.")
+        panel_before, panel_after = bool(record.get("panel")), role == "administrator"
+        if previous == role and panel_before == panel_after:  # an administrator without a panel account gets one
+            return Outcome("rejected", "same_role", "Ta osoba ma już tę rolę.")
+        if panel_before and not panel_after and not self.other_admins(login):
+            return Outcome("rejected", "last_admin", "To ostatni administrator biura. Najpierw dodaj drugiego.")
+        snap = self.refresh_snapshot(only=("nodes",)).get("nodes") or {}
+        if not snap.get("ok"):
+            return Outcome("error", "nodes_failed", "Nie udało się odczytać urządzeń sieci biura. Spróbuj ponownie za "
+                                                    "minutę.")
+        if record.get("crm_id") and previous != role:
+            rc, out = self.crm(ctx, "set-role", "--id=" + record["crm_id"], "--role=" + role)
+            if rc != 0 or out.get("ok") is not True:
+                raise self.crm_failure(rc, out, "Zmiana roli w CRM")
+        doc, record = self.person(login)
+        mine = people.person_nodes(login, [n for n in snap.get("items") or [] if isinstance(n, dict)], doc)
+        panel = None
+        revoked: list[str] = []
+        if panel_after and not panel_before:
+            for node in mine:
+                if contract.TAG_OFFICE_DEVICE not in (node.get("tags") or []):
+                    rc, out = self.tailnet(ctx, ["tag", "--node-id", str(node["id"])])
+                    if rc != 0:
+                        failure = self.generic_failure(rc, out, "Urządzenie biura (rola zmieniona w CRM)")
+                        raise Rejected(failure.code, failure.message, failure.status)
+                    record["devices"].setdefault(str(node["id"]), {"kind": None, "label": node.get("name") or "",
+                                                                   "added_at": self.now_utc(), "method": "role"})
+            if login not in self.users_doc()["users"]:
+                panel = self.panel_account(login, record["full_name"])
+        elif panel_before and not panel_after:
+            # Office devices cannot be turned back into staff devices from the server: disconnect them.
+            for node in mine:
+                if contract.TAG_OFFICE_DEVICE in (node.get("tags") or []):
+                    rc, _ = self.tailnet(ctx, ["revoke", "--node-id", str(node["id"])])
+                    if rc == 0:
+                        revoked.append(str(node["id"]))
+                        record["devices"].pop(str(node["id"]), None)
+            self.remove_panel_account(login)
+        record.update({"role": role, "panel": panel_after})
+        self.save_people(doc)
+        self.refresh_snapshot(only=("nodes", "crm"))
+        message = f"Rola zmieniona: {people.ROLE_LABELS[role]}."
+        if panel is not None:
+            message += " Przekaż osobie hasło startowe i kod do aplikacji — znikną z panelu po 10 minutach."
+        if revoked:
+            message += f" Odłączono urządzenia biura ({len(revoked)}): osoba doda je ponownie jako swoje urządzenia."
+        return Outcome("ok", "role_set", message,
+                       data={"person": {k: record[k] for k in ("login", "full_name", "role")}, "panel": panel,
+                             "revoked": revoked, **self.urls()},
+                       sensitive=panel is not None, audit_event="console.person.role",
+                       audit_params={"login": login, "from": previous, "to": role, "nodes_revoked": revoked})
+
+    def h_person_device_key(self, ctx: Context) -> Outcome:
+        p = ctx.params
+        doc, record = self.person(p["login"])
+        if record.get("state") == "paused":
+            return Outcome("rejected", "paused", "Osoba ma przerwę. Najpierw zakończ przerwę.")
+        self.ensure_staff(ctx, record["login"])
+        out = self.device_key(ctx, record["login"], bool(record.get("panel")), p["key_ttl"])
+        doc, record = self.person(p["login"])
+        self.record_key(record, out, p["device"], p["device_label"])
+        self.save_people(doc)
+        return Outcome("ok", "device_key", "Klucz urządzenia gotowy (jednorazowy). Przekaż go osobiście.",
+                       data={"person": {k: record[k] for k in ("login", "full_name", "role", "panel")},
+                             "device": p["device"], "device_label": p["device_label"], "key": self.key_data(out),
+                             **self.urls()},
+                       sensitive=True, audit_event="console.person.device",
+                       audit_params={"login": record["login"], "action": "key", "device": p["device"],
+                                     "key_ttl": p["key_ttl"], "key_id": out.get("key_id")})
+
+    def h_person_device_approve(self, ctx: Context) -> Outcome:
+        p = ctx.params
+        doc, record = self.person(p["login"])
+        if record.get("state") == "paused":
+            return Outcome("rejected", "paused", "Osoba ma przerwę. Najpierw zakończ przerwę.")
+        self.ensure_staff(ctx, record["login"])
+        kind = "office-device" if record.get("panel") else "staff"
+        rc, out = self.tailnet(ctx, ["approve", "--auth-id", p["auth_id"], "--login", record["login"], "--kind", kind])
+        if rc == 26:
+            return Outcome("rejected", "unknown_code", "Serwer nie zna tego kodu albo kod wygasł (ok. 15 minut). Na "
+                                                       "urządzeniu stuknij „Log in” jeszcze raz i przepisz nowy kod.")
+        if rc != 0 or not isinstance(out.get("node_id"), str):
+            failure = self.generic_failure(rc, out, "Zatwierdzenie urządzenia")
+            return failure
+        doc, record = self.person(p["login"])
+        record["devices"][out["node_id"]] = {"kind": p["device"], "label": p["device_label"],
+                                             "added_at": self.now_utc(), "method": "approve"}
+        waiting = record["waiting"]
+        match = next((i for i, w in enumerate(waiting) if w.get("kind") == p["device"]), 0 if waiting else None)
+        if match is not None:
+            waiting.pop(match)
+        self.save_people(doc)
+        self.refresh_snapshot(only=("nodes",))
+        name = out.get("name") or out["node_id"]
+        return Outcome("ok", "device_approved", f"Urządzenie „{name}” jest w sieci biura.",
+                       data={"person": {k: record[k] for k in ("login", "full_name", "role")}, "node_id": out["node_id"],
+                             "name": out.get("name"), "device": p["device"]},
+                       audit_event="console.person.device",
+                       audit_params={"login": record["login"], "action": "approve", "device": p["device"],
+                                     "node_id": out["node_id"]})
+
+    def h_person_device_assign(self, ctx: Context) -> Outcome:
+        p = ctx.params
+        doc, record = self.person(p["login"])
+        nodes = (self.refresh_snapshot(only=("nodes",)).get("nodes") or {}).get("items") or []
+        node = next((n for n in nodes if isinstance(n, dict) and str(n.get("id")) == p["node_id"]), None)
+        if node is None:
+            return Outcome("rejected", "unknown_node", "Nie ma takiego urządzenia.")
+        if people.is_server(node) or people.is_vendor(node):
+            return Outcome("rejected", "not_assignable", "Tego urządzenia nie przypisuje się osobie.")
+        doc = self.people_doc()
+        owner = people.owner_of(node, doc)
+        if owner is not None:
+            return Outcome("rejected", "owned", "To urządzenie ma już właściciela.")
+        user = node.get("user")
+        if isinstance(user, str) and user not in (p["login"], people.TAGGED_USER):
+            return Outcome("rejected", "other_user", "To urządzenie należy do innego loginu w sieci biura.")
+        record = doc["people"][p["login"]]
+        record["devices"][p["node_id"]] = {"kind": None, "label": node.get("name") or "", "added_at": self.now_utc(),
+                                           "method": "assign"}
+        self.save_people(doc)
+        return Outcome("ok", "device_assigned", f"Urządzenie {node.get('name') or p['node_id']} przypisane: "
+                                                f"{record['full_name']}.",
+                       audit_event="console.person.device",
+                       audit_params={"login": p["login"], "action": "assign", "node_id": p["node_id"]})
+
+    def revoke_nodes(self, ctx: Context, node_ids: list[str]) -> tuple[list[str], list[str]]:
+        done, failed = [], []
+        for node_id in node_ids:
+            rc, _ = self.tailnet(ctx, ["revoke", "--node-id", node_id])
+            (done if rc in (0, 24) else failed).append(node_id)
+        if done:
+            self.forget_nodes(done)
+        return done, failed
+
+    def h_person_revoke(self, ctx: Context) -> Outcome:
+        """Lost device, person leaving (everything at once) or a pause; results per system."""
+        p = ctx.params
+        login, mode = p["login"], p["mode"]
+        doc, record = self.person(login, allow_removed=mode == "all")
+        if record.get("state") == "removed" and not record.get("unfinished"):
+            return Outcome("rejected", "removed", "Ta osoba nie ma już dostępu.")
+        snap = self.refresh_snapshot(only=("nodes",))
+        nodes = [n for n in (snap.get("nodes") or {}).get("items") or [] if isinstance(n, dict)]
+        if not (snap.get("nodes") or {}).get("ok"):
+            return Outcome("error", "nodes_failed", "Nie udało się odczytać urządzeń sieci biura. Spróbuj ponownie "
+                                                    "za minutę; jeśli to się powtarza, użyj blokady i zgłoś to dostawcy.")
+        mine = people.person_nodes(login, nodes, doc)
+        if mode == "devices":
+            owned = {str(n["id"]): n for n in mine}
+            unknown = [n for n in p["node_ids"] if n not in owned]
+            if unknown:
+                return Outcome("rejected", "not_owned", "Wybrane urządzenie nie należy do tej osoby.")
+            done, failed = self.revoke_nodes(ctx, p["node_ids"])
+            steps = [{"system": "devices", "ok": not failed, "count": len(done),
+                      "names": [owned[n].get("name") for n in done]}]
+            status = "ok" if not failed else "error"
+            message = (f"Odłączono urządzenia: {len(done)}." if not failed else
+                       f"Odłączono {len(done)} z {len(p['node_ids'])} urządzeń. Spróbuj ponownie.")
+            return Outcome(status, "devices_revoked" if not failed else "partial", message,
+                           data={"mode": mode, "steps": steps, "person": record["full_name"]},
+                           audit_event="console.person.revoke",
+                           audit_params={"login": login, "mode": mode, "nodes": done, "failed": failed})
+        if login == ctx.user:
+            return Outcome("rejected", "self", "Nie możesz odebrać dostępu sobie. Poproś innego administratora.")
+        if record.get("role") == "posel":
+            return Outcome("rejected", "posel_locked", "Dostęp Posła blokuje tylko dostawca, na wniosek biura.")
+        if record.get("panel") and not self.other_admins(login):
+            return Outcome("rejected", "last_admin", "To ostatni administrator biura. Najpierw dodaj drugiego.")
+        if mode == "pause":
+            if record.get("state") == "paused":
+                return Outcome("rejected", "paused", "Ta osoba ma już przerwę.")
+            steps = []
+            if record.get("crm_id"):
+                rc, out = self.crm(ctx, "disable", "--id=" + record["crm_id"])
+                steps.append({"system": "crm", "ok": rc == 0 and out.get("ok") is True,
+                              "detail": None if rc == 0 else self.crm_failure(rc, out, "CRM").args[0]})
+            if record.get("panel"):
+                self.set_panel_enabled(login, False)
+                steps.append({"system": "panel", "ok": True})
+            doc, record = self.person(login)
+            record.update({"state": "paused", "paused_at": self.now_utc(), "paused_by": ctx.user})
+            self.save_people(doc)
+            self.refresh_snapshot(only=("crm",))
+            failed = [s["system"] for s in steps if not s["ok"]]
+            return Outcome("ok" if not failed else "error", "paused" if not failed else "partial",
+                           "Przerwa włączona: logowanie do CRM i panelu zablokowane, urządzenia zostają."
+                           if not failed else "Przerwa włączona tylko częściowo. Spróbuj ponownie.",
+                           data={"mode": mode, "steps": steps, "person": record["full_name"]},
+                           audit_event="console.person.revoke",
+                           audit_params={"login": login, "mode": mode, "failed": failed})
+        # Everything at once: devices, CRM account, panel account; each system reported separately.
+        steps = []
+        tagged = [str(n["id"]) for n in mine if n.get("tags")]
+        done, failed_nodes = self.revoke_nodes(ctx, tagged)
+        try:
+            self.drop_staff(ctx, login)  # the remaining (staff) nodes go with the Headscale user
+            staff_ok = True
+        except Rejected:
+            staff_ok = False
+        expired_ok = True
+        for key in record.get("keys") or []:
+            rc, _ = self.tailnet(ctx, ["expire-key", "--key-id", str(key.get("key_id"))])
+            expired_ok = expired_ok and rc == 0
+        devices_ok = not failed_nodes and staff_ok and expired_ok
+        steps.append({"system": "devices", "ok": devices_ok, "count": len(mine)})
+        crm_ok = True
+        if record.get("crm_id"):
+            rc, out = self.crm(ctx, "remove", "--id=" + record["crm_id"])
+            crm_ok = (rc == 0 and out.get("ok") is True) or out.get("error") == "not_found"
+            steps.append({"system": "crm", "ok": crm_ok,
+                          "detail": None if crm_ok else self.crm_failure(rc, out, "CRM").args[0]})
+        if record.get("panel") or login in self.users_doc()["users"]:
+            self.remove_panel_account(login)
+            steps.append({"system": "panel", "ok": True})
+        unfinished = [name for name, ok in (("devices", devices_ok), ("crm", crm_ok)) if not ok]
+        doc, record = self.person(login, allow_removed=True)
+        record.update({"state": "removed", "removed_at": self.now_utc(), "removed_by": ctx.user,
+                       "unfinished": unfinished, "waiting": [], "panel": False})
+        if devices_ok:
+            record.update({"devices": {}, "keys": []})
+        self.save_people(doc)
+        self.refresh_snapshot(only=("nodes", "staff", "crm"))
+        return Outcome("ok" if not unfinished else "error", "removed" if not unfinished else "partial",
+                       f"Dostęp odebrany: {record['full_name']}." if not unfinished else
+                       "Dostęp odebrany tylko częściowo. Sprawdź listę i spróbuj ponownie.",
+                       data={"mode": mode, "steps": steps, "person": record["full_name"], "login": login},
+                       audit_event="console.person.revoke",
+                       audit_params={"login": login, "mode": mode, "nodes": done, "unfinished": unfinished})
+
+    def h_person_resume(self, ctx: Context) -> Outcome:
+        login = ctx.params["login"]
+        doc, record = self.person(login)
+        if record.get("state") != "paused":
+            return Outcome("rejected", "not_paused", "Ta osoba nie ma przerwy.")
+        steps = []
+        if record.get("crm_id"):
+            rc, out = self.crm(ctx, "enable", "--id=" + record["crm_id"])
+            steps.append({"system": "crm", "ok": rc == 0 and out.get("ok") is True,
+                          "detail": None if rc == 0 else self.crm_failure(rc, out, "CRM").args[0]})
+        if record.get("panel"):
+            self.set_panel_enabled(login, True)
+            steps.append({"system": "panel", "ok": True})
+        failed = [s["system"] for s in steps if not s["ok"]]
+        if not failed:
+            record.update({"state": "active", "paused_at": None})
+            self.save_people(doc)
+        self.refresh_snapshot(only=("crm",))
+        return Outcome("ok" if not failed else "error", "resumed" if not failed else "partial",
+                       "Przerwa zakończona: logowanie znów działa." if not failed else
+                       "Nie udało się zakończyć przerwy w każdym systemie. Spróbuj ponownie.",
+                       data={"mode": "resume", "steps": steps, "person": record["full_name"]},
+                       audit_event="console.person.resume", audit_params={"login": login, "failed": failed})
 
     # --- handlers: console accounts --------------------------------------------------------------------
     def _new_account(self, login: str, display_name: str, password_hash: str, must_change: bool,
@@ -1018,33 +1561,6 @@ class Executor:
                                "password": password_hash, "password_set_at": now, "must_change": must_change}
         self.save_users(doc)
         return secret
-
-    def h_user_add(self, ctx: Context) -> Outcome:
-        login = ctx.params["login"]
-        if login in self.users_doc()["users"]:
-            return Outcome("rejected", "exists", f"Konto {login} już istnieje.")
-        initial = crypto.new_password()
-        secret = self._new_account(login, ctx.params["display_name"], crypto.scrypt_hash(initial), True)
-        return Outcome("ok", "added", f"Konto {login} utworzone. Przekaż hasło i kod QR tej osobie osobiście.",
-                       data={"login": login, "display_name": ctx.params["display_name"], "initial_password": initial,
-                             "totp_secret": secret, "otpauth_uri": crypto.otpauth_uri(secret, login, self.issuer)},
-                       sensitive=True, audit_event="console.user.add", audit_params={"login": login})
-
-    def h_user_remove(self, ctx: Context) -> Outcome:
-        login = ctx.params["login"]
-        doc = self.users_doc()
-        if login not in doc["users"]:
-            return Outcome("rejected", "unknown_login", f"Konto {login} nie istnieje.")
-        if login == ctx.user:
-            return Outcome("rejected", "self_remove", "Nie można usunąć własnego konta. Poproś innego administratora.")
-        remaining = [u for u in store.regular_active_users(doc["users"]) if u != login]
-        if not remaining:
-            return Outcome("rejected", "last_active", "Nie można usunąć ostatniego aktywnego konta.")
-        del doc["users"][login]
-        self.save_users(doc)
-        self.remove_user_files(login)
-        return Outcome("ok", "removed", f"Konto {login} usunięte.", audit_event="console.user.remove",
-                       audit_params={"login": login})
 
     def h_user_reset_totp(self, ctx: Context) -> Outcome:
         login = ctx.params["login"]
@@ -1123,6 +1639,15 @@ class Executor:
         self.unlink_quiet(location)
         login = ctx.params["login"]
         secret = self._new_account(login, ctx.params["display_name"], ctx.params["scrypt"], False)
+        # The first administrator is a person too and owns the office device the account was made on
+        # (handover P7); the CRM account is added from „Osoby” later.
+        doc = self.people_doc()
+        doc["people"][login] = self.new_person(login, ctx.params["display_name"], None, "administrator", True, None,
+                                               ctx.user)
+        if ctx.node_id:
+            doc["people"][login]["devices"][ctx.node_id] = {"kind": None, "label": ctx.node or "",
+                                                            "added_at": self.now_utc(), "method": "setup"}
+        self.save_people(doc)
         return Outcome("ok", "setup_done", "Konto administratora utworzone. Zeskanuj kod QR w aplikacji "
                                            "uwierzytelniającej i zaloguj się.",
                        data={"login": login, "totp_secret": secret,
@@ -1203,7 +1728,12 @@ class Executor:
 
     # --- snapshot -------------------------------------------------------------------------------------
     def refresh_snapshot(self, only: tuple[str, ...] | None = None) -> dict:
-        """Rewrite snapshot.json; `only` refreshes the named sections and keeps the others."""
+        """Rewrite snapshot.json; `only` refreshes the named sections and keeps the others.
+
+        A full refresh (maintenance timer, every minute) asks the CRM at most every
+        CRM_SNAPSHOT_SECONDS; requests that change accounts refresh the crm section at once.
+        After a successful node list, the people registry learns which person's key a new
+        node used and forgets nodes that no longer exist."""
         location = self.p(contract.CONSOLE_SNAPSHOT)
         previous = store.read_json(location)
         previous = previous if isinstance(previous, dict) else {}
@@ -1222,48 +1752,79 @@ class Executor:
             rc, out, _ = self.run_tool(contract.CLI_TAILNET, ["nodes", "--json"], timeout=60)
             if rc != 0 or not isinstance(out, dict) or not isinstance(out.get("nodes"), list):
                 raise Rejected("nodes_failed", "nodes")
-            keep = ("id", "name", "user", "tags", "ip4", "ip6", "online", "last_seen", "expiry")
+            keep = ("id", "name", "user", "tags", "ip4", "ip6", "online", "last_seen", "expiry", "auth_key_id")
             return {"items": [{k: n.get(k) for k in keep} for n in out["nodes"] if isinstance(n, dict)]}
 
         def staff() -> dict:
-            doc = store.read_json(self.p(contract.STAFF_FILE))
-            items = doc.get("staff") if isinstance(doc, dict) else doc if isinstance(doc, list) else None
-            if doc is None:
-                if os.path.exists(self.p(contract.STAFF_FILE)):
-                    raise Rejected("staff_unreadable", "staff")
-                items = []
-            if not isinstance(items, list):
-                raise Rejected("staff_unreadable", "staff")
-            return {"items": sorted(x for x in items if isinstance(x, str))}
+            return {"items": self.staff_list()}
 
         def crm() -> dict:
-            # Bootstrap is one-way: once a Poseł/Administrator has a password the database is not asked again.
-            old = previous.get("crm")
-            if isinstance(old, dict) and old.get("ok") and old.get("configured") is True and only is None:
-                return {"configured": True, "pending": []}
-            rc, out, _ = self.run_tool(contract.CLI_STACK, ["crm-accounts", "--json"], timeout=60)
-            if rc != 0 or not isinstance(out, dict) or not isinstance(out.get("pending"), list):
-                raise Rejected("crm_failed", "crm")
-            pending = [{"email": p["email"], "role": p.get("role")} for p in out["pending"]
-                       if isinstance(p, dict) and isinstance(p.get("email"), str)]
-            return {"configured": out.get("configured") is True, "pending": pending}
+            return self.crm_list()
+
+        def recent(old: Any) -> bool:
+            if not isinstance(old, dict) or not old.get("ok"):
+                return False
+            try:
+                return self.clock() - validate.parse_utc(old.get("ts", "")) < CRM_SNAPSHOT_SECONDS
+            except (TypeError, ValueError):
+                return False
 
         for key, loader in (("nodes", nodes), ("staff", staff), ("crm", crm)):
-            if only is None or key in only:
+            if only is not None:
+                refresh = key in only
+            else:
+                refresh = key != "crm" or not recent(previous.get("crm"))
+            if refresh:
                 section(key, loader)
             elif isinstance(previous.get(key), dict):
                 snapshot[key] = previous[key]
         self.write_console_file(location, snapshot)
+        if snapshot.get("nodes", {}).get("ok") and (only is None or "nodes" in only):
+            self.reconcile_people(snapshot["nodes"]["items"])
         return snapshot
 
-    def refresh_crm_snapshot(self) -> None:
-        self.refresh_snapshot(only=("crm",))
+    def crm_section(self, refresh: bool = False) -> dict:
+        """crm section of the snapshot (accounts, resend, posel_configured); `refresh` asks the CRM now."""
+        snap = self.refresh_snapshot(only=("crm",)) if refresh else store.read_json(self.p(contract.CONSOLE_SNAPSHOT))
+        section = snap.get("crm") if isinstance(snap, dict) else None
+        return section if isinstance(section, dict) else {}
+
+    def reconcile_people(self, nodes: list[dict]) -> None:
+        doc = self.people_doc()
+        now = self.clock()
+        by_key = {str(n.get("auth_key_id")): n for n in nodes if n.get("auth_key_id")}
+        existing = {str(n.get("id")) for n in nodes}
+        changed = False
+        for person in doc["people"].values():
+            kept = []
+            for key in person["keys"]:
+                node = by_key.get(str(key.get("key_id")))
+                if node is not None:
+                    person["devices"][str(node["id"])] = {"kind": key.get("kind"), "label": key.get("label") or "",
+                                                          "added_at": self.now_utc(), "method": "key"}
+                    changed = True
+                    continue
+                try:
+                    expired = validate.parse_utc(key.get("expires_at") or "") <= now
+                except ValueError:
+                    expired = True
+                if expired:
+                    changed = True
+                    continue
+                kept.append(key)
+            person["keys"] = kept
+            for node_id in [n for n in person["devices"] if n not in existing]:
+                del person["devices"][node_id]
+                changed = True
+        if changed:
+            self.save_people(doc)
 
     def snapshot(self) -> int:
         problems = layout_problems()
         if problems:
             raise Fatal("spool layout does not match the contract: " + "; ".join(problems), EXIT_PRECOND)
-        self.refresh_snapshot()
+        with FileLock(self.p(contract.EXEC_LOCK)):  # the people registry is written by requests too
+            self.refresh_snapshot()
         return EXIT_OK
 
     # --- bootstrap: setup code and emergency account -----------------------------------------------------

@@ -6,7 +6,7 @@ the appliers are code, never manifest data.
 """
 
 TOOL = "legatto-update"  # contract: legatto_cli.update
-CONTRACT_VERSION = 3  # contract: legatto_contract_version
+CONTRACT_VERSION = 4  # contract: legatto_contract_version
 
 # --- paths ---------------------------------------------------------------
 OPT = "/opt/legatto"  # contract: legatto_paths.opt

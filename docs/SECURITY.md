@@ -9,7 +9,7 @@ Podatności w Legatto zgłaszaj **prywatnie**:
 
 Nie zgłaszaj podatności w publicznych issues. Domena Legatto nie ma osobnego adresu `security@`; `kontakt@legatto.pl` jest też kanałem zapasowym dla serwera biura.
 
-W zgłoszeniu podaj: komponent i wersję (panel biura → Wydania pokazuje wersję), kroki odtworzenia, skutek. Nie testuj na serwerach biur — wszystkie serwery produkcyjne przetwarzają dane wyborców.
+W zgłoszeniu podaj: komponent i wersję (panel biura → Aktualizacje pokazuje wersję), kroki odtworzenia, skutek. Nie testuj na serwerach biur — wszystkie serwery produkcyjne przetwarzają dane wyborców.
 
 Dostawca potwierdza zgłoszenie, ocenia je i wydaje poprawkę jako wydanie `security`. Aktywnie wykorzystywaną podatność dostawca zgłasza przez platformę ENISA do CSIRT-u w terminach CRA art. 14: wczesne ostrzeżenie w 24 h, zgłoszenie w 72 h, raport końcowy najpóźniej 14 dni od udostępnienia poprawki.
 

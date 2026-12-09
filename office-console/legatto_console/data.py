@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any
 
-from . import contract, crypto, store, validate
+from . import contract, crypto, people, store, validate
 
 AUDIT_TAIL_BYTES = 4 * 1024 * 1024
 WINDOW_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -36,15 +36,27 @@ def snapshot() -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
-def crm() -> dict:
-    """CRM bootstrap section of the snapshot: `configured`, `pending` first accounts; {} when unknown."""
-    section = snapshot().get("crm")
+def crm(snap: dict | None = None) -> dict:
+    """crm section of the snapshot (`legatto-stack crm-accounts list`): `accounts`, `resend`,
+    `posel_configured`, `ok`; {} when the executor has not asked the CRM yet."""
+    section = (snapshot() if snap is None else snap).get("crm")
     return section if isinstance(section, dict) else {}
 
 
-def crm_configured() -> bool:
-    """True once the CRM has a Poseł or Administrator with a password (the first-account page closes)."""
-    return crm().get("configured") is True
+def nodes(snap: dict | None = None) -> list[dict]:
+    section = (snapshot() if snap is None else snap).get("nodes")
+    items = section.get("items") if isinstance(section, dict) else None
+    return [n for n in items or [] if isinstance(n, dict)]
+
+
+def people_doc() -> dict:
+    return people.load()
+
+
+def staff(snap: dict | None = None) -> list[str]:
+    section = (snapshot() if snap is None else snap).get("staff")
+    items = section.get("items") if isinstance(section, dict) else None
+    return [x for x in items or [] if isinstance(x, str)]
 
 
 def features() -> dict | None:

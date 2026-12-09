@@ -26,12 +26,15 @@ EMAIL_RE = re.compile(r"[^@\s<>\"']{1,64}@([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\
 PHONE_RE = re.compile(r"\+?[0-9][0-9 ()-]{5,28}[0-9]")
 TOTP_RE = re.compile(r"[0-9]{6}")
 SLUG_RE = re.compile(r"[a-z][a-z0-9-]{1,30}")  # LEGATTO_SLUG (office.env)
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")  # CRM account id
+AUTH_ID_RE = re.compile(r"hskey-authreq-[A-Za-z0-9_-]{24}")  # Headscale 0.29 registration (auth) id
 
 DISPLAY_NAME_MAX = 80
 CONTACT_FIELD_MAX = 200  # integrator condition for contacts.set
 CRM_NAME_MAX = 200  # profiles.full_name limit of the app (admin-create-user, first-posel)
 CRM_EMAIL_MAX = 254
 STAFF_MAX = 200
+DEVICE_LABEL_MAX = 40
 ICS_HOSTS_MAX = 50  # egress lane limit
 SETUP_CODE_RE = re.compile(r"[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}")
 
@@ -108,6 +111,39 @@ def console_login(value: Any) -> str:
     value = login(value)
     if value == contract.EMERGENCY_LOGIN:
         raise Invalid("reserved_login", f"Login {contract.EMERGENCY_LOGIN} jest zarezerwowany dla konta awaryjnego.")
+    return value
+
+
+def person_login(value: Any) -> str:
+    """Login of a person: console account, Headscale user and staff entry (never a vendor v- login)."""
+    value = console_login(value)
+    if value.startswith("v-"):
+        raise Invalid("reserved_login", "Loginy zaczynające się od v- są zarezerwowane dla dostawcy.")
+    return value
+
+
+def crm_email(value: Any, field: str = "email") -> str:
+    email = plain_text(value, field, 3, CRM_EMAIL_MAX)
+    if not EMAIL_RE.fullmatch(email) or email != email.lower():
+        raise Invalid("bad_params", "Podaj poprawny adres e-mail (małymi literami).")
+    return email
+
+
+def crm_id(value: Any, field: str = "crm_id") -> str:
+    if not isinstance(value, str) or not UUID_RE.fullmatch(value):
+        raise Invalid("bad_params", f"Pole {field} musi być identyfikatorem konta CRM (UUID).")
+    return value
+
+
+def choice(value: Any, field: str, allowed: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise Invalid("bad_params", f"Pole {field} musi mieć jedną z wartości: {', '.join(allowed)}.")
+    return value
+
+
+def node_id(value: Any) -> str:
+    if not isinstance(value, str) or not NODE_ID_RE.fullmatch(value):
+        raise Invalid("bad_params", "Pole node_id musi być identyfikatorem węzła (liczba).")
     return value
 
 
@@ -236,30 +272,9 @@ def params_for(rtype: str, params: Any) -> dict[str, Any]:
             raise Invalid("bad_params", "Wpisz identyfikator biura (małe litery, cyfry i myślniki).")
         return {"office": office,
                 "reason": plain_text(p["reason"], "reason", contract.LOCKDOWN_REASON_MIN, contract.LOCKDOWN_REASON_MAX)}
-    if rtype == "device.enroll":
-        kind = p.get("kind")
-        if kind == "staff":
-            _exact_keys(p, {"kind", "login"})
-            return {"kind": "staff", "login": login(p["login"])}
-        if kind == "office-device":
-            _exact_keys(p, {"kind"})
-            return {"kind": "office-device"}
-        raise Invalid("bad_params", "Pole kind musi mieć wartość staff albo office-device.")
     if rtype == "device.revoke":
         _exact_keys(p, {"node_id"})
-        node_id = p["node_id"]
-        if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
-            raise Invalid("bad_params", "Pole node_id musi być identyfikatorem węzła (liczba).")
-        return {"node_id": node_id}
-    if rtype == "staff.set":
-        _exact_keys(p, {"staff"})
-        staff = p["staff"]
-        if not isinstance(staff, list) or len(staff) > STAFF_MAX:
-            raise Invalid("bad_params", f"Pole staff musi być listą do {STAFF_MAX} loginów.")
-        logins = [login(item, "staff") for item in staff]
-        if len(set(logins)) != len(logins):
-            raise Invalid("bad_params", "Lista personelu zawiera powtórzone loginy.")
-        return {"staff": sorted(logins)}
+        return {"node_id": node_id(p["node_id"])}
     if rtype == "features.set":
         feature = p.get("feature")
         if feature not in contract.FEATURE_NAMES:
@@ -292,11 +307,7 @@ def params_for(rtype: str, params: Any) -> dict[str, Any]:
             if list_key in p:
                 out[list_key] = [x for x in catalog if x in chosen]
         return out
-    if rtype == "console.user.add":
-        _exact_keys(p, {"login", "display_name"})
-        return {"login": console_login(p["login"]),
-                "display_name": plain_text(p["display_name"], "display_name", 2, DISPLAY_NAME_MAX)}
-    if rtype in ("console.user.remove", "console.user.reset_totp"):
+    if rtype == "console.user.reset_totp":
         _exact_keys(p, {"login"})
         return {"login": console_login(p["login"])}
     if rtype == "console.user.password":
@@ -315,13 +326,108 @@ def params_for(rtype: str, params: Any) -> dict[str, Any]:
             "iod": _person(p.get("iod"), "iod", False),
             "notes": plain_text(p.get("notes", ""), "notes", 0, CONTACT_FIELD_MAX),
         }
-    if rtype == "crm.first_account":
-        _exact_keys(p, {"email", "full_name"})
-        email = plain_text(p["email"], "email", 3, CRM_EMAIL_MAX)
-        if not EMAIL_RE.fullmatch(email) or email != email.lower():
-            raise Invalid("bad_params", "Podaj poprawny adres e-mail (małymi literami).")
-        return {"email": email, "full_name": plain_text(p["full_name"], "full_name", 2, CRM_NAME_MAX)}
+    if rtype.startswith("person."):
+        return _person_params(rtype, p)
     raise Invalid("bad_type", "Nieznany typ żądania.")
+
+
+def _label(value: Any) -> str:
+    return plain_text(value, "device_label", 0, DEVICE_LABEL_MAX)
+
+
+def _person_params(rtype: str, p: dict[str, Any]) -> dict[str, Any]:
+    """Requests of the people registry (office console „Osoby”, CONTRACT §4.3)."""
+    ttls = (contract.PREAUTH_TTL, contract.PREAUTH_TTL_CARD)
+    if rtype == "person.add":
+        _exact_keys(p, {"login", "full_name", "email", "role", "panel", "device", "device_label", "key_ttl",
+                        "send_email"})
+        role = choice(p["role"], "role", contract.PERSON_ROLES)
+        panel = boolean(p["panel"], "panel")
+        if role == "administrator" and not panel:
+            raise Invalid("bad_params", "Administrator biura zawsze ma konto w panelu.")
+        if role not in contract.PANEL_ROLES and panel:
+            raise Invalid("bad_params", "Pracownik i asystent nie mają konta w panelu.")
+        device = choice(p["device"], "device", contract.DEVICE_KINDS + ("none",))
+        return {"login": person_login(p["login"]),
+                "full_name": plain_text(p["full_name"], "full_name", 2, CRM_NAME_MAX),
+                "email": crm_email(p["email"]), "role": role, "panel": panel, "device": device,
+                "device_label": _label(p["device_label"]), "key_ttl": choice(p["key_ttl"], "key_ttl", ttls),
+                "send_email": boolean(p["send_email"], "send_email")}
+    if rtype == "person.import":
+        _exact_keys(p, {"login", "full_name", "crm_id"})
+        out = {"login": person_login(p["login"]),
+               "full_name": plain_text(p["full_name"], "full_name", 2, CRM_NAME_MAX), "crm_id": ""}
+        if p["crm_id"] != "":
+            out["crm_id"] = crm_id(p["crm_id"])
+        return out
+    if rtype == "person.crm_create":
+        _exact_keys(p, {"login", "email", "send_email"})
+        return {"login": person_login(p["login"]), "email": crm_email(p["email"]),
+                "send_email": boolean(p["send_email"], "send_email")}
+    if rtype == "person.crm_link":
+        _exact_keys(p, {"login", "send_email"})
+        return {"login": person_login(p["login"]), "send_email": boolean(p["send_email"], "send_email")}
+    if rtype == "person.role.set":
+        _exact_keys(p, {"login", "role"})
+        return {"login": person_login(p["login"]),
+                "role": choice(p["role"], "role", ("administrator", "pracownik", "asystent"))}
+    if rtype == "person.device.key":
+        _exact_keys(p, {"login", "device", "device_label", "key_ttl"})
+        return {"login": person_login(p["login"]), "device": choice(p["device"], "device", ("android", "computer")),
+                "device_label": _label(p["device_label"]), "key_ttl": choice(p["key_ttl"], "key_ttl", ttls)}
+    if rtype == "person.device.approve":
+        _exact_keys(p, {"login", "auth_id", "device", "device_label"})
+        auth_id = p["auth_id"]
+        if not isinstance(auth_id, str) or not AUTH_ID_RE.fullmatch(auth_id):
+            raise Invalid("bad_auth_id", "Kod z urządzenia ma postać hskey-authreq- i 24 znaki. Przepisz go dokładnie "
+                                         "albo wklej cały adres strony z urządzenia.")
+        return {"login": person_login(p["login"]), "auth_id": auth_id,
+                "device": choice(p["device"], "device", contract.DEVICE_KINDS), "device_label": _label(p["device_label"])}
+    if rtype == "person.device.assign":
+        _exact_keys(p, {"login", "node_id"})
+        return {"login": person_login(p["login"]), "node_id": node_id(p["node_id"])}
+    if rtype == "person.revoke":
+        mode = choice(p.get("mode"), "mode", ("devices", "all", "pause"))
+        if mode == "devices":
+            _exact_keys(p, {"login", "mode", "node_ids"})
+            ids = p["node_ids"]
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 50:
+                raise Invalid("bad_params", "Zaznacz co najmniej jedno urządzenie.")
+            nodes = sorted({node_id(x) for x in ids}, key=int)
+            return {"login": person_login(p["login"]), "mode": mode, "node_ids": nodes}
+        _exact_keys(p, {"login", "mode"})
+        return {"login": person_login(p["login"]), "mode": mode}
+    if rtype == "person.resume":
+        _exact_keys(p, {"login"})
+        return {"login": person_login(p["login"])}
+    raise Invalid("bad_type", "Nieznany typ żądania.")
+
+
+def auth_id_from_text(value: str) -> str:
+    """Approval code typed or pasted by the admin: the id itself, its 24-character tail or the page address."""
+    text = (value or "").strip()
+    match = re.search(r"hskey-authreq-[A-Za-z0-9_-]{24}(?![A-Za-z0-9_-])", text)
+    if match:
+        return match.group(0)
+    tail = "".join(text.split()).rstrip("/").rsplit("/", 1)[-1]
+    if re.fullmatch(r"[A-Za-z0-9_-]{24}", tail):
+        return "hskey-authreq-" + tail
+    raise Invalid("bad_auth_id", "Nie rozpoznaję kodu. Przepisz go dokładnie (wielkość liter ma znaczenie) albo wklej "
+                                 "cały adres strony z urządzenia.")
+
+
+_TRANSLIT = str.maketrans({"ą": "a", "ć": "c", "ę": "e", "ł": "l", "ń": "n", "ó": "o", "ś": "s", "ź": "z", "ż": "z"})
+
+
+def login_from_name(full_name: str) -> str:
+    """jan.kowalski from „Jan Kowalski” (small letters, no Polish characters); '' when nothing usable remains."""
+    text = unicodedata.normalize("NFKD", (full_name or "").lower().translate(_TRANSLIT))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    parts = [re.sub(r"[^a-z0-9-]", "", part) for part in re.split(r"[\s.]+", text)]
+    login = ".".join(part for part in parts if part)[:41].strip(".-")
+    if login and not login[0].isalpha():
+        login = "u." + login
+    return login if LOGIN_RE.fullmatch(login) else ""
 
 
 # --- Envelope -----------------------------------------------------------------------------
