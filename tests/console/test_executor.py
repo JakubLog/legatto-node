@@ -580,7 +580,7 @@ class People(TreeCase):
                                                                   "emailed": False}},
                      "crm-accounts link": {"rc": 0, "stdout": {"ok": True, "id": CRM_ID, "link": LINK,
                                                                 "kind": "recovery", "emailed": False}}}
-        for cmd in ("disable", "enable", "remove", "set-role"):
+        for cmd in ("disable", "enable", "remove", "set-role", "reset-mfa"):
             behaviour[f"crm-accounts {cmd}"] = {"rc": 0, "stdout": {"ok": True, "id": CRM_ID}}
         behaviour.update(extra)
         self.tree.fake(contract.CLI_STACK, behaviour)
@@ -813,6 +813,20 @@ class People(TreeCase):
         self.assertEqual(self.call("person.device.assign", {"login": "jan.kowalski", "node_id": "2"})["code"], "owned")
         self.assertEqual(self.call("person.device.assign", {"login": "jan.kowalski", "node_id": "1"})["code"],
                          "not_assignable")
+
+    def test_lost_phone_resets_crm_mfa_for_everyone(self):
+        self.person("jan.kowalski", role="posel")
+        res = self.call("person.crm_reset_mfa", {"login": "jan.kowalski", "send_email": False})
+        self.assertEqual((res["status"], res["sensitive"], res["data"]["link"]), ("ok", True, LINK), res)
+        cmds = [c["argv"][1:3] for c in self.tree.calls(contract.CLI_STACK) if c["argv"][1] in ("reset-mfa", "link")]
+        self.assertEqual(cmds, [["reset-mfa", f"--id={CRM_ID}"], ["link", f"--id={CRM_ID}"]])
+        entry = [e for e in self.tree.audit_entries() if e["event"] == "console.person.crm"][-1]
+        self.assertEqual(entry["params"]["action"], "reset_mfa")
+        self.assertNotIn("token=", json.dumps(self.tree.audit_entries()))
+        self.stack({"crm-accounts reset-mfa": {"rc": 20, "stdout": {"ok": False, "error": "error", "message": "x"}}})
+        res = self.call("person.crm_reset_mfa", {"login": "jan.kowalski", "send_email": False})
+        self.assertNotEqual(res["status"], "ok")
+        self.assertNotIn("link", res["data"])
 
     def test_crm_snapshot_every_few_minutes(self):
         snap = self.tree.ex.refresh_snapshot()

@@ -578,6 +578,10 @@ else:
                                  {"stdout": {"ok": True, "id": self.ID, "role": "asystent"}})
         self.assertEqual((proc.returncode, self.app_argv(calls)[5:]),
                          (0, ["set-role", "--id=" + self.ID, "--role=asystent", "--actor=ewa.nowak", "--json"]))
+        proc, calls = self.stack(["reset-mfa", "--id=" + self.ID, "--actor=ewa.nowak", "--json"],
+                                 {"stdout": {"ok": True, "id": self.ID}})
+        self.assertEqual((proc.returncode, self.app_argv(calls)[5:]),
+                         (0, ["reset-mfa", "--id=" + self.ID, "--actor=ewa.nowak", "--json"]))
         proc, calls = self.stack(["link", "--id=" + self.ID, "--send-email", "--json"],
                                  {"stdout": {"ok": True, "id": self.ID, "link": self.LINK, "kind": "recovery"}})
         self.assertEqual(self.app_argv(calls)[5:], ["link", "--id=" + self.ID, "--send-email", "--json"])

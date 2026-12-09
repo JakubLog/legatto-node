@@ -246,6 +246,7 @@ class Executor:
             "person.import": self.h_person_import,
             "person.crm_create": self.h_person_crm_create,
             "person.crm_link": self.h_person_crm_link,
+            "person.crm_reset_mfa": self.h_person_crm_reset_mfa,
             "person.role.set": self.h_person_role_set,
             "person.device.key": self.h_person_device_key,
             "person.device.approve": self.h_person_device_approve,
@@ -1287,6 +1288,37 @@ class Executor:
                              "kind": kind, "emailed": emailed, **self.urls()},
                        sensitive=True, audit_event="console.person.crm",
                        audit_params={"login": record["login"], "action": "link", "kind": kind,
+                                     "crm_id": record["crm_id"], "emailed": emailed})
+
+    def h_person_crm_reset_mfa(self, ctx: Context) -> Outcome:
+        """Lost phone: the CRM 2FA factors go away (sessions revoked) and a new one-time link is shown once.
+        Allowed for every person, the Poseł included: the next login enrols a new authenticator."""
+        doc, record = self.person(ctx.params["login"])
+        if not record.get("crm_id"):
+            return Outcome("rejected", "crm_missing", "Ta osoba nie ma jeszcze konta w CRM.")
+        if record.get("state") == "paused":
+            return Outcome("rejected", "paused", "Osoba ma przerwę. Najpierw zakończ przerwę.")
+        rc, out = self.crm(ctx, "reset-mfa", "--id=" + record["crm_id"])
+        if rc != 0 or out.get("ok") is not True:
+            raise self.crm_failure(rc, out, "Wyłączenie 2FA w CRM")
+        options = ["--send-email"] if ctx.params["send_email"] else []
+        rc, out = self.crm(ctx, "link", "--id=" + record["crm_id"], *options)
+        if rc != 0 or out.get("ok") is not True:
+            failure = self.crm_failure(rc, out, "2FA w CRM wyłączone, ale nowy link")
+            raise Rejected(failure.code, failure.args[0] + " Użyj „Nowy link do CRM”.", "error")
+        link = self.crm_link_of(out)
+        kind = "recovery" if out.get("kind") == "recovery" else "invite"
+        emailed = out.get("emailed") is True
+        record["link_issued_at"] = self.now_utc()
+        self.save_people(doc)
+        return Outcome("ok", "crm_mfa_reset", "2FA w CRM wyłączone, osoba wylogowana wszędzie. Przy następnym logowaniu "
+                                              "(swoim hasłem albo przez nowy link) zeskanuje nowy kod w aplikacji "
+                                              "uwierzytelniającej."
+                       + (" Link wysłano też e-mailem." if emailed else ""),
+                       data={"person": {k: record[k] for k in ("login", "full_name", "email", "role")}, "link": link,
+                             "kind": kind, "emailed": emailed, **self.urls()},
+                       sensitive=True, audit_event="console.person.crm",
+                       audit_params={"login": record["login"], "action": "reset_mfa", "kind": kind,
                                      "crm_id": record["crm_id"], "emailed": emailed})
 
     def h_person_role_set(self, ctx: Context) -> Outcome:

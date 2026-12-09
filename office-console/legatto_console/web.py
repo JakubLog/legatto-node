@@ -76,7 +76,7 @@ REDIRECT_BACK_ON_OK = ("person.import", "person.device.assign", "device.revoke",
 ONBOARDING_OPEN = re.compile(r"/(start(/[a-z]+)?|moje-konto|odzyskiwanie(/pakiet|/kod)?|bezpieczenstwo(/czarna-skrzynka)?"
                              r"|osoby(/.*)?|zadania/.*|ping)")
 LOGIN_PATH = r"[a-z][a-z0-9.-]{1,40}"
-PERSON_ACTIONS = ("link", "crm", "haslo", "kod", "rola")
+PERSON_ACTIONS = ("link", "crm", "haslo", "kod", "rola", "2fa")
 
 
 def log(message: str) -> None:
@@ -289,6 +289,7 @@ class App:
             "/osoby/polacz": (self.act_person_import, "osoby"),
             "/osoby/crm": (self.act_person_crm_create, "osoby"),
             "/osoby/link": (self.act_person_crm_link, "osoby"),
+            "/osoby/reset-2fa": (self.act_person_reset_mfa, "osoby"),
             "/osoby/rola": (self.act_person_role, "osoby"),
             "/osoby/klucz": (self.act_person_key, "osoby"),
             "/osoby/zatwierdz": (self.act_person_approve, "osoby"),
@@ -434,7 +435,7 @@ class App:
         match = re.fullmatch(r"/osoby/urzadzenia/([1-9][0-9]{0,9})/(odlacz|przypisz)", route)
         if match:
             return self.page_node_action(session, match.group(1), match.group(2))
-        match = re.fullmatch(rf"/osoby/({LOGIN_PATH})(?:/([a-z]+))?", route)
+        match = re.fullmatch(rf"/osoby/({LOGIN_PATH})(?:/([a-z0-9]+))?", route)
         if match and match.group(1) not in ("urzadzenia", "byle", "dodaj", "polacz"):
             return self.page_person(req, session, match.group(1), match.group(2))
         match = re.fullmatch(rf"/eksport/({ULID})", route)
@@ -528,7 +529,7 @@ class App:
                           "href": "osoby/dodaj?rola=administrator", "button": "Dodaj"})
         if crm.get("ok") and crm.get("resend") is False:
             items.append({"level": "", "title": "Skonfiguruj wysyłkę e-maili (Resend)",
-                          "text": "Bez niej linków do CRM nie da się wysłać e-mailem — przekazujesz je tylko osobiście. "
+                          "text": "Bez niej CRM nie ma „Nie pamiętam hasła”, a linki do CRM przekazujesz tylko osobiście. "
                                   "Ustawisz ją w CRM: Integracje → Powiadomienia.",
                           "href": "osoby", "button": "Osoby"})
         update = data.status("update") or {}
@@ -616,7 +617,7 @@ class App:
         if action in PERSON_ACTIONS:
             if (action in ("haslo", "kod") and (login == session.login or row["user"] is None)) \
                     or (action == "rola" and (login == session.login or row["person"].get("role") == "posel")) \
-                    or (action == "link" and not row["person"].get("crm_id")) \
+                    or (action in ("link", "2fa") and not row["person"].get("crm_id")) \
                     or (action == "crm" and row["person"].get("crm_id")):
                 return Response.redirect(f"{BASE}/osoby/{login}")
             return self.html(self.view(session).person_action(row, action, resend))
@@ -1282,6 +1283,10 @@ class App:
 
     def act_person_crm_link(self, form: dict, session: Session) -> tuple[str, dict, dict]:
         return "person.crm_link", {"login": form.get("login", ""), "send_email": form.get("send_email") == "1"}, {}
+
+    def act_person_reset_mfa(self, form: dict, session: Session) -> tuple[str, dict, dict]:
+        return "person.crm_reset_mfa", {"login": form.get("login", ""),
+                                        "send_email": form.get("send_email") == "1"}, {}
 
     def act_person_role(self, form: dict, session: Session) -> tuple[str, dict, dict]:
         return "person.role.set", {"login": form.get("login", ""), "role": form.get("role", "")}, {}

@@ -451,6 +451,7 @@ legatto_requests:
     - person.import                          # registry entry for a person from before contract 4
     - person.crm_create                      # CRM account for a registered person without one
     - person.crm_link                        # new one-time CRM link (invite or recovery)
+    - person.crm_reset_mfa                   # lost phone: CRM 2FA factors removed, sessions revoked, new link
     - person.role.set                        # administrator | pracownik | asystent
     - person.device.key                      # one-time pre-auth key for a person's device
     - person.device.approve                  # approval code (auth-id) of a person's iPhone or computer

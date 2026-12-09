@@ -81,7 +81,7 @@ REQUEST_LABELS = {
     "recovery.confirm": "Potwierdzenie pakietu odzyskiwania", "lockdown.enable": "Blokada tymczasowa",
     "lockdown.disable": "Zdjęcie blokady tymczasowej", "lockdown.blackbox": "Czarna skrzynka",
     "export.start": "Eksport danych", "person.add": "Dodaj osobę", "person.import": "Połącz z osobą",
-    "person.crm_create": "Konto w CRM", "person.crm_link": "Nowy link do CRM", "person.role.set": "Zmiana roli",
+    "person.crm_create": "Konto w CRM", "person.crm_link": "Nowy link do CRM", "person.crm_reset_mfa": "Wyłączenie 2FA w CRM", "person.role.set": "Zmiana roli",
     "person.device.key": "Klucz urządzenia", "person.device.approve": "Zatwierdzenie urządzenia",
     "person.device.assign": "Przypisanie urządzenia", "person.revoke": "Odbieranie dostępu",
     "person.resume": "Koniec przerwy",
@@ -1298,7 +1298,7 @@ class View(PeopleViews):
         if status == "ok":
             if rtype in ("console.user.reset_totp", "console.setup"):
                 parts.append(self.totp_result(data))
-            elif rtype in ("person.crm_create", "person.crm_link"):
+            elif rtype in ("person.crm_create", "person.crm_link", "person.crm_reset_mfa"):
                 parts.append(self.crm_link_card(data))
             elif rtype == "person.device.key":
                 parts.append(self.device_key_card(data))

@@ -29,7 +29,8 @@ Subcommands:
                                   profiles, app audit). CMD: list | create --email= --full-name=
                                   --role=posel|administrator|pracownik|asystent [--office-id=] [--send-email]
                                   | link --id= [--send-email] | disable --id= | enable --id= | remove --id=
-                                  | set-role --id= --role=administrator|pracownik|asystent; every command
+                                  | set-role --id= --role=administrator|pracownik|asystent
+                                  | reset-mfa --id= (2FA factors deleted, sessions revoked); every command
                                   but list takes --actor=<panel login> (app audit).
                                   stdout: the app's one JSON object, unchanged; one-time links
                                   (create, link) go to stdout only. Root, office console executor.
@@ -576,7 +577,7 @@ CRM_NAME_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f]{2,200}$")
 CRM_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CRM_LINK_RE = re.compile(r"^https://[a-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~%&=+/:?#-]{1,1990}$")
 CRM_ROLES = ("posel", "administrator", "pracownik", "asystent")
-CRM_COMMANDS = ("list", "create", "link", "disable", "enable", "remove", "set-role")
+CRM_COMMANDS = ("list", "create", "link", "disable", "enable", "remove", "set-role", "reset-mfa")
 CRM_ACTOR_RE = re.compile(r"^[a-z][a-z0-9.-]{1,40}$")  # office console login
 
 
@@ -600,7 +601,7 @@ def crm_argv(args):
             out.append("--office-id=" + args.office_id)
         if args.send_email:
             out.append("--send-email")
-    elif cmd in ("link", "disable", "enable", "remove", "set-role"):
+    elif cmd in ("link", "disable", "enable", "remove", "set-role", "reset-mfa"):
         if not CRM_UUID_RE.match(args.id or ""):
             raise Fail(2, "invalid --id")
         out.append("--id=" + args.id)

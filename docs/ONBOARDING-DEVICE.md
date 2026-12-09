@@ -159,7 +159,7 @@ Działaj od razu — w telefonie mogła zostać otwarta sesja CRM.
 
 1. **Zgłoś to administratorowi biura** (telefonicznie, od razu).
 2. **Administrator: odłącz urządzenie.** Osoby → osoba → „Odbierz dostęp” → „Zgubione albo skradzione urządzenie” → zaznacz urządzenie → kod TOTP → „Odbierz dostęp”. Albo: Osoby → „Wszystkie urządzenia” → „Odłącz” przy urządzeniu → kod TOTP → „Odłącz urządzenie”. Urządzenie traci dostęp do CRM i panelu natychmiast. Konto osoby w CRM i panelu zostaje, a jej pozostałe urządzenia działają dalej. Zgubione urządzenie można odłączyć każdemu, także Posłowi.
-3. **Zmień hasło do CRM**: administrator → Osoby → osoba → „Nowy link do CRM” (§9.1). Jeśli w zgubionym telefonie była aplikacja z kodami 2FA do CRM, nowy link tego nie naprawi: Poseł albo administrator w CRM (tryb administratora) → Użytkownicy → „Resetuj 2FA”.
+3. **Zmień hasło do CRM**: administrator → Osoby → osoba → „Nowy link do CRM” (§9.1). Jeśli w zgubionym telefonie była aplikacja z kodami 2FA do CRM, użyj zamiast tego „Zgubiony telefon: wyłącz 2FA w CRM i daj nowy link” (kod TOTP): CRM wyłącza 2FA i wylogowuje osobę wszędzie, a panel pokazuje raz nowy link — osoba ustawi hasło i zeskanuje nowy kod na nowym telefonie. Działa dla każdej osoby, także Posła.
 4. **Jeśli był w nim kod do panelu biura** (urządzenie administratora): inny administrator w Osoby → ta osoba → „Nowy kod do aplikacji” i „Nowe hasło startowe” (§9.2).
 5. **Jeśli podejrzewasz atak na więcej urządzeń albo kont:** Bezpieczeństwo → blokada tymczasowa (`docs/HANDOVER.md` §4.1).
 6. **Oceńcie, czy doszło do naruszenia ochrony danych.** Odpowiada za to biuro jako administrator danych; zgłoszenie do UODO trzeba złożyć w ciągu 72 h od stwierdzenia naruszenia (`docs/HANDOVER.md` §7).
@@ -187,12 +187,12 @@ Koniec przerwy: Osoby → osoba → „Zakończ przerwę” → kod TOTP.
 
 ### 9.1 CRM
 
-Zapomniane hasło do CRM: administrator → Osoby → osoba → „Nowy link do CRM” → kod TOTP. Panel tworzy nowy jednorazowy link (24 godziny) do ustawienia hasła; poprzedni link przestaje działać. CRM nie ma samodzielnego resetu hasła („Zapomniałeś hasła? Skontaktuj się z biurem.”).
+Zapomniane hasło do CRM: gdy biuro ma skonfigurowaną wysyłkę e-maili (Resend), osoba sama klika „Nie pamiętam hasła” na stronie logowania CRM i dostaje link e-mailem. W każdym przypadku działa też: administrator → Osoby → osoba → „Nowy link do CRM” → kod TOTP. Panel tworzy nowy jednorazowy link (24 godziny) do ustawienia hasła; poprzedni link przestaje działać.
 
 - **Bez wysyłki e-maili (Resend):** administrator przekazuje link osobiście.
 - **Z wysyłką e-maili** (CRM → Integracje → Powiadomienia): administrator może dodatkowo zaznaczyć „Wyślij link także e-mailem”.
 
-Zgubiona aplikacja z kodem do CRM: nowy link nie resetuje 2FA. Reset robi Poseł albo administrator w CRM (tryb administratora) → Użytkownicy → „Resetuj 2FA”.
+Zgubiona aplikacja z kodem do CRM: „Nowy link do CRM” nie resetuje 2FA. Administrator panelu → Osoby → osoba → „Zgubiony telefon: wyłącz 2FA w CRM i daj nowy link” (kod TOTP; dla każdej osoby, także Posła): 2FA wyłączone, sesje unieważnione, nowy link pokazany raz.
 
 ### 9.2 Panel biura
 

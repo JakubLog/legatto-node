@@ -532,8 +532,9 @@ class PeopleViews:
                 badge, text = self.badge("aktywne", "ok"), "Hasło ustawione."
             crm_row = ("<strong>CRM biura</strong> " + badge,
                        f"<p>Rola: {self.role_html(person.get('role'))}. {h(text)}</p>",
-                       f'<a class="btn secondary small" href="{BASE}/osoby/{h(login)}/link">Nowy link do CRM</a>'
-                       if person.get("state") == "active" else "")
+                       (f'<a class="btn secondary small" href="{BASE}/osoby/{h(login)}/link">Nowy link do CRM</a>'
+                        f'<a class="btn secondary small" href="{BASE}/osoby/{h(login)}/2fa">Zgubiony telefon: wyłącz 2FA w '
+                        "CRM i daj nowy link</a>") if person.get("state") == "active" else "")
         rows = [crm_row]
         if person.get("panel"):
             if user is None:
@@ -565,8 +566,8 @@ class PeopleViews:
                          for a, b, c in rows)
         parts.append('<div class="card"><div class="card-head"><h2>Dostęp</h2></div>' + access
                      + '<details class="more"><summary>Szczegóły</summary><div><p>„Nowy link do CRM” unieważnia '
-                       "poprzedni link. Działa też, gdy ktoś zapomniał hasła. Zgubiona aplikacja z kodem do CRM: "
-                       "administrator CRM → Użytkownicy → „Resetuj 2FA”."
+                       "poprzedni link. Działa też, gdy ktoś zapomniał hasła. Zgubiony telefon z aplikacją z kodem do CRM: "
+                       "„Zgubiony telefon: wyłącz 2FA w CRM i daj nowy link” — osoba ustawi hasło i zeskanuje nowy kod."
                      + (" Biuro ma skonfigurowaną wysyłkę e-maili, więc link możesz też wysłać e-mailem." if resend else
                         " Bez skonfigurowanej wysyłki e-maili (Resend) link przekazujesz osobiście.")
                      + "</p><p>„Nowy kod do aplikacji” = nowy sekret TOTP panelu; stary przestaje działać od razu.</p>"
@@ -653,6 +654,18 @@ class PeopleViews:
                     "Jeśli osoba ma już hasło, link pozwoli ustawić nowe (np. po zapomnieniu hasła).</p>"
                     + self.form("osoby/link", hidden + send, "Utwórz nowy link", busy="Tworzenie linku…", back=back))
             title = f"Nowy link do CRM — {name}"
+        elif action == "2fa":
+            send = ""
+            if resend and person.get("email"):
+                send = (f'<label class="check"><input type="checkbox" name="send_email" value="1"> <span>Wyślij link '
+                        f'także e-mailem na {h(person.get("email"))}</span></label>')
+            body = ("<p>Gdy osoba zgubiła telefon z aplikacją z kodem do CRM. CRM usunie jej kod (2FA) i wyloguje ją "
+                    "wszędzie, a panel pokaże raz nowy link (24 godziny). Osoba zaloguje się swoim hasłem albo przez "
+                    "link i zeskanuje nowy kod w aplikacji na nowym telefonie. Zgubione urządzenie odłącz też od sieci biura "
+                    "(„Odbierz dostęp” → „Zgubione albo skradzione urządzenie”).</p>"
+                    + self.form("osoby/reset-2fa", hidden + send, "Wyłącz 2FA w CRM i utwórz link",
+                                busy="Wyłączanie 2FA…", back=back))
+            title = f"Zgubiony telefon — {name}"
         elif action == "crm":
             em = self.uid("email")
             send = ('<label class="check"><input type="checkbox" name="send_email" value="1"> <span>Wyślij link także '

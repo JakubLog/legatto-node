@@ -364,7 +364,7 @@ def _person_params(rtype: str, p: dict[str, Any]) -> dict[str, Any]:
         _exact_keys(p, {"login", "email", "send_email"})
         return {"login": person_login(p["login"]), "email": crm_email(p["email"]),
                 "send_email": boolean(p["send_email"], "send_email")}
-    if rtype == "person.crm_link":
+    if rtype in ("person.crm_link", "person.crm_reset_mfa"):
         _exact_keys(p, {"login", "send_email"})
         return {"login": person_login(p["login"]), "send_email": boolean(p["send_email"], "send_email")}
     if rtype == "person.role.set":

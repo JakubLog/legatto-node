@@ -841,8 +841,9 @@ class PeoplePages(PanelCase):
         self.login(b)
         _, _, html = b.request("GET", "/console/osoby/anna")
         for needle in ("Anna Testowa", "czeka na hasło", "Nowy link do CRM", "Odbierz dostęp", "anna-telefon",
-                       "Zmień rolę"):
+                       "Zmień rolę", "Zgubiony telefon: wyłącz 2FA w CRM i daj nowy link"):
             self.assertIn(needle, html)
+        self.assertIn('action="/console/osoby/reset-2fa"', b.request("GET", "/console/osoby/anna/2fa")[2])
         _, _, html = b.request("GET", "/console/osoby/anna/odbierz")
         for needle in ("Zgubione albo skradzione urządzenie", "Osoba kończy pracę w biurze", "Przerwa (urlop, choroba)",
                        'name="node_7"'):

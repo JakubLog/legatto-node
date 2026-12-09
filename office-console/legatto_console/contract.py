@@ -97,6 +97,7 @@ REQUEST_TYPES = (  # contract: legatto_requests.types
     "person.import",
     "person.crm_create",
     "person.crm_link",
+    "person.crm_reset_mfa",
     "person.role.set",
     "person.device.key",
     "person.device.approve",
