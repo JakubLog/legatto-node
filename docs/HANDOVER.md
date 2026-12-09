@@ -10,6 +10,7 @@ Dokument dla posła i admina biura. Opisuje, co biuro dostaje, jak przechowywać
 | Prywatna sieć biura (tailnet, WireGuard) | serwer działa jako koordynator pod `vpn.<domena>` | urządzenia dodane przez biuro w panelu |
 | CRM | `https://app.<domena>` — tylko z urządzeń w sieci biura | personel z kontem w CRM |
 | Panel biura | `https://admin.app.<domena>/console/` — tylko z **urządzeń biura** | konta panelu (hasło + kod TOTP) |
+| Strona startowa urządzenia biura | `https://admin.app.<domena>/` — tylko z **urządzeń biura**; odnośniki do CRM, CRM w trybie administratora (`/biuro`, stały baner „Tryb administratora”: konta, reset 2FA, eksport danych, linki logowania), panelu biura i strony posła | bez logowania (same odnośniki) |
 | Strona posła i formularz kontaktowy | `https://<domena>` — Cloudflare Pages i Worker na koncie Cloudflare biura | publicznie; treść formularza szyfruje przeglądarka wyborcy kluczem biura |
 | Pakiet odzyskiwania | plik `.age` + karta do wydruku + hasło | tylko biuro |
 | Backup | wbudowany backup Hetzner w projekcie biura + ręczny eksport posła | biuro |

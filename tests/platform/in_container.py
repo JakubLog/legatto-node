@@ -194,6 +194,8 @@ class T2Render(unittest.TestCase):
             self.assertEqual(env["INSTANCE_NEWSLETTER"], "on")
             self.assertEqual(env["NEWSLETTER_PROVIDERS"], "getresponse,resend", "contract order")
         self.assertEqual(app["OAUTH_ISSUER"], "https://" + CRM)
+        self.assertEqual((app["ADMIN_ORIGIN"], app["CRM_ORIGIN"], app["SITE_ORIGIN"]),
+                         ("https://" + ADMIN, "https://" + CRM, "https://" + OFFICE["LEGATTO_HOST_SITE"]))
         self.assertEqual(app["SUPABASE_ANON_KEY"], open("/etc/legatto/secrets/anon_key").read())
         self.assertEqual(auth["GOTRUE_PASSWORD_HIBP_ENABLED"], "false")
         self.assertEqual(auth["GOTRUE_HOOK_SEND_EMAIL_SECRETS"], open("/etc/legatto/secrets/auth_hook_secret").read())
