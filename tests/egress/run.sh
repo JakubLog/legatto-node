@@ -153,14 +153,16 @@ code="$(probe "$PREFIX-enforce" 198.51.100.7:443)"
 code="$(probe "$PREFIX-enforce" api.resend.com:443)"
 [[ "$code" != 407 && "$code" != none ]] || fail "enforce: allowlisted api.resend.com denied (got $code)"
 echo "enforce: example.com -> 407, IP -> 407, api.resend.com -> $code (not denied)"
-docker logs "$PREFIX-enforce" 2>&1 | grep '"msg":"CANONICAL-PROXY-DECISION"' | grep '"enforce_would_deny":true' \
-	| grep -q '"requested_host":"example.com:443"' || fail "deny decision not logged as JSON"
+grep -q '"requested_host":"example.com:443"' <<<"$(docker logs "$PREFIX-enforce" 2>&1 |
+	grep '"msg":"CANONICAL-PROXY-DECISION"' | grep '"enforce_would_deny":true')" ||
+	fail "deny decision not logged as JSON"
 
 start_proxy "$PREFIX-observe" observe app
 code="$(probe "$PREFIX-observe" example.com:443)"
 [[ "$code" != 407 && "$code" != none ]] || fail "observe: example.com blocked (got $code)"
-docker logs "$PREFIX-observe" 2>&1 | grep '"msg":"CANONICAL-PROXY-DECISION"' | grep '"enforce_would_deny":true' \
-	| grep -q '"allow":true' || fail "observe: would-deny decision not logged"
+grep -q '"allow":true' <<<"$(docker logs "$PREFIX-observe" 2>&1 |
+	grep '"msg":"CANONICAL-PROXY-DECISION"' | grep '"enforce_would_deny":true')" ||
+	fail "observe: would-deny decision not logged"
 echo "observe: example.com -> $code (reported, not denied)"
 
 step "PASS egress (node)"
