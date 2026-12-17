@@ -2,9 +2,12 @@
 (D14/U5). Runs on the server, only from the cf_bootstrap role in a
 break-glass window.
 
-The office admin creates a short-lived bootstrap token (TTL 24 h) in the
-office account; it is given on stdin and never written anywhere. With it the
-tool creates (idempotently):
+The office admin creates a short-lived bootstrap USER token (TTL 1 h, client
+IP filter = the server's public IPv4) in the office account; it is given on
+stdin and never written anywhere. Before anything is created, a read-only probe
+checks the token: a user token (not account-owned), active, seeing the office
+zone, and one GET per permission of the token template. With it the tool
+creates (idempotently):
 
   * queues `forms` and `forms-dlq` (14 days retention) with HTTP pull consumers,
   * the Turnstile widget for the site host (action checked by the Worker),
@@ -21,7 +24,9 @@ and finally deletes the bootstrap token. Nothing secret is printed: stdout is
 one JSON object with ids only; cloudflare.json holds the same ids.
 
 Exit codes: 0 OK, 1 error, 2 usage, 3 locked, 4 precondition,
-40 Cloudflare API refused a step (message names the step, never a token).
+40 Cloudflare API refused a step (message names the step, never a token),
+41 the token failed the probe (nothing changed in Cloudflare; the message lists
+every problem, in Polish and English, one per line after the first).
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ import os
 import re
 import secrets
 import sys
-from typing import Any
+from typing import Any, NoReturn
 
 from . import common, worker_deploy
 from .cfapi import CfClient, CfError
@@ -39,6 +44,7 @@ from .common import fail, path
 
 TOOL = "legatto-cf-bootstrap"
 EXIT_CF = 40
+EXIT_PROBE = 41
 QUEUE = "forms"
 DLQ = "forms-dlq"
 RETENTION_SECONDS = 1_209_600  # 14 days (Workers Paid maximum)
@@ -51,6 +57,29 @@ PERMISSIONS = {
     "dns": {"account": [], "zone": ["DNS Write", "Zone Read"]},
 }
 CREDENTIAL_FOR = {"queues": common.CRED_CF_QUEUES, "pages": common.CRED_CF_PAGES, "dns": common.CRED_CF_DNS}
+
+# Read-only probe of the bootstrap token: one GET per permission of the token
+# template (legatto-infra scripts/office/legatto_office.py CF_TOKEN_CHECKLIST and
+# the cf_bootstrap role list the same names). The endpoint for each one accepts
+# only that permission among the template's (Cloudflare API reference, "Accepted
+# token permissions"), with two exceptions where no such GET exists: the queue
+# list also accepts Workers Scripts, the widget list also Account Settings. A GET
+# proves the Read half only; Read instead of Edit still fails later with exit 40.
+# The known Turnstile failure (an account-owned token cannot manage widgets,
+# canary 2026-12) is caught by the user-token check (GET /user/tokens/verify).
+ACCOUNT_PROBES = (
+    ("Account API Tokens Edit", "/tokens/permission_groups"),
+    ("Queues Edit", "/queues"),
+    ("Pages Edit", "/pages/projects"),
+    ("Workers Scripts Edit", "/workers/scripts"),
+    ("Turnstile Edit", "/challenges/widgets"),
+    ("Account Settings Read", "/roles"),
+)
+ZONE_PROBES = (
+    ("DNS Edit", "/dns_records"),
+    ("Workers Routes Edit", "/workers/routes"),
+)
+DENIED = (401, 403)  # HTTP status of a token without the permission
 
 
 class Step:
@@ -68,10 +97,60 @@ class Step:
         return False
 
 
+def _probe_failed(problems: list[str]) -> NoReturn:
+    fail("\n".join([
+        "Token Cloudflare nie przeszedł sprawdzenia, w Cloudflare nic nie zmieniono / "
+        "the Cloudflare token failed the check, nothing was changed in Cloudflare:",
+        *(f"- {problem}" for problem in problems),
+        "Popraw token (Edit) albo utwórz nowy token użytkownika (My Profile > API Tokens) z linku z `make onboard` / "
+        "fix the token (Edit) or create a new user token (My Profile > API Tokens) from the `make onboard` link.",
+    ]), EXIT_PROBE)
+
+
+def _missing(permission: str) -> str:
+    return f"brak uprawnienia {permission} / missing permission {permission}"
+
+
+def _account_owned(client: CfClient) -> bool:
+    """True when an account verifies the token: an account-owned token (Manage Account >
+    API Tokens), which Cloudflare does not allow to manage Turnstile widgets."""
+    try:
+        for account in client.call("GET", "/accounts") or []:
+            if (client.call("GET", f"/accounts/{account['id']}/tokens/verify") or {}).get("status") == "active":
+                return True
+    except (CfError, KeyError, TypeError):
+        return False
+    return False
+
+
+def _verify_user_token(client: CfClient) -> None:
+    with Step("verify token"):
+        try:
+            info = client.call("GET", "/user/tokens/verify") or {}
+        except CfError as err:
+            if "from location" in str(err):  # 9109: the client IP filter does not match
+                seen = str(err).rsplit("location:", 1)[-1].split(";")[0].strip()
+                _probe_failed([f"filtr IP tokena nie pasuje do adresu serwera widzianego przez Cloudflare ({seen}) / "
+                               f"the token's client IP filter does not match the server address Cloudflare sees ({seen})"])
+            if err.status not in DENIED:
+                raise
+            if _account_owned(client):
+                _probe_failed(["to token konta (Manage Account > API Tokens), potrzebny token użytkownika "
+                               "(My Profile > API Tokens): token konta nie obsługuje Turnstile / "
+                               "this is an account-owned token, a user token (My Profile > API Tokens) is needed: "
+                               "account tokens cannot manage Turnstile"])
+            _probe_failed(["token nieważny, wygasły albo usunięty / the token is invalid, expired or deleted"])
+    status = info.get("status")
+    if status != "active":
+        _probe_failed([f"token nieaktywny (status {status}) / the token is not active (status {status})"])
+
+
 def _account(client: CfClient, wanted: str | None) -> str:
     with Step("list accounts"):
         accounts = client.list_all("/accounts")
     ids = [a["id"] for a in accounts]
+    if not ids:
+        _probe_failed(["token nie obejmuje żadnego konta (Account Resources) / the token covers no account (Account Resources)"])
     if wanted:
         if wanted not in ids:
             fail(f"account {wanted} is not visible to the bootstrap token", common.EXIT_PRECONDITION)
@@ -81,12 +160,46 @@ def _account(client: CfClient, wanted: str | None) -> str:
     return ids[0]
 
 
-def _zone(client: CfClient, account: str, domain: str) -> str:
-    with Step("find zone"):
-        zones = client.call("GET", f"/zones?name={domain}&account.id={account}")
-    if not zones:
-        fail(f"zone {domain} is not in the office Cloudflare account", common.EXIT_PRECONDITION)
-    return zones[0]["id"]
+def _denied(client: CfClient, permission: str, api_path: str) -> bool:
+    with Step(f"probe {permission}"):
+        try:
+            client.call("GET", api_path)
+        except CfError as err:
+            if err.status in DENIED:
+                return True
+            raise
+    return False
+
+
+def _probe(client: CfClient, account: str, domain: str) -> str:
+    """Every problem of the token at once, before the first change; returns the zone id."""
+    problems = [_missing(name) for name, suffix in ACCOUNT_PROBES
+                if _denied(client, name, f"/accounts/{account}{suffix}")]
+    zone = None
+    with Step("probe Zone Read"):
+        try:
+            zones = client.call("GET", f"/zones?name={domain}&account.id={account}") or []
+        except CfError as err:
+            if err.status not in DENIED:
+                raise
+            zones = None
+    if zones is None:
+        problems.append(_missing("Zone Read"))
+    elif not zones:
+        problems.append(f"strefa {domain} niewidoczna: brak Zone Read albo strefa poza Zone Resources tokena (lub poza kontem) / "
+                        f"zone {domain} not visible: Zone Read missing, or the zone is not in the token's Zone Resources "
+                        f"(or not in this account)")
+    else:
+        zone = zones[0]["id"]
+        problems += [_missing(name) for name, suffix in ZONE_PROBES
+                     if _denied(client, name, f"/zones/{zone}{suffix}")]
+    if zone is None:
+        names = ", ".join(name for name, _ in ZONE_PROBES)
+        problems.append(f"{names}: niesprawdzone bez strefy / not checked without the zone")
+    if problems:
+        _probe_failed(problems)
+    assert zone is not None
+    return zone
 
 
 def _queue(client: CfClient, account: str, name: str, dead_letter: str | None) -> str:
@@ -123,6 +236,22 @@ def _widget(client: CfClient, account: str, site: str, need_secret: bool) -> tup
         rotated = client.call("POST", f"/accounts/{account}/challenges/widgets/{sitekey}/rotate_secret",
                               {"invalidate_immediately": False})
         return sitekey, rotated["secret"]
+
+
+def _existing_project(client: CfClient, account: str, slug: str, site: str) -> str | None:
+    """The Pages project of an earlier run that stopped before cloudflare.json was written
+    (that file names the project only at the end): the one serving the site, else the
+    only legatto-<slug>-<hex6>. Without it a rerun would create a second project, whose
+    custom domain and DNS record collide with the first one."""
+    with Step("pages project"):
+        projects = client.list_all(f"/accounts/{account}/pages/projects", per_page=10)
+    serving = sorted(str(p.get("name")) for p in projects if site in (p.get("domains") or []))
+    pattern = re.compile(rf"^legatto-{re.escape(slug)}-[0-9a-f]{{6}}$")
+    ours = serving or sorted(str(p.get("name")) for p in projects if pattern.match(str(p.get("name", ""))))
+    if len(ours) > 1:
+        fail(f"several Pages projects may belong to this office ({', '.join(ours)}); delete the unused ones "
+             f"or pass --pages-project", common.EXIT_PRECONDITION)
+    return ours[0] if ours else None
 
 
 def _pages(client: CfClient, account: str, zone: str, project: str, site: str) -> str:
@@ -221,14 +350,17 @@ def run(args: argparse.Namespace, token: str) -> dict[str, Any]:
     client = CfClient(token, str(path(common.P_CF_CA_BUNDLE)), proxy, os.environ.get("LEGATTO_CF_API_BASE", "https://api.cloudflare.com/client/v4"))
     previous = common.read_json(path(common.P_PUBLICSITE_ETC) / "cloudflare.json", {}) or {}
 
+    # Read-only until the probe passes: a bad token stops here with exit 41.
+    _verify_user_token(client)
     account = _account(client, args.account_id or previous.get("account_id"))
-    zone = _zone(client, account, domain)
+    zone = _probe(client, account, domain)
     dlq_id = _queue(client, account, DLQ, None)
     queue_id = _queue(client, account, QUEUE, DLQ)
     signer_missing = not (path(common.P_WORKER_STATE) / "signer.json").is_file()
     stage_secrets = signer_missing or args.rotate_worker_keys
     sitekey, turnstile_secret = _widget(client, account, site, stage_secrets)
-    project = previous.get("pages", {}).get("project") or args.pages_project or f"legatto-{slug}-{secrets.token_hex(3)}"
+    project = (previous.get("pages", {}).get("project") or args.pages_project
+               or _existing_project(client, account, slug, site) or f"legatto-{slug}-{secrets.token_hex(3)}")
     _pages(client, account, zone, project, site)
 
     created: list[str] = []

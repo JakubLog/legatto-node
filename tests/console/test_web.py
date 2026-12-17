@@ -415,6 +415,16 @@ class Pages(PanelCase):
                                                "command": "/usr/bin/systemctl status"}], "truncated": False},
             "admin_http": {"requests": 0, "paths": {}}, "ansible": [],
             "audit": {"from_seq": 10, "to_seq": 20, "head": "e" * 64, "chain_ok": True}}, mode=0o644)
+        t.write_json(contract.BREAKGLASS_SUMMARIES + "/w2.json", {
+            "v": 1, "window_id": "w2", "actor": {"kind": "bootstrap", "id": "v-jan"},
+            "reason": "bootstrap: pierwsza instalacja", "started_at": "2026-11-19T10:00:00Z",
+            "expires_at": "2026-11-19T20:00:00Z", "closed_at": "2026-11-19T18:00:00Z", "close_reason": "disabled",
+            "extended": {"at": "2026-11-19T15:00:00Z", "actor": {"kind": "vendor", "id": "v-jan"}, "hours": 4,
+                         "reason": "onboarding: phase B needs more time",
+                         "expires_at_before": "2026-11-19T16:00:00Z", "seq": 7},
+            "ssh": {"logins": [], "logouts": 0, "fails": 0}, "sudo": {"count": 0, "commands": [], "truncated": False},
+            "admin_http": {"requests": 0, "paths": {}}, "ansible": [],
+            "audit": {"from_seq": 1, "to_seq": 9, "head": "f" * 64, "chain_ok": True}}, mode=0o644)
         t.fake(contract.CLI_TAILNET, {"nodes": {"rc": 0, "stdout": {"nodes": [
             {"id": "1", "name": "srv", "user": "server", "tags": ["tag:server"], "ip4": "100.64.0.1",
              "ip6": "fd7a:115c:a1e0::1", "online": True, "last_seen": None, "expiry": None},
@@ -436,6 +446,8 @@ class Pages(PanelCase):
                                       "Nie omija obowiązkowego opóźnienia kanału"],
             "/console/dostep": ["Otwórz dostęp serwisowy", "Aktualizacja"],
             "/console/dostep/okno/w1": ["v-jan", "/usr/bin/systemctl status", "SHA256:abc"],
+            "/console/dostep/okno/w2": ["Przedłużenie", "jednorazowo przez dostawcę (v-jan) o 4 h",
+                                        "onboarding: phase B needs more time"],
             "/console/funkcje": ["Asystent AI", "Kalendarze ICS", "obserwacja", "1.5.0"],
             "/console/osoby": ["Dodaj osobę", "Do połączenia", "anna.nowak", "Połącz z osobą"],
             "/console/osoby/urzadzenia": ["biuro-laptop", "bez przypisanej osoby", "Przypisz"],
@@ -471,6 +483,23 @@ class Pages(PanelCase):
         self.assertEqual(len(re.findall(r"<a href=", nav)), 7)
         self.assertIn('class="dot bad"', nav)
         self.assertIn("Moje konto (hasło, kod)", html)
+
+    def test_access_page_shows_the_vendor_extension_of_the_bootstrap_window(self):
+        self.write_status()
+        self.tree.write_json(contract.STATUS_DIR + "/breakglass.json", {
+            "v": 1, "component": "breakglass", "ts": "2026-11-21T10:00:00Z", "ok": True, "active": True,
+            "window_id": "20261121T100000Z-abcdef", "actor": {"kind": "bootstrap", "id": "v-jan"},
+            "reason": "bootstrap: pierwsza instalacja", "started_at": "2026-11-21T04:00:00Z",
+            "expires_at": "2026-11-21T14:00:00Z",
+            "extended": {"at": "2026-11-21T09:00:00Z", "actor": {"kind": "vendor", "id": "v-jan"}, "hours": 4,
+                         "reason": "<b>faza B</b> potrzebuje więcej czasu",
+                         "expires_at_before": "2026-11-21T10:00:00Z", "seq": 7}}, mode=0o644)
+        b = self.browser()
+        self.login(b)
+        status, _, html = b.request("GET", "/console/dostep")
+        self.assertEqual(status, 200, html[:300])
+        self.assertIn("Dostawca (v-jan) jednorazowo przedłużył to okno pierwszej instalacji o 4 h", html)
+        self.assertIn("&lt;b&gt;faza B&lt;/b&gt; potrzebuje więcej czasu", html)
 
     def test_releases_page_warns_when_installed_release_is_yanked(self):
         self.write_status()

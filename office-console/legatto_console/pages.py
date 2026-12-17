@@ -666,6 +666,15 @@ class View(PeopleViews):
         return self.table(("Czas", "Zdarzenie", "Kto", "Szczegóły", "Wpis"), rows)
 
     # --- break-glass ------------------------------------------------------------------------------------------
+    def extension_note(self, extended: object) -> str:
+        """The vendor's one-time extension of the bootstrap window (legatto-breakglass extend-bootstrap)."""
+        if not isinstance(extended, dict):
+            return ""
+        by = extended.get("actor") if isinstance(extended.get("actor"), dict) else {}
+        return (f'<p>Dostawca ({h(by.get("id"))}) jednorazowo przedłużył to okno pierwszej instalacji '
+                f'o {h(extended.get("hours"))} h ({self.t(extended.get("at"))}); wcześniej kończyło się '
+                f'{self.t(extended.get("expires_at_before"))}. Powód: {h(extended.get("reason"))}</p>')
+
     def access(self, bg: dict | None, summaries: list[dict], history: list[dict]) -> str:
         parts = []
         if bg and bg.get("active"):
@@ -675,6 +684,7 @@ class View(PeopleViews):
                          f'{self.badge("OTWARTY", "warn")}</div>'
                          f'<p>Do <strong>{self.t(bg.get("expires_at"))}</strong> (od {self.t(bg.get("started_at"))}, '
                          f'otworzył {h(actor.get("id"))}).</p><p>Powód: {h(bg.get("reason"))}</p>'
+                         + self.extension_note(bg.get("extended"))
                          + self.form("dostep/zamknij", self.field(
                              "Uwagi przy zamknięciu (opcjonalnie)",
                              f'<input id="{dr}" name="reason" type="text" maxlength="500">'),
@@ -718,11 +728,16 @@ class View(PeopleViews):
         admin = s.get("admin_http") if isinstance(s.get("admin_http"), dict) else {}
         audit = s.get("audit") if isinstance(s.get("audit"), dict) else {}
         actor = s.get("actor") if isinstance(s.get("actor"), dict) else {}
+        extended = s.get("extended") if isinstance(s.get("extended"), dict) else None
+        by = (extended.get("actor") if isinstance(extended.get("actor"), dict) else {}) if extended else {}
         parts = [f'<div class="card"><dl class="kv"><dt>Otworzył</dt><dd>{h(actor.get("id"))}</dd>'
                  f'<dt>Powód</dt><dd>{h(s.get("reason"))}</dd>'
                  f'<dt>Od – do</dt><dd>{self.t(s.get("started_at"))} – {self.t(s.get("closed_at"))} '
                  f'({h(s.get("close_reason"))})</dd>'
-                 f'<dt>Dziennik audytu</dt><dd>wpisy {h(audit.get("from_seq"))}–{h(audit.get("to_seq"))}, '
+                 + (f'<dt>Przedłużenie</dt><dd>jednorazowo przez dostawcę ({h(by.get("id"))}) o '
+                    f'{h(extended.get("hours"))} h, {self.t(extended.get("at"))}: {h(extended.get("reason"))}</dd>'
+                    if extended else "")
+                 + f'<dt>Dziennik audytu</dt><dd>wpisy {h(audit.get("from_seq"))}–{h(audit.get("to_seq"))}, '
                  f'{"łańcuch spójny" if audit.get("chain_ok") else "<span class=bad>ŁAŃCUCH USZKODZONY</span>"}, '
                  f'kotwica <code>{h(str(audit.get("head") or "")[:16])}</code></dd>'
                  f'<dt>Żądania do panelu</dt><dd>{h(admin.get("requests", 0))}</dd></dl></div>']

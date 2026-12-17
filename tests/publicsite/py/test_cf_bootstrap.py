@@ -20,6 +20,23 @@ BOOTSTRAP_TOKEN = "bootstrapTOKEN_abcdefghijklmnopqrstuvwxyz0123"
 ACCOUNT = "1" * 32
 ZONE = "2" * 32
 
+# Path prefix (after /client/v4) -> permission of the bootstrap token template that
+# the fake checks; the first match wins.
+PERMISSION_OF = (
+    (f"/accounts/{ACCOUNT}/tokens/verify", None),
+    (f"/accounts/{ACCOUNT}/tokens", "Account API Tokens Edit"),
+    (f"/accounts/{ACCOUNT}/queues", "Queues Edit"),
+    (f"/accounts/{ACCOUNT}/pages", "Pages Edit"),
+    (f"/accounts/{ACCOUNT}/workers/scripts", "Workers Scripts Edit"),
+    (f"/accounts/{ACCOUNT}/challenges/widgets", "Turnstile Edit"),
+    (f"/accounts/{ACCOUNT}/roles", "Account Settings Read"),
+    (f"/zones/{ZONE}/dns_records", "DNS Edit"),
+    (f"/zones/{ZONE}/workers/routes", "Workers Routes Edit"),
+    ("/zones", "Zone Read"),
+)
+TEMPLATE = [perm for _, perm in PERMISSION_OF if perm]
+INVALID_TOKEN = [{"code": 1000, "message": "Invalid API Token"}]
+
 
 class FakeCf:
     def __init__(self) -> None:
@@ -32,21 +49,44 @@ class FakeCf:
         self.deleted: list[str] = []
         self.requests: list[tuple[str, str, dict | None]] = []
         self.seq = 0
+        self.token_kind = "user"        # "account": an account-owned token (Manage Account > API Tokens)
+        self.token_status = "active"
+        self.denied: set[str] = set()   # permissions missing from the bootstrap token
+        self.zone_visible = True        # False: the zone is not in the token's Zone Resources
+        self.seen_ip: str | None = None  # set: the token's client IP filter refuses this address
+
+    def writes(self) -> list[tuple[str, str]]:
+        return [(m, p) for m, p, _ in self.requests if m != "GET"]
 
     def next_id(self) -> str:
         self.seq += 1
         return f"{self.seq:032x}"
 
-    def handle(self, method: str, path: str, auth: str, body: dict | None) -> tuple[int, object]:
+    def handle(self, method: str, path: str, auth: str, body: dict | None) -> tuple:
         self.requests.append((method, path, body))
         if auth != f"Bearer {BOOTSTRAP_TOKEN}":
             return 403, None
+        if self.seen_ip:
+            return 403, None, [{"code": 9109, "message": f"Cannot use the access token from location: {self.seen_ip}"}]
         p = path.split("?")[0]
         a = f"/client/v4/accounts/{ACCOUNT}"
+        if p == "/client/v4/user/tokens/verify":
+            if self.token_kind != "user":
+                return 401, None, INVALID_TOKEN
+            return 200, {"id": "bootstrap-token-id", "status": self.token_status}
+        if p == "/client/v4/user/tokens/bootstrap-token-id" and method == "DELETE":
+            self.deleted.append("bootstrap-token-id")
+            return 200, {"id": "bootstrap-token-id"}
+        perm = next((perm for prefix, perm in PERMISSION_OF if p.startswith("/client/v4" + prefix)), None)
+        if perm in self.denied:
+            return 403, None, [{"code": 10000, "message": "Authentication error"}]
+        if p in (f"{a}/roles", f"{a}/workers/scripts", f"/client/v4/zones/{ZONE}/workers/routes"):
+            return 200, []
         if p == "/client/v4/accounts":
             return 200, [{"id": ACCOUNT, "name": "Biuro"}]
         if p == "/client/v4/zones":
-            return 200, [{"id": ZONE, "name": "posel-kowalski.pl"}] if "name=posel-kowalski.pl" in path else []
+            visible = self.zone_visible and "name=posel-kowalski.pl" in path
+            return 200, [{"id": ZONE, "name": "posel-kowalski.pl"}] if visible else []
         if p == f"{a}/queues" and method == "GET":
             return 200, self.queues
         if p == f"{a}/queues" and method == "POST":
@@ -71,6 +111,9 @@ class FakeCf:
             if parts == [""] and method == "POST":
                 self.projects[body["name"]] = []
                 return 200, {"name": body["name"], "subdomain": f"{body['name']}.pages.dev"}
+            if parts == [""]:
+                return 200, [{"name": n, "subdomain": f"{n}.pages.dev", "domains": [d["name"] for d in ds]}
+                             for n, ds in self.projects.items()]
             name = parts[0]
             if name not in self.projects:
                 return 404, None
@@ -94,7 +137,9 @@ class FakeCf:
             self.tokens.append(t)
             return 200, t
         if p == f"{a}/tokens/verify":
-            return 200, {"id": "bootstrap-token-id", "status": "active"}
+            if self.token_kind != "account":
+                return 401, None, INVALID_TOKEN
+            return 200, {"id": "bootstrap-token-id", "status": self.token_status}
         if p.startswith(f"{a}/tokens/") and method == "DELETE":
             tid = p.rsplit("/", 1)[1]
             self.deleted.append(tid)
@@ -139,8 +184,9 @@ class CfBootstrapTest(Harness):
             def _serve(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length)) if length else None
-                status, result = cf.handle(self.command, self.path, self.headers.get("Authorization", ""), body)
-                payload = {"success": status < 400, "errors": [] if status < 400 else [{"code": status, "message": "x"}],
+                status, result, *errors = cf.handle(self.command, self.path, self.headers.get("Authorization", ""), body)
+                payload = {"success": status < 400,
+                           "errors": [] if status < 400 else (errors[0] if errors else [{"code": status, "message": "x"}]),
                            "result": result}
                 data = json.dumps(payload).encode()
                 self.send_response(status)
@@ -149,7 +195,7 @@ class CfBootstrapTest(Harness):
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_GET = do_POST = do_PUT = do_DELETE = _serve
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve
 
         self.api = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -277,6 +323,84 @@ class CfBootstrapTest(Harness):
         self.assertNotEqual(code, 0)
         self.assertIn("already has DNS records (A)", err)
         self.assertEqual(self.cf.tokens, [])
+
+    def test_rerun_after_a_partial_run_reuses_the_pages_project(self) -> None:
+        # The first run stops at the DNS record after creating the Pages project (cloudflare.json
+        # is written only at the end); the rerun must not create a second project, whose custom
+        # domain and CNAME would collide with the first one.
+        self.cf.dns.append({"id": "old", "type": "A", "name": "posel-kowalski.pl", "content": "192.0.2.1"})
+        self.assertEqual(self.bootstrap()[0], 4)
+        first = list(self.cf.projects)
+        self.cf.dns.clear()
+        code, out, err = self.bootstrap()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(list(self.cf.projects), first)
+        self.assertEqual(out["pages_project"], first[0])
+        self.assertEqual(self.cf.projects[first[0]], [{"name": "posel-kowalski.pl"}])
+        self.assertEqual([r["content"] for r in self.cf.dns], [f"{first[0]}.pages.dev"])
+
+    def assert_refused(self, *expected: str) -> str:
+        """Exit 41 with every expected line, nothing written in Cloudflare or on the server."""
+        code, out, err = self.bootstrap()
+        self.assertEqual(code, 41, err)
+        self.assertEqual(self.cf.writes(), [])
+        for line in expected:
+            self.assertIn(line, err)
+            self.assertIn(line, out["error"])
+        self.assertIn("nothing was changed in Cloudflare", err)
+        self.assertEqual(list((self.root / "etc/credstore.encrypted").iterdir()), [])
+        self.assertFalse((self.root / "etc/legatto/publicsite/cloudflare.json").exists())
+        self.assertNotIn(BOOTSTRAP_TOKEN, err + json.dumps(out))
+        return err
+
+    def test_probe_reads_every_permission_before_the_first_change(self) -> None:
+        self.assertEqual(self.bootstrap()[0], 0)
+        first_write = next(i for i, (m, _, _) in enumerate(self.cf.requests) if m != "GET")
+        probed = {p.split("?")[0] for _, p, _ in self.cf.requests[:first_write]}
+        for prefix, perm in PERMISSION_OF:
+            self.assertTrue(perm is None or any(p.startswith("/client/v4" + prefix) for p in probed), prefix)
+        self.assertEqual(self.cf.requests[0][1], "/client/v4/user/tokens/verify")
+
+    def test_a_missing_permission_stops_before_any_change(self) -> None:
+        for perm in TEMPLATE:
+            with self.subTest(perm=perm):
+                self.cf.denied = {perm}
+                self.cf.requests.clear()
+                err = self.assert_refused(f"missing permission {perm}", f"brak uprawnienia {perm}")
+                others = [p for p in TEMPLATE if p != perm and f"missing permission {p}" in err]
+                self.assertEqual(others, [])
+                if perm == "Zone Read":
+                    self.assertIn("DNS Edit, Workers Routes Edit: niesprawdzone bez strefy / not checked without the zone", err)
+
+    def test_all_problems_are_listed_at_once(self) -> None:
+        self.cf.denied = {"Pages Edit", "DNS Edit", "Account API Tokens Edit"}
+        err = self.assert_refused("missing permission Pages Edit", "missing permission DNS Edit",
+                                  "missing permission Account API Tokens Edit")
+        self.assertEqual(err.count("missing permission"), 3)
+
+    def test_inactive_token_is_refused(self) -> None:
+        self.cf.token_status = "disabled"
+        self.assert_refused("the token is not active (status disabled)")
+        self.assertEqual([p for _, p, _ in self.cf.requests], ["/client/v4/user/tokens/verify"])
+
+    def test_account_owned_token_is_refused(self) -> None:
+        # Canary 2026-12: an account token passed everything until the Turnstile widget (403).
+        self.cf.token_kind = "account"
+        self.assert_refused("this is an account-owned token", "account tokens cannot manage Turnstile")
+
+    def test_invalid_token_is_refused(self) -> None:
+        code, out, err = self.bootstrap(stdin="someOtherTOKEN_abcdefghijklmnopqrstuvwxyz\n")
+        self.assertEqual(code, 41, err)
+        self.assertIn("the token is invalid, expired or deleted", err)
+        self.assertEqual(self.cf.writes(), [])
+
+    def test_client_ip_filter_mismatch_is_refused(self) -> None:
+        self.cf.seen_ip = "2001:db8::23"
+        self.assert_refused("does not match the server address Cloudflare sees (2001:db8::23)")
+
+    def test_zone_outside_the_token_resources_is_refused(self) -> None:
+        self.cf.zone_visible = False
+        self.assert_refused("zone posel-kowalski.pl not visible", "not checked without the zone")
 
     def test_rotate_tokens_replaces_them(self) -> None:
         self.assertEqual(self.bootstrap()[0], 0)

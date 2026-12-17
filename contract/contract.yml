@@ -541,6 +541,9 @@ legatto_breakglass:
   hours_min: 1
   hours_max: 8
   bootstrap_hours: 6
+  # `extend-bootstrap`: the vendor may extend the open bootstrap window (actor kind bootstrap)
+  # once, by 1..N hours, while the office has no console account; audit breakglass.extend.
+  bootstrap_extend_hours_max: 6
   reason_min_chars: 10
   reason_max_chars: 500
   shorten_min_minutes: 2                     # `shorten`: earliest new end is now + 2 min; never extends

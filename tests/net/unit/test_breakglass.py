@@ -315,6 +315,151 @@ class BreakglassTest(ToolTestCase):
         self.assert_ok(proc)
         self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 21600})
 
+    # --- extend-bootstrap: the vendor lengthens the bootstrap window once ------------------------------------
+
+    BOOTSTRAP = json.dumps({"kind": "bootstrap", "id": "v-jan"})
+    VENDOR = json.dumps({"kind": "vendor", "id": "v-jan"})
+    EXTEND_REASON = "onboarding: phase B needs more time"
+
+    def open_bootstrap(self) -> str:
+        proc = self.enable(hours="6", reason="bootstrap: pierwsza instalacja", actor=self.BOOTSTRAP)
+        self.assert_ok(proc)
+        return json.loads(proc.stdout)["window_id"]
+
+    def extend(self, hours: str = "4", actor: str | None = None, reason: str | None = None):
+        return self.run_tool("legatto-breakglass", "extend-bootstrap", "--hours", hours,
+                             "--reason", self.EXTEND_REASON if reason is None else reason,
+                             "--actor", actor or self.VENDOR, "--json")
+
+    def state(self) -> dict:
+        return self.read("var/lib/legatto/breakglass/state.json")
+
+    def console_users(self, users: dict) -> None:
+        os.makedirs(self.path("var/lib/legatto/console"), exist_ok=True)
+        self.write("var/lib/legatto/console/users.json", {"v": 1, "users": users})
+
+    def test_extend_bootstrap_once(self) -> None:
+        window_id = self.open_bootstrap()  # 10:00 -> 16:00
+        self.now = "2026-11-21T15:00:00Z"
+        proc = self.extend("4")
+        self.assert_ok(proc)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out, {"window_id": window_id, "hours": 4, "expires_at_before": "2026-11-21T16:00:00Z",
+                               "expires_at": "2026-11-21T20:00:00Z", "window_seconds": 18000})
+        state = self.state()
+        self.assertEqual((state["active"], state["expires_at"]), (True, "2026-11-21T20:00:00Z"))
+        self.assertEqual(state["actor"]["kind"], "bootstrap")  # the window stays the bootstrap window
+        entry = self.audit_entries()[-1]
+        self.assertEqual((entry["event"], entry["cat"], entry["actor"]),
+                         ("breakglass.extend", "breakglass", {"kind": "vendor", "id": "v-jan"}))
+        self.assertEqual(entry["params"], {"window_id": window_id, "hours": 4, "reason": self.EXTEND_REASON,
+                                           "expires_at_before": "2026-11-21T16:00:00Z",
+                                           "expires_at": "2026-11-21T20:00:00Z"})
+        self.assertEqual(state["extended"], {"at": "2026-11-21T15:00:00Z", "actor": {"kind": "vendor", "id": "v-jan"},
+                                             "hours": 4, "reason": self.EXTEND_REASON,
+                                             "expires_at_before": "2026-11-21T16:00:00Z", "seq": entry["seq"]})
+        self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 18000})
+        self.assertEqual(self.sets()["bg6"], {"fd7a:115c:a1e0::4": 18000})
+        self.assertEqual(self.loaded_variant(), "breakglass")  # policy unchanged
+        status = self.read("var/lib/legatto/status/breakglass.json")
+        self.assertEqual((status["expires_at"], status["extended"]["hours"]), ("2026-11-21T20:00:00Z", 4))
+        # once per window
+        events = self.events()
+        proc = self.extend("1")
+        self.assertEqual(proc.returncode, 20)
+        self.assertEqual(json.loads(proc.stdout)["error"], "bootstrap window already extended")
+        self.assertEqual(self.events(), events)
+        self.assertEqual(self.state()["expires_at"], "2026-11-21T20:00:00Z")
+        # the old end no longer closes the window; the new one does
+        self.now = "2026-11-21T16:30:00Z"
+        self.assertEqual(json.loads(self.run_tool("legatto-breakglass", "reconcile", "--json").stdout)["action"],
+                         "sets")
+        self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 12600})
+        self.now = "2026-11-21T20:00:00Z"
+        proc = self.run_tool("legatto-breakglass", "reconcile", "--json")
+        self.assert_ok(proc)
+        self.assertEqual(json.loads(proc.stdout)["action"], "expired")
+        summary = self.read(f"var/lib/legatto/breakglass/summaries/{window_id}.json")
+        self.assertEqual(summary["extended"]["seq"], entry["seq"])
+        self.assert_ok(self.run_tool("legatto-audit", "verify"))
+
+    def test_extend_refused_for_an_office_window(self) -> None:
+        self.assert_ok(self.enable(hours="2"))
+        events = self.events()
+        proc = self.extend("1")
+        self.assertEqual(proc.returncode, 20)
+        self.assertEqual(json.loads(proc.stdout)["error"], "not a bootstrap window")
+        self.assertEqual(self.events(), events)
+        self.assertEqual(self.state()["expires_at"], "2026-11-21T12:00:00Z")
+        self.assertNotIn("extended", self.state())
+
+    def test_extend_refused_without_window_and_after_expiry(self) -> None:
+        self.assertEqual(self.extend().returncode, 20)
+        self.open_bootstrap()
+        self.now = "2026-11-21T16:00:00Z"  # expired, not yet reconciled
+        proc = self.extend()
+        self.assertEqual(proc.returncode, 20)
+        self.assertEqual(json.loads(proc.stdout)["error"], "no active window")
+        self.assertEqual(self.state()["expires_at"], "2026-11-21T16:00:00Z")
+        self.assertNotIn("breakglass.extend", self.events())
+
+    def test_extend_arguments(self) -> None:
+        self.open_bootstrap()
+        for hours in ("0", "7", "-1", "x"):
+            with self.subTest(hours=hours):
+                self.assertEqual(self.extend(hours).returncode, 2)
+        office = json.dumps({"kind": "office-admin", "id": "szef-biura"})
+        for actor in (office, self.BOOTSTRAP, json.dumps({"kind": "vendor", "id": "jan"}), "{}"):
+            with self.subTest(actor=actor):
+                self.assertEqual(self.extend(actor=actor).returncode, 2)
+        for reason in ("za krótko", "x" * 501, "linia\ndruga linia tekstu"):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.extend(reason=reason).returncode, 2)
+        missing = self.run_tool("legatto-breakglass", "extend-bootstrap", "--hours", "2", "--actor", self.VENDOR)
+        self.assertEqual(missing.returncode, 2)  # --reason is required
+        self.assertEqual(self.state()["expires_at"], "2026-11-21T16:00:00Z")
+        self.assertNotIn("breakglass.extend", self.events())
+        self.assert_ok(self.extend("6"))  # the upper bound itself is allowed
+        self.assertEqual(self.state()["expires_at"], "2026-11-21T22:00:00Z")
+
+    def test_extend_refused_once_the_office_has_a_console_account(self) -> None:
+        self.open_bootstrap()
+        self.console_users({"awaryjny": {"enabled": True, "kind": "emergency"},
+                            "szef": {"enabled": True, "role": "admin"}})
+        proc = self.extend()
+        self.assertEqual(proc.returncode, 20)
+        out = json.loads(proc.stdout)
+        self.assertEqual((out["error"], out["console_accounts"]),
+                         ("the office has a console account: it opens windows itself", 1))
+        with open(self.path("var/lib/legatto/console/users.json"), "w") as fh:
+            fh.write('{"users":')
+        proc = self.extend()
+        self.assertEqual(proc.returncode, 20)  # unreadable: fail closed
+        self.assertEqual(json.loads(proc.stdout)["error"], "console accounts unreadable")
+        self.assertNotIn("breakglass.extend", self.events())
+        # the emergency account and disabled accounts do not count (console.setup, P7)
+        self.console_users({"awaryjny": {"enabled": True, "kind": "emergency"},
+                            "stary": {"enabled": False, "role": "admin"}})
+        self.assert_ok(self.extend("1"))
+
+    def test_extend_audit_first(self) -> None:
+        self.open_bootstrap()
+        with open(self.path("var/log/legatto/audit.log"), "w") as fh:
+            fh.write('{"torn":')
+        self.assertEqual(self.extend().returncode, 1)
+        state = self.state()
+        self.assertEqual(state["expires_at"], "2026-11-21T16:00:00Z")
+        self.assertNotIn("extended", state)
+        self.assertEqual(self.sets()["bg4"], {"100.64.0.4": 21600})
+
+    def test_extend_refused_in_blackbox(self) -> None:
+        self.open_bootstrap()
+        self.set_mode("blackbox")
+        proc = self.extend()
+        self.assert_ok(proc, 22)
+        self.assertEqual(json.loads(proc.stdout)["error"], "black box active")
+        self.assertNotIn("breakglass.extend", self.events())
+
     # --- lockdown / black box (legatto-lockdown state.json) --------------------------------------
 
     def set_mode(self, mode: str) -> None:

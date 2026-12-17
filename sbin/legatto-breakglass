@@ -13,9 +13,18 @@ Subcommands:
   disable [--reason T] --actor J            close it now
   shorten --minutes N [--reason T] --actor J
                                             end the open window earlier (never later)
+  extend-bootstrap --hours N --reason T --actor J
+                                            vendor, once per window: move the end of the
+                                            open bootstrap window N hours later
   reconcile [--sets-only]                   expiry, vendor sets, drift repair
   status [--json]                           breakglass.json
   summary --window ID [--json]              what happened in a window
+
+The bootstrap window (actor kind `bootstrap`, opened by the installation in
+phase A) is the only window the vendor may lengthen, and only once, before it
+expires and while the office has no console account yet: from its first
+account on, the office opens windows itself. The extension is audited
+(`breakglass.extend`) and stays in the window's state, status and summary.
 
 Lockdown (legatto-lockdown, /var/lib/legatto/lockdown/state.json): every policy
 apply installs the variant of the current lockdown mode, so closing, expiring
@@ -25,9 +34,11 @@ addresses stay in the window sets (timeout refreshed by `reconcile`) so that
 the vendor reaches ssh (and only ssh, via the blackbox policy) to unseal.
 
 Exit codes: 0 OK, 1 error, 2 bad arguments, 3 lock busy, 4 precondition,
-20 window already active (enable) / not active (disable, shorten),
+20 window already active (enable) / not active (disable, shorten,
+extend-bootstrap) / extension refused (not a bootstrap window, already extended,
+the office has a console account),
 21 policy assertion failed (nft sets cut the vendor regardless; breakglass.error),
-22 black box active (enable refused).
+22 black box active (enable and extend-bootstrap refused).
 """
 
 from __future__ import annotations
@@ -56,6 +67,10 @@ REASON_MIN = 10  # contract: legatto_breakglass.reason_min_chars
 REASON_MAX = 500  # contract: legatto_breakglass.reason_max_chars
 SHORTEN_MIN_MINUTES = 2  # contract: legatto_breakglass.shorten_min_minutes
 SHORTEN_MAX_MINUTES = HOURS_MAX * 60
+BOOTSTRAP_EXTEND_HOURS_MAX = 6  # contract: legatto_breakglass.bootstrap_extend_hours_max
+BOOTSTRAP_ACTOR_KIND = "bootstrap"
+CONSOLE_USERS = ln.ROOT + "/var/lib/legatto/console/users.json"  # contract: legatto_paths.console_users
+CONSOLE_EMERGENCY_LOGIN = "awaryjny"  # contract: legatto_requests.console_emergency_login
 STATE = os.path.join(ln.BREAKGLASS_DIR, "state.json")
 VENDOR_CACHE = os.path.join(ln.BREAKGLASS_DIR, "vendors.json")
 # included by /etc/nftables.conf (`include ".../breakglass/nft/*.nft"`)
@@ -108,6 +123,7 @@ def publish_status(state: dict, ok: bool = True) -> None:
         "reason": state.get("reason") if active else None,
         "started_at": state.get("started_at") if active else None,
         "expires_at": state.get("expires_at") if active else None,
+        "extended": state.get("extended") if active else None,
     })
 
 
@@ -121,6 +137,7 @@ def status_doc(state: dict) -> dict:
         "reason": state.get("reason") if active else None,
         "started_at": state.get("started_at") if active else None,
         "expires_at": state.get("expires_at") if active else None,
+        "extended": state.get("extended") if active else None,
     }
 
 
@@ -380,6 +397,7 @@ def build_summary(state: dict) -> dict:
         "reason": state.get("reason"),
         "started_at": state.get("started_at"),
         "expires_at": state.get("expires_at"),
+        "extended": state.get("extended"),
         "closed_at": state.get("closed_at"),
         "close_reason": state.get("close_reason"),
         "ssh": {"logins": logins, "logouts": logouts, "fails": fails},
@@ -570,6 +588,88 @@ def cmd_shorten(args: argparse.Namespace) -> tuple:
         return (EXIT_ASSERT if errors else ln.EXIT_OK), out
 
 
+def office_console_accounts() -> list | None:
+    """Regular office console accounts: enabled, not the emergency account.
+
+    The same rule as the executor's console.setup and the P7 check of the
+    installation. users.json is written only by the office-console executor;
+    a missing file means no account yet, None (unreadable) makes the caller
+    fail closed.
+    """
+    try:
+        doc = ln.read_json(CONSOLE_USERS, default={"users": {}})
+    except (OSError, ValueError) as exc:
+        ln.warn(f"console accounts unreadable: {exc}")
+        return None
+    users = doc.get("users") if isinstance(doc, dict) else None
+    if not isinstance(users, dict):
+        return None
+    return sorted(login for login, user in users.items()
+                  if isinstance(user, dict) and user.get("enabled") and user.get("kind") != "emergency"
+                  and login != CONSOLE_EMERGENCY_LOGIN)
+
+
+def cmd_extend_bootstrap(args: argparse.Namespace) -> tuple:
+    """Move the end of the open bootstrap window N hours later; once per window, vendor only.
+
+    Phase B of the installation needs the office; when it cannot finish within
+    legatto_breakglass.bootstrap_hours, the vendor may extend the bootstrap
+    window once instead of rebuilding the server. Any other window, a second
+    extension, an expired window, the black box, or an office that already has
+    a console account (it opens windows itself from then on) is refused. The
+    policy stays as it is; the nft window sets get the new timeout.
+    """
+    ln.require_root()
+    actor = ln.parse_actor(args.actor)
+    if actor["kind"] != "vendor":
+        raise ln.ToolError("extend-bootstrap: --actor must be a vendor (kind vendor, id v-<name>)", ln.EXIT_ARGS)
+    if not 1 <= args.hours <= BOOTSTRAP_EXTEND_HOURS_MAX:
+        raise ln.ToolError(f"--hours must be 1-{BOOTSTRAP_EXTEND_HOURS_MAX}", ln.EXIT_ARGS)
+    reason = validate_reason(args.reason, REASON_MIN)
+    with ln.FileLock(LOCK):
+        state = load_state()
+        if ln.lockdown_mode() == "blackbox":
+            return EXIT_BLACKBOX, {"error": "black box active", **status_doc(state)}
+        if not state.get("active") or window_expired(state):
+            return EXIT_STATE, {"error": "no active window", **status_doc(state)}
+        if (state.get("actor") or {}).get("kind") != BOOTSTRAP_ACTOR_KIND:
+            return EXIT_STATE, {"error": "not a bootstrap window", **status_doc(state)}
+        if state.get("extended"):
+            return EXIT_STATE, {"error": "bootstrap window already extended", **status_doc(state)}
+        accounts = office_console_accounts()
+        if accounts is None:
+            return EXIT_STATE, {"error": "console accounts unreadable", **status_doc(state)}
+        if accounts:
+            return EXIT_STATE, {"error": "the office has a console account: it opens windows itself",
+                                "console_accounts": len(accounts), **status_doc(state)}
+        before = state["expires_at"]
+        state["expires_at"] = ln.fmt_ts(ln.parse_ts(before) + ln.hours(args.hours))
+        # The audit entry comes first, as for enable: no change without a trace.
+        entry = ln.audit("breakglass", "breakglass.extend", actor, {
+            "window_id": state["window_id"], "hours": args.hours, "reason": reason,
+            "expires_at_before": before, "expires_at": state["expires_at"]})
+        state["extended"] = {"at": ln.fmt_ts(ln.now()), "actor": actor, "hours": args.hours, "reason": reason,
+                             "expires_at_before": before, "seq": entry["seq"]}
+        save_state(state)
+        window_seconds = seconds_left(state)
+        v4, v6, _fresh = vendor_addresses()
+        errors = []
+        try:
+            apply_sets(v4, v6, window_seconds)
+        except ln.ToolError as exc:
+            # The state already holds the later end: the reconcile timer refreshes the sets every
+            # minute, long before the old kernel timeout runs out.
+            errors.append(f"nft: {exc}")
+            state["last_error"] = f"extend-bootstrap nft: {exc}"[:500]
+            ln.audit_best_effort("breakglass", "breakglass.error", SYSTEM_ACTOR, {
+                "window_id": state["window_id"], "stage": "extend-bootstrap", "errors": state["last_error"]})
+            save_state(state)
+        publish_status(state, ok=not errors)
+        out = {"window_id": state["window_id"], "hours": args.hours, "expires_at_before": before,
+               "expires_at": state["expires_at"], "window_seconds": window_seconds}
+        return (EXIT_ASSERT if errors else ln.EXIT_OK), out
+
+
 def reconcile(state: dict, sets_only: bool) -> tuple:
     if state.get("active") and window_expired(state) and not sets_only:
         code, out = close_window(state, SYSTEM_ACTOR, "window expired", "expired")
@@ -657,6 +757,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason", default="")
     p.add_argument("--actor", required=True)
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("extend-bootstrap")
+    p.add_argument("--hours", type=int, required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("reconcile")
     p.add_argument("--sets-only", action="store_true")
     p.add_argument("--json", action="store_true")
@@ -673,7 +778,8 @@ def main(argv: list) -> int:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return ln.EXIT_ARGS if exc.code else ln.EXIT_OK
-    handlers = {"enable": cmd_enable, "disable": cmd_disable, "shorten": cmd_shorten, "reconcile": cmd_reconcile,
+    handlers = {"enable": cmd_enable, "disable": cmd_disable, "shorten": cmd_shorten,
+                "extend-bootstrap": cmd_extend_bootstrap, "reconcile": cmd_reconcile,
                 "status": cmd_status, "summary": cmd_summary}
     try:
         code, result = handlers[args.cmd](args)

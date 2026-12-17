@@ -62,16 +62,16 @@ class CfClient:
             raise CfError(status, codes, f"{method} {path}: HTTP {status} {text}")
         return envelope.get("result")
 
-    def list_all(self, path: str) -> list[Any]:
-        """Follows page-number pagination (per_page 50)."""
+    def list_all(self, path: str, per_page: int = 50) -> list[Any]:
+        """Follows page-number pagination (per_page 50; some lists allow less, Pages 10)."""
         items: list[Any] = []
         page = 1
         sep = "&" if "?" in path else "?"
         while True:
-            chunk = self.call("GET", f"{path}{sep}page={page}&per_page=50")
+            chunk = self.call("GET", f"{path}{sep}page={page}&per_page={per_page}")
             if not isinstance(chunk, list):
                 raise CfError(0, [], f"GET {path}: expected a list")
             items.extend(chunk)
-            if len(chunk) < 50:
+            if len(chunk) < per_page:
                 return items
             page += 1
