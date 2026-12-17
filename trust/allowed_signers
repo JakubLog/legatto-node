@@ -26,7 +26,7 @@
 #   line of this canary server"). Signs only attestations (legatto-canary);
 #   it can never install or promote a release by itself.
 # canary-b: software ed25519 key generated offline on day 0, private half kept
-#   only age-encrypted to the YK-1 and YK-3 identities. Installed on a
+#   only age-encrypted under a passphrase (age -p, on paper). Installed on a
 #   replacement canary server before its `updater` role runs, so a new canary
 #   needs no window in the offices. Same principal as `canary`: the updater
 #   signs and verifies attestations as canary@legatto.pl; the key is the only
@@ -41,3 +41,5 @@
 # signatures_required release principals, all of type sk-ssh-ed25519.
 # Software keys for tests live only in legatto-offices inventories with
 # legatto_env: test (legatto_update_allowed_signers_src).
+# release-a: YubiKey (etap jednego klucza, RUNBOOK §0.2)
+release-a@legatto.pl namespaces="legatto-release,legatto-promote,legatto-index,legatto-revoke" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDa18kQO7Aqx0woHg+HJaSCYBs0AjvaBPvfcLXQOpaK2AAAAE3NzaDpsZWdhdHRvLXJlbGVhc2U=
